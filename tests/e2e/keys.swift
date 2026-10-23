@@ -3,6 +3,9 @@
 //   keys tap <keycode>     ⌃⌥ + key, press and release
 //   keys down <keycode>    ⌃⌥ down, then key down (hold)
 //   keys up <keycode>      key up, then ⌃⌥ up
+//   keys hold <keycode>    ⌃⌥ + key down, then wait for a line (or EOF) on stdin, then release. Use this for a hold:
+//                          macOS drops the synthesized modifier state when the posting process exits, so a `down`
+//                          from a process that exits leaves NSEvent.modifierFlags empty while the key is "held".
 // Key codes: down 125, up 126, left 123, right 124, F 3, space 49.
 import CoreGraphics
 import Foundation
@@ -40,5 +43,9 @@ switch a[1] {
 case "tap": mods(true); post(kc, true, both); usleep(40000); post(kc, false, both); mods(false)
 case "down": mods(true); post(kc, true, both)
 case "up": post(kc, false, both); mods(false)
+case "hold":
+  mods(true); post(kc, true, both)
+  _ = readLine()
+  post(kc, false, both); mods(false)
 default: exit(2)
 }
