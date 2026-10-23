@@ -1573,6 +1573,7 @@ PANEL_COLOR(hud_bg, rgba(0x1F2024, 0.94), rgba(0xF2F3F5, 0.96))
 @interface AssistPtt : NSView
 @property BOOL listening;      // YES: red "Listening", NO: blue "Got it…"
 @property BOOL showLevel;
+@property CGFloat fontSize;    // the normal question font size
 @property float (^levelProvider)(void);
 @end
 @implementation AssistPtt {
@@ -1607,18 +1608,23 @@ PANEL_COLOR(hud_bg, rgba(0x1F2024, 0.94), rgba(0xF2F3F5, 0.96))
   [fill set];
   NSRectFill(b);
   NSColor *white = NSColor.whiteColor;
-  CGFloat cx = 44, cy = NSMidY(b) + (_showLevel && _listening ? 8 : 0);
+  // Everything scales with the panel's current size (the normal card's: your width, the compact height), 84 pt tall = 1.0.
+  CGFloat sc = MAX(0.55, MIN(MIN(NSHeight(b) / 84, NSWidth(b) / 380), 1.6));
+  BOOL lvOn = _listening && _showLevel;
+  CGFloat R = 22 * sc, mh = 8 * sc, mpad = MIN(14 * sc, NSHeight(b) * 0.15);
+  CGFloat lo = lvOn ? mpad + mh + 3 * sc : 0;  // bottom of the area above the meter
+  CGFloat cx = 16 * sc + R, cy = lo + (NSHeight(b) - lo) / 2;
   if (_listening) {
     double ph = fmod(host_now() - t0, 1.0);  // a ring that expands and fades once a second
-    CGFloat rr = 22 + 16 * ph;
+    CGFloat rr = R + 16 * sc * ph;
     [[white colorWithAlphaComponent:0.55 * (1 - ph)] set];
     NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rr, cy - rr, 2 * rr, 2 * rr)];
-    ring.lineWidth = 3;
+    ring.lineWidth = MAX(1.5, 3 * sc);
     [ring stroke];
     [white set];
-    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 22, cy - 22, 44, 44)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - R, cy - R, 2 * R, 2 * R)] fill];
     NSImage *mic = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:nil];
-    mic = [mic imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightBold]];
+    mic = [mic imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:24 * sc weight:NSFontWeightBold]];
     NSSize ms = mic.size;
     [fill set];
     NSImage *tint = [NSImage imageWithSize:ms flipped:NO drawingHandler:^BOOL(NSRect r) {
@@ -1628,19 +1634,24 @@ PANEL_COLOR(hud_bg, rgba(0x1F2024, 0.94), rgba(0xF2F3F5, 0.96))
   NSString *t = _listening ? @"Listening to you — call is muted" : @"Got it…";
   NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
   ps.lineBreakMode = NSLineBreakByWordWrapping;
-  NSDictionary *a = @{NSFontAttributeName: [NSFont systemFontOfSize:_listening ? 18 : 22 weight:NSFontWeightHeavy], NSForegroundColorAttributeName: white, NSParagraphStyleAttributeName: ps};
-  CGFloat tx = _listening ? 84 : 20, tw = NSWidth(b) - tx - 16;
-  NSRect tb = [t boundingRectWithSize:NSMakeSize(tw, 200) options:NSStringDrawingUsesLineFragmentOrigin attributes:a];
-  CGFloat ty = _listening ? cy - NSHeight(tb) / 2 : NSMidY(b) - NSHeight(tb) / 2;
-  [t drawWithRect:NSMakeRect(tx, ty, tw, NSHeight(tb)) options:NSStringDrawingUsesLineFragmentOrigin attributes:a];
-  if (_listening && _showLevel) {  // meter: a rounded track along the bottom, the fill follows the mic
-    NSRect tr = NSMakeRect(20, 14, NSWidth(b) - 40, 8);
+  CGFloat tx = _listening ? cx + R + 14 * sc : 16 * sc, tw = MAX(40, NSWidth(b) - tx - 12 * sc);
+  CGFloat availH = MAX(16, NSHeight(b) - lo - 8 * sc), fsz = _fontSize > 0 ? _fontSize : 16;  // the normal question font size
+  NSDictionary *a; NSRect tb;
+  for (;; fsz -= 1) {  // shrink to fit (not below a readable 11 pt), then truncate
+    a = @{NSFontAttributeName: [NSFont systemFontOfSize:fsz weight:NSFontWeightHeavy], NSForegroundColorAttributeName: white, NSParagraphStyleAttributeName: ps};
+    tb = [t boundingRectWithSize:NSMakeSize(tw, 1000) options:NSStringDrawingUsesLineFragmentOrigin attributes:a];
+    if (NSHeight(tb) <= availH || fsz <= 11) break;
+  }
+  CGFloat th = MIN(NSHeight(tb), availH);
+  [t drawWithRect:NSMakeRect(tx, lo + (NSHeight(b) - lo) / 2 - th / 2, tw, th) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine attributes:a];
+  if (lvOn) {  // meter: a rounded track along the bottom, the fill follows the mic
+    NSRect tr = NSMakeRect(16 * sc, mpad, NSWidth(b) - 32 * sc, mh);
     [[white colorWithAlphaComponent:0.28] set];
-    [[NSBezierPath bezierPathWithRoundedRect:tr xRadius:4 yRadius:4] fill];
+    [[NSBezierPath bezierPathWithRoundedRect:tr xRadius:mh / 2 yRadius:mh / 2] fill];
     CGFloat f = MIN(1, sqrt(MAX(0, lvl)) * 1.3);  // peak -> perceptual
     if (f > 0.02) {
       [white set];
-      [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(tr), NSMinY(tr), MAX(8, NSWidth(tr) * f), 8) xRadius:4 yRadius:4] fill];
+      [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(tr), NSMinY(tr), MAX(mh, NSWidth(tr) * f), mh) xRadius:mh / 2 yRadius:mh / 2] fill];
     }
   }
 }
@@ -2070,8 +2081,10 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   pttView.frame = bg.bounds;
   pttView.listening = listening;
   pttView.showLevel = pttflag(cfg, @"ptt_show_level");
+  pttView.fontSize = [self fs:16];
   pttView.hidden = NO;
   pttView.needsDisplay = YES;
+  [self fit];  // the slab takes the panel's current base size, never a card's enlarged one
 }
 
 - (void)pttUp {
@@ -2087,7 +2100,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [self render];
   NSUInteger tk = ++gotToken;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    if (tk == self->gotToken && !self->pttHeld) { self->pttView.hidden = YES; }
+    if (tk == self->gotToken && !self->pttHeld) { self->pttView.hidden = YES; [self fit]; }
   });
 }
 
@@ -2301,8 +2314,10 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   w = ceil(w);
   // Waiting for the end of the question: a fixed compact placeholder at your width, whatever came before.
   if (self.waitingQuestion) { w = ceil(baseSize.width); h = ceil(MIN(maxH, MAX(minH, [self needForWidth:w]))); }
+  BOOL pttShown = pttView && !pttView.hidden;
+  if (pttShown) { w = ceil(baseSize.width); h = ceil(MAX(minH, baseSize.height)); }  // push-to-ask card: the base size, not the card's
   NSDictionary *c = ack ? nil : card;
-  BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
+  BOOL streaming = !pttShown && [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
   NSString *cid = ack ? [@"ack:" stringByAppendingString:S(ack[@"id"]) ?: @""] : S(c[@"id"]) ?: @"";
   if (streaming && [cid isEqual:fitId ?: @""]) {  // streaming: stable; grow only when needed, a line ahead
     if (h > NSHeight(f) + 0.5) h = MIN(maxH, h + 24);
@@ -2524,7 +2539,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   strip.backgroundColor = warns.count ? warn_bg() : hint_bg();
   [self layout];
   if (pttHeld) [self showPtt:YES];
-  else if (pttView && !pttView.hidden && pttView.listening) pttView.hidden = YES;  // released by a failsafe path
+  else if (pttView && !pttView.hidden && pttView.listening) { pttView.hidden = YES; [self fit]; }  // released by a failsafe path
 
   // A new card starts at the top; a streaming one follows its newest words.
   NSString *cid = S(c[@"id"]) ?: @"";

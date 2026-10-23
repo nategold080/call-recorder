@@ -125,6 +125,22 @@ int main(int argc, const char *argv[]) {
     snap(h, dir, @"ptt-listening-dark", NSAppearanceNameDarkAqua);
     [h showPtt:NO];
     snap(h, dir, @"ptt-gotit-light", NSAppearanceNameAqua);
+    // sized: a long card would enlarge the panel; the slab must keep the base size (default, then a small user size)
+    NSString *longT = @"Calls past four seconds roll to the AI receptionist, e.g. after hours. It books, reschedules and quotes pricing from your docs: about 2.5 times faster than voicemail. Anything else goes to the on-call manager; nobody waits on hold. Setup takes an afternoon.";
+    for (NSString *sz in @[@"default", @"small"]) {
+      Assist *z = [Assist new];
+      [z buildPanel];
+      if ([sz isEqual:@"small"]) { [z setValue:[NSValue valueWithSize:NSMakeSize(260, 64)] forKey:@"baseSize"]; [[z valueForKey:@"panel"] setFrame:NSMakeRect(100, 500, 260, 64) display:NO]; }
+      [z setValue:@YES forKey:@"noDebounce"];
+      [z handle:@{@"type": @"state", @"mode": @"manual", @"format": @"sentences", @"pos": @1, @"total": @1}];
+      [z handle:@{@"type": @"card", @"id": @"z1", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text": longT, @"streaming": @NO, @"pos": @1, @"total": @1}];
+      [z setValue:@0.45 forKey:@"pttTestLevel"];
+      [z showPtt:YES];
+      snap(z, dir, [NSString stringWithFormat:@"ptt-listening-sized-%@-light", sz], NSAppearanceNameAqua);
+      snap(z, dir, [NSString stringWithFormat:@"ptt-listening-sized-%@-dark", sz], NSAppearanceNameDarkAqua);
+      [z showPtt:NO];
+      snap(z, dir, [NSString stringWithFormat:@"ptt-gotit-sized-%@-light", sz], NSAppearanceNameAqua);
+    }
     (void)p;
     for (NSString *k in @[@"LiveAssistPanelBase", @"LiveAssistPanelSize", @"NSWindow Frame LiveAssistPanel"]) [ud removeObjectForKey:k];
   }
