@@ -27,7 +27,7 @@ class FakeLLM:
         if not gated:
             self.gate.set()
 
-    def ask(self, prompt, on_delta=None, cancel=None):
+    def ask(self, prompt, on_delta=None, cancel=None, timeout=None):
         self.prompts.append(prompt)
         while not self.gate.wait(0.01):
             if cancel is not None and cancel.is_set():
@@ -226,7 +226,8 @@ def test_bad_answer_filtered_and_prompt():
     eng, clk, out = mk(llm=FakeLLM("[general] Sorry, I didn't catch that. Could you repeat?"))
     eng.on_cmd({"cmd": "down"})
     eng.join()
-    assert not cards(out)
+    assert not any("catch" in c["text"] for c in cards(out))       # never shown; the card ends as NO_ANSWER instead
+    assert cards(out)[-1]["text"] == E.NO_ANSWER and not cards(out)[-1]["streaming"]
     assert "most likely intended question" in E.ANSWER_SYSTEM and "catch" in E.ANSWER_SYSTEM
 
 
@@ -403,6 +404,40 @@ def test_socket_round_trip():
     srv.close()
     assert not os.path.exists(path)
 
+
+
+def test_stalled_answer_times_out_to_no_answer():
+    stall = FakeLLM()
+    stall.gate.clear() if hasattr(stall.gate, "clear") else None
+    stall.ask = lambda prompt, on_delta=None, cancel=None, timeout=None: (cancel.wait(30), "")[1]   # never answers
+    eng, clk, out = mk(llm=stall, config={"assist_answer_timeout": 0.3, "assist_filler": False})
+    utt(eng, clk, "When do you ship?")
+    eng.on_cmd({"cmd": "down"})
+    import time as _t
+    _t.sleep(1.2)
+    last = cards(out)[-1]
+    assert last["kind"] == "ANSWER" and last["text"] == E.NO_ANSWER and not last["streaming"], last
+    assert any(t == "answer_failed" and kw["why"] == "timeout" for t, kw in eng.log.events)
+
+
+def test_failed_answer_keeps_partial_and_never_streams_forever():
+    class Boom:
+        def ask(self, prompt, on_delta=None, cancel=None, timeout=None):
+            on_delta("[docs] We ship in")
+            raise RuntimeError("claude exited")
+    eng, clk, out = mk(llm=Boom(), config={"assist_filler": False})
+    utt(eng, clk, "When do you ship?")
+    eng.on_cmd({"cmd": "down"})
+    assert eng.join()
+    last = cards(out)[-1]
+    assert last["text"].startswith("We ship in") and "retry" in last["text"] and not last["streaming"], last
+    assert any(t == "answer_failed" and "claude exited" in kw["why"] for t, kw in eng.log.events)
+    # an empty reply is a failure too
+    eng2, clk2, out2 = mk(llm=type("Z", (), {"ask": lambda s, p, on_delta=None, cancel=None, timeout=None: ""})(),
+                          config={"assist_filler": False})
+    utt(eng2, clk2, "When do you ship?")
+    eng2.on_cmd({"cmd": "down"})
+    assert eng2.join() and cards(out2)[-1]["text"] == E.NO_ANSWER
 
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py
     for name, fn in list(globals().items()):

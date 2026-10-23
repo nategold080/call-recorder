@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
 # Installs (or with --uninstall removes) the "Call Recorder Mic" virtual microphone for push-to-ask.
-# Run by you, not by agents: it uses sudo. `callrec install-mic [--uninstall]` runs this script.
+# Run by you, not by agents. Admin rights come from the macOS password dialog (osascript "with administrator
+# privileges"), not sudo, so it works without a terminal: from a shell, Claude Code's `!`, or the menu item.
+# `callrec install-mic [--uninstall]` runs this script. CALLREC_VMIC_DRYRUN=1 prints the admin command instead.
 #   native/vmic/install.sh [--uninstall]
 set -euo pipefail
 cd "$(dirname "$0")"
 DEST=/Library/Audio/Plug-Ins/HAL/CallRecorderMic.driver
 
+
+# Run one shell command as root through the standard macOS admin password dialog.
+admin() {
+  if [ -n "${CALLREC_VMIC_DRYRUN:-}" ]; then printf 'ADMIN: %s\n' "$1"; return 0; fi
+  /usr/bin/osascript - "$1" <<'OSA'
+on run argv
+  do shell script (item 1 of argv) with administrator privileges
+end run
+OSA
+}
+q() { printf '%q' "$1"; }
+
 if [ "${1:-}" = "--uninstall" ]; then
-  if [ -d "$DEST" ]; then
-    echo "Removing $DEST (sudo will ask for your password)"
-    sudo rm -rf "$DEST"
-    sudo killall coreaudiod || true
+  if [ -d "$DEST" ] || [ -n "${CALLREC_VMIC_DRYRUN:-}" ]; then
+    echo "Removing $DEST (macOS will ask for your password)"
+    admin "rm -rf $(q "$DEST") && (killall coreaudiod || true)"
     echo "Call Recorder Mic removed. Switch Meet / Zoom back to your normal microphone."
   else
     echo "Call Recorder Mic is not installed."
@@ -20,13 +33,9 @@ fi
 [ $# -eq 0 ] || { echo "usage: install.sh [--uninstall]"; exit 2; }
 
 DRV=$(./build.sh | tail -n 1)
-echo "Installing $DRV to /Library/Audio/Plug-Ins/HAL (sudo will ask for your password)"
-sudo mkdir -p /Library/Audio/Plug-Ins/HAL
-sudo rm -rf "$DEST"
-sudo cp -R "$DRV" "$DEST"
-sudo chown -R root:wheel "$DEST"
-echo "Restarting Core Audio (sound drops out for a second)"
-sudo killall coreaudiod || true
+echo "Installing $DRV to /Library/Audio/Plug-Ins/HAL (macOS will ask for your password)"
+echo "Core Audio restarts afterwards: sound drops out for a second."
+admin "mkdir -p /Library/Audio/Plug-Ins/HAL && rm -rf $(q "$DEST") && cp -R $(q "$DRV") $(q "$DEST") && chown -R root:wheel $(q "$DEST") && (killall coreaudiod || true)"
 cat <<'MSG'
 
 Call Recorder Mic is installed. One-time setup:

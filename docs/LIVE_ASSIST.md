@@ -182,7 +182,7 @@ Carbon `RegisterEventHotKey` and are registered only while assist is armed (reco
 While ⌃⌥Space is held, the call hears silence, but the call app does not show you as muted. The held speech
 becomes a question to the assistant.
 - **Virtual mic.** The "Call Recorder Mic" is an AudioServerPlugIn: a loopback input device, 48 kHz float stereo,
-  in `native/vmic/`. `callrec install-mic` runs `native/vmic/install.sh`, which builds it, copies it with sudo to
+  in `native/vmic/`. `callrec install-mic` runs `native/vmic/install.sh`, which builds it, copies it (through the macOS admin password dialog, no sudo or terminal needed) to
   `/Library/Audio/Plug-Ins/HAL` and restarts coreaudiod. The user runs it; agents never run sudo. You select "Call
   Recorder Mic" as the microphone in Meet or Zoom once.
 - **Forwarder.** `native/vmic_forward.{h,m}` runs in the menu-bar app and is compiled by `build.sh`. When the plug-in

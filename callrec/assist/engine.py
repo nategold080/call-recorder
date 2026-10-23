@@ -15,6 +15,8 @@ BAD_ANSWER = re.compile(r"didn'?t catch|did not catch|could you (please )?repeat
                         r"(got|was) cut off|say that again|please repeat|could you clarify|can you clarify|"
                         r"what do you mean|not sure what you(?:'re| are) asking", re.I)
 BAD_START = re.compile(r"\s*(sorry|apolog|i (did|do)n'?t|i('m| am) not sure what|could you|can you|unfortunately)", re.I)
+ANSWER_TIMEOUT = 8.0     # s; a stalled or failed answer never sits on "…" (cfg assist_answer_timeout)
+NO_ANSWER = "No answer. ⌃⌥↓ to retry."
 SPEC_SAME_EXTRA = 3      # a final that only extends the speculative text by this many words is not a re-ask
 SRC = {"docs": "our docs", "general": "general knowledge"}
 TAG = re.compile(r"\[(docs|general)\]\s*", re.I)
@@ -530,21 +532,44 @@ class Engine:
                 with self.lock:
                     if not job.cancel.is_set():
                         self._answer_text(job, *r, streaming=True)
+        limit = float(self.cfg.get("assist_answer_timeout", ANSWER_TIMEOUT))
+        dog = threading.Timer(limit + 0.5, self._fail, (job, "timeout"))   # backstop if ask() ignores its timeout
+        dog.daemon = True
+        dog.start()
         try:
-            full = self.llm.ask(prompt, on_delta=on_delta, cancel=job.cancel)
+            full = self.llm.ask(prompt, on_delta=on_delta, cancel=job.cancel, timeout=limit)
         except Exception as ex:
-            with self.lock:
-                if not job.cancel.is_set():
-                    self._emit({"type": "warn", "text": f"answer failed: {ex}"[:120]})
+            dog.cancel()
+            self._fail(job, f"error: {ex}"[:120])
             return
+        dog.cancel()
         with self.lock:
-            if job.cancel.is_set():
+            if job.cancel.is_set() or getattr(job, "failed", False):
                 return
             r = parse_answer(full or "")
-            if r:
+            if r and not BAD_ANSWER.search(r[1]):
                 self._answer_text(job, *r, streaming=False)
+                if self.job is job:
+                    self.job = None
+                return
+        self._fail(job, "empty answer")
+
+    def _fail(self, job, why):
+        """The answer stalled, errored or came back empty: finish the card with NO_ANSWER (or the partial text plus a
+        retry hint) so it never sits on "…", log it, and stop the LLM turn."""
+        with self.lock:
+            if job.cancel.is_set() or getattr(job, "failed", False):
+                return
+            job.failed = True
+            e = job.entry
+            partial = (e.get("text") or "").strip() if e is not None and e.get("kind") == "ANSWER" else ""
+            body = f"{partial} (cut off. ⌃⌥↓ to retry.)" if partial else NO_ANSWER
+            src = (e or {}).get("source", "") if partial else ""
+            self._answer_text(job, src, body, streaming=False)   # a held filler is swapped by tick() as usual
+            self._event("answer_failed", why=why, trigger=job.trigger, utterance=job.utterance or "")
             if self.job is job:
                 self.job = None
+            job.cancel.set()
 
     @staticmethod
     def _title(s):
