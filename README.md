@@ -208,6 +208,54 @@ excluded from screen sharing, and you can drag it anywhere (it remembers where).
     switch).
   - Settings keys and the module contract are in [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md).
 
+## Customize it
+
+Everything here is meant to be tweaked. You have write access to this repo; change the code too and push, or tell your Claude agent what you want changed.
+
+There is no `callrec config set` command (`callrec config` only writes the initial file). Edit
+`~/.config/call-recorder/config.json` (or the path in `$CALLREC_CONFIG`) and save. Keys are plain JSON values; a
+running app and the live panel pick up changes within a couple of seconds, no relaunch. Unset keys use the default.
+Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_delay": 2.5, "panel_font_scale": 1.2}`.
+
+| Key | Default | What it does |
+|---|---|---|
+| `audio_dir` | `~/call-recorder` | Where call folders are stored |
+| `model` | `large-v3-turbo` | Whisper transcription model |
+| `language` | `en` | Transcription language |
+| `name` | (first name) | Your speaker label in transcripts |
+| `my_emails` | none | Your addresses, so you are not listed as a guest |
+| `projects` | `[]` | Project names calls can be filed under |
+| `google_credentials` | none | Path to your Google OAuth client file |
+| `detect` | `true` | Offer to record when a call starts |
+| `auto_record` | `false` | Start recording without asking |
+| `auto_stop` | `true` | Stop when the call app releases the mic (after 1 s) |
+| `resume_window_min` | `15` | Minutes in which a new call resumes the last recording |
+| `summary` | `true` | Write a summary after transcription |
+| `summary_model` | `sonnet` | Claude model for the summary |
+| `assist_default` | `true` | Turn Live Assist on for each recording |
+| `assist_format` | `sentences` | Answer format: `sentences` or `bullets` (menu: Bullet-Point Answers) |
+| `assist_filler` | `true` | Show a short filler line while the answer is coming |
+| `assist_filler_delay` | `1.7` | Seconds before the filler appears |
+| `assist_filler_hold` | `0.6` | Seconds the filler stays before the real answer replaces it |
+| `assist_answer_model` | `haiku` | Claude model for answers |
+| `assist_answer_timeout` | `8.0` | Seconds before a stalled answer gives up |
+| `assist_stt_model` | `small.en` | Live speech model (`large-v3-turbo` is slower, more accurate) |
+| `assist_ptt_hotkey` | `ctrl+opt+space` | Push-to-ask hotkey |
+| `assist_ask_hotkey` | `ctrl+opt+a` | Ask-about-selection hotkey |
+| `assist_bare_arrows` | `false` | Arrow keys flip through answers without a modifier |
+| `panel_font_scale` | `1.0` | Multiplies all panel text sizes (0.5 to 3) |
+| `panel_line_breaks` | `true` | One line per sentence/clause in answers; `false` for plain wrapping |
+| `panel_resize_debounce_ms` | `150` | Minimum gap between panel resizes while an answer streams |
+| `panel_min_height` | `84` | Smallest panel height, points |
+| `panel_max_height_fraction` | `0.7` | Tallest panel, as a fraction of screen height |
+| `panel_max_width_fraction` | `0.45` | Widest panel (when it widens to fit), fraction of screen width |
+| `panel_opacity` | `1.0` | Panel window opacity (0.2 to 1) |
+| `panel_hint_seconds` | `1.5` | How long the nav/hint pill shows before fading |
+
+More Live Assist keys (`assist_project`, `assist_decider`, `assist_decision_timeout`, `assist_whisper_port`,
+`assist_bind_wait`) are in [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md). Panel changes need a native rebuild only if you
+edit `native/callrec.m` itself (`native/build.sh`).
+
 ## Files and config
 
 - `~/.config/call-recorder/config.json`: `audio_dir`, `model`, `language`, `detect` (offer to record),

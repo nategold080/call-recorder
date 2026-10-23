@@ -1199,8 +1199,16 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   return self;
 }
 
+// Cosmetic panel settings (config.json), re-read with every cfg update; the defaults are the original look.
+- (double)num:(NSString *)k def:(double)d lo:(double)lo hi:(double)hi {
+  id v = cfg[k];
+  double x = [v respondsToSelector:@selector(doubleValue)] && ![v isKindOfClass:NSString.class] ? [v doubleValue] : d;
+  return MIN(hi, MAX(lo, x));
+}
+- (CGFloat)fs:(CGFloat)size { return round(size * [self num:@"panel_font_scale" def:1 lo:0.5 hi:3]); }
 - (void)updateArmed:(BOOL)armed sock:(NSString *)sock cfg:(NSDictionary *)c {
   cfg = c;
+  if (panel) panel.alphaValue = [self num:@"panel_opacity" def:1 lo:0.2 hi:1];
   if (!armed || !sock) {
     if (_armed) [self disarm];
     if (_standby) [self syncHotkeys]; else [self unregisterHotkeys];
@@ -1369,7 +1377,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     ack = nil;  // back to the previous card, or the idle line if there was none
   } else if ([type isEqual:@"hint"]) {
     engineHints = YES;
-    if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:1.5];
+    if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:[self num:@"panel_hint_seconds" def:1.5 lo:0.2 hi:30]];
     return;
   } else if ([type isEqual:@"warn"]) {
     if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:3];  // passing, never a standing strip
@@ -1557,6 +1565,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   panel.opaque = NO;
   panel.backgroundColor = NSColor.clearColor;
   panel.hasShadow = YES;
+  panel.alphaValue = [self num:@"panel_opacity" def:1 lo:0.2 hi:1];
   panel.minSize = NSMakeSize(300, 72);
   bg = [[AssistBG alloc] initWithFrame:r];
   panel.contentView = bg;
@@ -1652,7 +1661,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (fitting || panel.inLiveResize) return;
   if (noDebounce) { [self fitNow]; return; }
   if (fitPending) return;
-  double wait = 0.15 - (host_now() - fitLast);
+  double wait = [self num:@"panel_resize_debounce_ms" def:150 lo:0 hi:5000] / 1000 - (host_now() - fitLast);
   if (wait <= 0) { [self fitNow]; return; }
   fitPending = YES;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1667,9 +1676,9 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSRect f = panel.frame;
   NSRect vis = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
   CGFloat room = NSMaxY(f) - NSMinY(vis);  // below the top edge, on screen
-  CGFloat minH = COMPACT_SIZE.height;
-  CGFloat maxH = MAX(minH, MIN(floor(NSHeight(vis) * 0.7), room));
-  CGFloat maxW = MAX(baseSize.width, MIN(floor(NSWidth(vis) * 0.45), NSWidth(vis)));
+  CGFloat minH = [self num:@"panel_min_height" def:COMPACT_SIZE.height lo:40 hi:2000];
+  CGFloat maxH = MAX(minH, MIN(floor(NSHeight(vis) * [self num:@"panel_max_height_fraction" def:0.7 lo:0.2 hi:1]), room));
+  CGFloat maxW = MAX(baseSize.width, MIN(floor(NSWidth(vis) * [self num:@"panel_max_width_fraction" def:0.45 lo:0.2 hi:1]), NSWidth(vis)));
   CGFloat comfy = MIN(maxH, MAX(minH, floor(NSHeight(vis) * 0.3)));  // taller than this at your width: widen first
   CGFloat w = baseSize.width, need = [self needForWidth:w];
   if (need > comfy + 0.5 && maxW > w + 0.5) {
@@ -1816,7 +1825,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (total > 0) [parts addObject:[NSString stringWithFormat:@"%ld/%ld", (long)pos, (long)total]];
   [parts addObject:[mode isEqual:@"auto"] ? @"AUTO" : @"Manual"];
   [parts addObject:[_format isEqual:@"bullets"] ? @"Bullets" : @"Sentences"];
-  [self flashText:[parts componentsJoinedByString:@"  ·  "] seconds:1.5];
+  [self flashText:[parts componentsJoinedByString:@"  ·  "] seconds:[self num:@"panel_hint_seconds" def:1.5 lo:0.2 hi:30]];
 }
 
 // The hint pill: one short line over the top of the card, shown for a moment, then faded out.
@@ -1850,7 +1859,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (waiting) title = @"Waiting for the end of the question…";
   question.hidden = !title.length;
   question.stringValue = title ?: @"";
-  question.font = waiting ? [NSFont systemFontOfSize:14 weight:NSFontWeightRegular] : [NSFont systemFontOfSize:term ? 22 : 16 weight:NSFontWeightBold];
+  question.font = waiting ? [NSFont systemFontOfSize:[self fs:14] weight:NSFontWeightRegular] : [NSFont systemFontOfSize:[self fs:term ? 22 : 16] weight:NSFontWeightBold];
   question.textColor = waiting ? NSColor.secondaryLabelColor : question_color();
   question.maximumNumberOfLines = waiting ? 1 : term ? 2 : 3;
   autoDot.hidden = ![mode isEqual:@"auto"] || (ack && !title.length);
@@ -1863,11 +1872,11 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     body = [body stringByReplacingOccurrencesOfString:@"(^|\\n)\\s*- " withString:@"$1• " options:NSRegularExpressionSearch range:NSMakeRange(0, body.length)];
     body = [body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   } else if (body) {
-    body = sentence_lines(body);  // answers and definitions: a line per sentence / clause (the panel height follows)
+    if (![cfg[@"panel_line_breaks"] isEqual:@NO]) body = sentence_lines(body);  // answers and definitions: a line per sentence / clause (the panel height follows)
   }
   BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
   // The answer is the thing to read at a glance: bigger than the question, regular weight, near-black in light mode.
-  NSFont *af = [NSFont systemFontOfSize:bulleted ? 18 : 19];
+  NSFont *af = [NSFont systemFontOfSize:[self fs:bulleted ? 18 : 19]];
   NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
   ps.lineSpacing = 2;
   ps.paragraphSpacing = bulleted ? 3 : 0;
@@ -1897,7 +1906,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSMutableArray *warns = [NSMutableArray array];
   if (tapWarn.length) [warns addObject:tapWarn];
   NSMutableAttributedString *st = [NSMutableAttributedString new];
-  NSFont *sf = [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold];
+  NSFont *sf = [NSFont systemFontOfSize:[self fs:10] weight:NSFontWeightSemibold];
   if (hint) [st appendAttributedString:[[NSAttributedString alloc] initWithString:hint attributes:@{NSFontAttributeName: sf, NSForegroundColorAttributeName: hint_fg()}]];
   if (warns.count) {
     NSString *w = [warns componentsJoinedByString:@" · "];
