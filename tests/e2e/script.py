@@ -31,9 +31,10 @@ PTT_PHRASE = "How should I explain our pricing?"
 LEAD = 4.0    # silence before the first line
 TAIL = 90.0   # silence after the last line (Chromium loops the fake-capture file)
 
+# Obviously fake test prep (company "Test Co"): nobody should mistake these for real answers. The price is a clearly
+# fake figure so the figure guard has something to allow (pricing questions) and to cut (anything else).
 PREP_CARDS = [
-    ("How much does it cost?", "Pilots start at $2,000 a month; we quote per customer once we know the volume."),
-    ("How did you find us?", "Your email was on your public website."),
+    ("How much does it cost?", "TEST CARD (Test Co): pilots cost a fake $12,345 test-dollars; we quote per customer."),
+    ("How did you find us?", "TEST CARD (Test Co): placeholder answer."),
 ]
-PREP_TERMS = [("EBITDA", "Earnings before interest, taxes, depreciation and amortization: operating profit before "
-               "financing and accounting charges.")]
+PREP_TERMS = [("EBITDA", "TEST TERM (Test Co): placeholder definition of EBITDA.")]

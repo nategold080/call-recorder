@@ -222,6 +222,63 @@ def apps_running():
     return set(re.findall(r'^\s*\d+\) "([^"]+)"', r, re.M))
 
 
+# ---------------------------------------------------------------- personal call, assist left off
+def personal_off_phase():
+    """A personal call where nobody turns assist on: no engine, so nothing goes to OpenAI or Claude live."""
+    st = callrec("status")
+    if not st.startswith("Not recording"):
+        return {"skipped": st}
+    out = callrec("start", "personal")
+    m = re.search(r"Recording (\S+)", out)
+    sid = m.group(1) if m else None
+    log(f"personal-off call {sid}")
+    time.sleep(3)
+    vol0 = volume()
+    volume(40)
+    sh("say", "-v", "Samantha", "synthetic test line And what is your EBITDA?")
+    volume(vol0)
+    time.sleep(4)
+    procs = sh("pgrep", "-fl", "callrec assist (run|auto)").stdout
+    status = callrec("assist", "status")
+    callrec("stop", timeout=120)
+    cdir = os.path.join(os.path.expanduser("~/call-recorder"), sid) if sid else ""
+    recs = jl(os.path.join(cdir, "assist.jsonl"))
+    return {"sid": sid, "status": status, "procs": procs.strip(),
+            "llm_events": [r for r in recs if r.get("event") in ("decision", "context") or r.get("kind")]}
+
+
+def hub_test(sid):
+    """File a copy of the e2e call through a throwaway integration (temp config, temp audio dir, temp project whose
+    file hook just saves what it gets) and return what the hub would have received."""
+    from callrec import core as _core
+    t = os.path.join(OUT, "hubtest")
+    shutil.rmtree(t, ignore_errors=True)
+    adir, proj = os.path.join(t, "calls"), os.path.join(t, "proj")
+    os.makedirs(adir)
+    os.makedirs(proj)
+    shutil.copytree(_core.sdir(sid), os.path.join(adir, sid))
+    json.dump({"name": "e2etest", "file": ["python3", "hook.py"]}, open(os.path.join(proj, ".callrecorder.json"), "w"))
+    open(os.path.join(proj, "hook.py"), "w").write(
+        "import json, shutil, sys\n"
+        "shutil.copy(sys.argv[1], 'received.md'); shutil.copy(sys.argv[2], 'received_meta.json')\n"
+        "open('received_payload.json', 'w').write(sys.stdin.read())\n"
+        "print(json.dumps({'ref': 'e2e-1'}))\n")
+    c = json.load(open(CFG))
+    c.update(audio_dir=adir, projects=[proj], assist_default=False, summary=False)
+    tcfg = os.path.join(t, "config.json")
+    json.dump(c, open(tcfg, "w"))
+    m = json.load(open(os.path.join(adir, sid, "meta.json")))
+    m.update(status="done", filed=None, integration=None, key=None)
+    json.dump(m, open(os.path.join(adir, sid, "meta.json"), "w"))
+    r = subprocess.run([CALLREC, "file", sid, "e2etest:test.co"], capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, CALLREC_CONFIG=tcfg))
+    got = {"out": (r.stdout + r.stderr).strip()[-300:]}
+    for f in ("received.md", "received_meta.json", "received_payload.json"):
+        p = os.path.join(proj, f)
+        got[f] = open(p).read() if os.path.exists(p) else None
+    return got
+
+
 # ---------------------------------------------------------------- the call
 def run_call():
     os.makedirs(OUT, exist_ok=True)
@@ -229,6 +286,11 @@ def run_call():
     if not st.startswith("Not recording"):
         sys.exit(f"a recording is running; not starting the e2e call:\n{st}")
     build_keys()
+    try:
+        pers = personal_off_phase()
+    except Exception as e:
+        pers = {"error": repr(e)}
+    json.dump(pers, open(os.path.join(OUT, "personal_off.json"), "w"), indent=1)
     wav, tl = make_prospect(OUT)
     json.dump(tl, open(os.path.join(OUT, "timeline.json"), "w"), indent=1)
     log(f"prospect.wav {os.path.getsize(wav) // 1024} KB, {len(tl)} lines, out {OUT}")
@@ -239,6 +301,7 @@ def run_call():
     for t, d in PREP_TERMS:
         callrec("prep", "add-term", t, d, "--call", "next", "--no-define")
     old_cfg = set_cfg(assist_default=True, assist_panel_log=PANEL_LOG)
+
     vol0 = volume()
     volume(40)
     apps0 = apps_running()
@@ -475,9 +538,12 @@ def assess(sid):
               "; ".join(f"{p.get('kind') or 'ack'}:{p.get('title', '')[:40]}" for p in bad[:4]))
     # no invented figures: every price/amount/percentage/duration in a generated answer is in the prep or the call
     from callrec.assist.engine import ungrounded_figures
-    known = "\n".join(f"{q} {a}" for q, a in PREP_CARDS + PREP_TERMS) + "\n" + "\n".join(ln["text"] for ln in LINES) + \
-        "\n" + PTT_PHRASE
-    inv = [(c["id"], ungrounded_figures(c.get("text", ""), known)) for c in cards if c["kind"] == "ANSWER"]
+    said = "\n".join(ln["text"] for ln in LINES) + "\n" + PTT_PHRASE + "\n" + \
+        "\n".join(f"{q} {a}" for q, a in PREP_TERMS)
+    pricing = re.compile(r"\b(cost|price|pricing|how much|charge|fee)\b", re.I)
+    inv = [(c["id"], ungrounded_figures(c.get("text", ""), said + ("\n" + "\n".join(a for _, a in PREP_CARDS)
+            if pricing.search((c.get("title") or "") + " " + (c.get("utterance") or "")) else "")))
+           for c in cards if c["kind"] == "ANSWER"]
     inv = [x for x in inv if x[1]]
     check("answers state no figures beyond prep and the call", not inv, f"{inv}")
     # terms once
@@ -563,6 +629,22 @@ def assess(sid):
             check("ptt: the real mic heard the phrase during the hold", r > 3e-3, f"mic track RMS {r:.2e}")
     else:
         check("ptt: US-sent RMS timeline recorded", False, f"{len(rms)} blocks")
+    po = json.load(open(os.path.join(OUT, "personal_off.json"))) if os.path.exists(os.path.join(OUT, "personal_off.json")) else {}
+    check("personal call with assist off: no engine, nothing sent to OpenAI or Claude live",
+          po.get("sid") and po.get("status", "").startswith("assist off") and not po.get("procs") and not po.get("llm_events"),
+          json.dumps({k: po.get(k) for k in ("sid", "status", "procs", "skipped", "error")})[:240])
+    try:
+        hub = hub_test(sid)
+        md = hub.get("received.md") or ""
+        bad = [x for x in ("(to assistant)", "Assist ·", "_(muted)_", "(muted)", "TEST CARD") if x in md]
+        nate_ptt = re.search(r"\*\*Nate\*\*[^\n]*explain our pricing", md)
+        check("hub copy: received, without push-to-ask, muted or assist lines", bool(md) and not bad and not nate_ptt,
+              f"{hub.get('out')} bad={bad} nate_ptt={bool(nate_ptt)} len={len(md)}")
+        from callrec import cli as _cli
+        keys = set(json.loads(hub.get("received_meta.json") or "{}"))
+        check("hub meta: only whitelisted keys", bool(keys) and keys <= set(_cli.HUB_KEYS), f"{sorted(keys)}")
+    except Exception as e:
+        check("hub copy test ran", False, repr(e))
     check("personal call: live assist did not start by itself", info.get("assist_default_on_personal") is False,
           f"on by itself: {info.get('assist_default_on_personal')}")
     # auto-stop
@@ -594,6 +676,30 @@ def assess(sid):
     fails = [r for r in RESULTS if r["status"] == "FAIL"]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed; latencies {lat}; out {OUT}")
     return not fails
+
+
+def write_results_md(path, runs, fixes, notes=()):
+    """tests/e2e/RESULTS.md from one or more run folders' results.json + info.json."""
+    out = ["# Live assist end-to-end results", "",
+           "Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken by `say -v Samantha` into "
+           "THEM's fake mic, US sending the Call Recorder Mic, hotkeys synthesized as HID events, push-to-ask spoken "
+           "through the speakers into the real mic. Harness: `python3 tests/e2e/run_e2e.py` (see its docstring).", ""]
+    for d in runs:
+        res = json.load(open(os.path.join(d, "results.json")))
+        info = json.load(open(os.path.join(d, "info.json")))
+        n_ok = sum(r["status"] == "PASS" for r in res)
+        out += [f"## Run {info.get('sid')} ({n_ok}/{len(res)} passed)", "",
+                "Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): " +
+                ", ".join(f"{k} {v}" for k, v in (info.get("lat") or {}).items()), ""]
+        if info.get("rms"):
+            out += ["US-sent audio RMS: " + ", ".join(f"{k} {v:.2e}" for k, v in info["rms"].items()), ""]
+        out += ["| check | result | detail |", "|---|---|---|"]
+        out += [f"| {r['name']} | {r['status']} | {r['detail'][:140].replace('|', '/')} |" for r in res]
+        out.append("")
+    out += ["## Fixes made during this testing", ""] + [f"- {f}" for f in fixes] + [""]
+    if notes:
+        out += ["## Notes and limits", ""] + [f"- {n}" for n in notes] + [""]
+    open(path, "w").write("\n".join(out))
 
 
 def main():
