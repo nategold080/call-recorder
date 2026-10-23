@@ -735,6 +735,21 @@ def assess(sid):
     bad_band = [c["id"] for c in cards if c["id"] in shown and c["kind"] != "FILLER" and
                 sim(shown[c["id"]].get("title"), c.get("title")) < 0.9]
     check("panel question band matches each card's question", not bad_band, f"{bad_band}")
+    # the band holds a placeholder until the condensed title and the answer are ready: the raw question text is never
+    # shown first and then swapped for the title
+    renders = [p for p in panel if p.get("ev") == "render"]
+    raw_first = []
+    for c in cards:
+        u, ti = c.get("utterance") or "", c.get("title") or ""
+        if c["kind"] != "ANSWER" or not u or not ti or words(u) == words(ti):
+            continue
+        t_final = min((p["t"] for p in renders if words(p.get("title")) == words(ti)), default=None)
+        early = [p for p in renders if t_final and p["t"] < t_final and p.get("title") and sim(p["title"], u) >= 0.8
+                 and sim(p["title"], ti) < 0.8
+                 and (c.get("t_trigger") or 0) - 30 <= p["t"]]
+        if early:
+            raw_first.append(f"{ti[:40]!r} raw shown {t_final - early[0]['t']:.1f}s before")
+    check("panel never shows the raw question before the final title", not raw_first, "; ".join(raw_first)[:240])
     # push-to-ask
     ptt = json.load(open(os.path.join(cdir, "ptt.json"))) if os.path.exists(os.path.join(cdir, "ptt.json")) else None
     spans = (ptt if isinstance(ptt, list) else (ptt or {}).get("spans")) or []
