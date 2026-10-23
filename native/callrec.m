@@ -1540,7 +1540,10 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   if (!_armed) [self armWith:sock];
   [self syncHotkeys];
   [self syncTap];
-  if (pttHeld && !(NSEvent.modifierFlags & pttMods)) [self pttUp];  // the release event was lost
+  // The release event was lost: no push-to-ask modifier is down any more (session state too, which also sees
+  // modifiers posted by assistive tools and the e2e harness).
+  NSEventModifierFlags held = NSEvent.modifierFlags | (NSEventModifierFlags)CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+  if (pttHeld && !(held & pttMods)) [self pttUp];
   if (!conn && !connecting && host_now() - lastTry > 1) [self connect];
 }
 
