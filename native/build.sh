@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Builds Nate's Call Recorder into ~/Applications/Nate's Call Recorder.app (ad-hoc signed). Safe to re-run: it rebuilds only
+# when callrec.m, the icons or this script change, because every rebuild makes macOS ask for Microphone / System Audio
+# (and Accessibility) again. The bundle id stays com.fractional-ops.callrecorder so existing permissions carry over.
+#   native/build.sh [--force]
+set -euo pipefail
+cd "$(dirname "$0")"
+NAME="Nate's Call Recorder"
+APP="${CALLREC_APP:-$HOME/Applications/$NAME.app}"
+BIN="$APP/Contents/MacOS/callrec"
+HASH=$(cat callrec.m build.sh icon/AppIcon.icns icon/menubar-template.png icon/menubar-template@2x.png | shasum -a 256 | cut -c1-16)
+
+if [ "${1:-}" != "--force" ] && [ -x "$BIN" ] && [ "$(cat "$APP/Contents/Resources/build-hash" 2>/dev/null)" = "$HASH" ]; then
+  echo "$NAME.app is up to date"; exit 0
+fi
+xcode-select -p >/dev/null 2>&1 || { echo "Apple command line tools missing: run 'xcode-select --install', then re-run"; exit 1; }
+
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+clang -fobjc-arc -fmodules -O2 -mmacosx-version-min=13.0 -framework AppKit -framework AVFoundation -framework CoreAudio -framework ApplicationServices \
+  callrec.m -o "$BIN.new"
+mv "$BIN.new" "$BIN"
+cp icon/AppIcon.icns icon/menubar-template.png icon/menubar-template@2x.png "$APP/Contents/Resources/"
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.fractional-ops.callrecorder</string>
+  <key>CFBundleName</key><string>$NAME</string>
+  <key>CFBundleDisplayName</key><string>$NAME</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleExecutable</key><string>callrec</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>2.0</string>
+  <key>NSHumanReadableCopyright</key><string>Nathan Goldberg</string>
+  <key>CFBundleVersion</key><string>$HASH</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Records your side of the call.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Records the other side of the call from your Mac's audio output.</string>
+</dict></plist>
+EOF
+echo "$HASH" > "$APP/Contents/Resources/build-hash"
+codesign --force --sign - --identifier com.fractional-ops.callrecorder "$APP" >/dev/null 2>&1
+touch "$APP"   # so Finder and the Dock pick up the new icon
+echo "built $APP"

@@ -1,0 +1,321 @@
+"""Transcription (local Whisper), the two-track merge, mute markers, the summary (Claude Code, lean run) and the
+transcript.md record."""
+import array, difflib, json, os, re, shutil, subprocess, sys, threading, wave
+from datetime import datetime
+
+from . import core
+
+MUTED = " (muted)"  # suffix on our speaker label for mic lines spoken while the call app had us muted
+GAP = "gap"         # speaker value of the "reconnected after N min" marker line between segments
+
+
+def model_path():
+    want = core.cfg()["model"]
+    for name in [want, "large-v3-turbo", "small.en"]:
+        p = os.path.join(core.MODELS, f"ggml-{name}.bin")
+        if os.path.exists(p):
+            return p
+    sys.exit(f"callrec: no whisper model in {core.MODELS}: run install.sh")
+
+
+def fix_wav(path):
+    """Make the WAV header match the data on disk (after a crash or a hard kill)."""
+    if not os.path.exists(path) or os.path.getsize(path) < 44:
+        return
+    size = os.path.getsize(path)
+    with open(path, "r+b") as f:
+        h = f.read(44)
+        if h[:4] != b"RIFF" or h[36:40] != b"data":
+            return
+        data = size - 44
+        if int.from_bytes(h[40:44], "little") != data:
+            f.seek(4); f.write((36 + data).to_bytes(4, "little"))
+            f.seek(40); f.write(data.to_bytes(4, "little"))
+
+
+def wav_seconds(p):
+    try:
+        with wave.open(p) as w:
+            return w.getnframes() / w.getframerate()
+    except (OSError, EOFError, wave.Error):
+        return 0
+
+
+def peak(path):
+    """Loudest sample, 0..1 (cheap silence check so an empty track is never sent to whisper)."""
+    try:
+        w = wave.open(path)
+    except (OSError, EOFError, wave.Error):
+        return 0.0
+    top = 0
+    with w:
+        while True:
+            b = w.readframes(16000 * 30)
+            if not b:
+                break
+            a = array.array("h", b[: len(b) // 2 * 2])
+            top = max(top, max(a), -min(a))
+    return top / 32768
+
+
+def transcribe(files, show, language=None):
+    """Whisper (local, offline) on each WAV in parallel; segments cached beside it as <name>.json.
+    files: [wav path] -> {wav path: [(s, e, text)]}."""
+    exe = shutil.which("whisper-cli") or sys.exit("callrec: whisper-cli missing (run install.sh)")
+    vad = os.path.join(core.MODELS, "ggml-silero-v5.1.2.bin")
+    todo = [f for f in files if not os.path.exists(f[:-4] + ".json")]
+    prog = {f: 0 for f in todo}
+    procs = {}
+    for f in todo:
+        cmd = [exe, "-m", model_path(), "-f", f, "-l", language or core.cfg()["language"], "-oj", "-of", f[:-4] + ".part",
+               "-pp", "-t", str(max(2, (os.cpu_count() or 8) // max(1, len(todo))))]
+        if os.path.exists(vad):
+            cmd += ["--vad", "-vm", vad]
+        procs[f] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def watch(f, p):
+        for line in p.stderr:
+            m = re.search(r"progress\s*=\s*(\d+)%", line)
+            if m:
+                prog[f] = int(m.group(1))
+                show(f"transcribing {sum(prog.values()) // max(1, len(prog))}%")
+    ths = [threading.Thread(target=watch, args=(f, p), daemon=True) for f, p in procs.items()]
+    [th.start() for th in ths]
+    for f, p in procs.items():
+        if p.wait():
+            raise RuntimeError(f"whisper failed on {os.path.basename(f)} (exit {p.returncode})")
+        os.replace(f[:-4] + ".part.json", f[:-4] + ".json")
+    [th.join(1) for th in ths]
+    return {f: load_segs(f[:-4] + ".json") for f in files}
+
+
+def load_segs(json_path):
+    j = core.read_json(json_path) or {}
+    return [(s["offsets"]["from"] / 1000, s["offsets"]["to"] / 1000, s["text"].strip()) for s in j.get("transcription", [])]
+
+
+def words(t):
+    return re.findall(r"[a-z0-9']+", t.lower())
+
+
+def sentences(t):
+    return len([p for p in re.split(r"[.!?]+(?:\s+|$)", t) if p.strip()])
+
+
+def is_muted(s, e, spans):
+    """True if most of [s, e] falls inside the muted spans [(start, end)]."""
+    dur = max(e - s, 0.01)
+    return sum(max(0.0, min(e, b) - max(s, a)) for a, b in spans) / dur >= 0.5
+
+
+def load_mute(path):
+    """mute[.N].json (written by the recorder from the call app's mute button, best effort) -> [(start_s, end_s)]."""
+    try:
+        j = json.load(open(path))
+        return [(float(x["start"]), float("inf") if x.get("end") is None else float(x["end"])) for x in j.get("spans", [])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=(), max_sentences=2):
+    """Interleave our track and theirs into speaker-labelled lines.
+
+    mic, sys_: [(start_s, end_s, text)]. A mic segment whose words mostly repeat what the system track said at the same
+    moment is their voice leaking from the speakers into our mic, so it is dropped. Mic segments spoken mostly inside a
+    `muted` span [(start_s, end_s)] are labelled me + MUTED. Consecutive segments from the same speaker (and mute state)
+    less than `gap` seconds apart are joined, but only while the joined line stays at `max_sentences` sentences or fewer,
+    so a long monologue still reads as several timestamped lines. Returns [(start_s, end_s, speaker, text)]."""
+    out = []
+    for s, e, text in mic:
+        w = words(text)
+        if not w:
+            continue
+        near = [x for x in sys_ if x[0] < e + window and x[1] > s - window]
+        theirs = [y for x in near for y in words(x[2])]
+        if theirs:
+            same = sum(b.size for b in difflib.SequenceMatcher(None, w, theirs, autojunk=False).get_matching_blocks())
+            if same / len(w) >= echo:
+                continue
+        out.append((s, e, me + MUTED if muted and is_muted(s, e, muted) else me, text.strip()))
+    out += [(s, e, them, text.strip()) for s, e, text in sys_ if words(text)]
+    out.sort(key=lambda x: (x[0], x[2]))
+    lines = []
+    for s, e, who, text in out:
+        if lines and lines[-1][2] == who and s - lines[-1][1] < gap and sentences(lines[-1][3] + " " + text) <= max_sentences:
+            lines[-1] = (lines[-1][0], max(e, lines[-1][1]), who, lines[-1][3] + " " + text)
+        else:
+            lines.append((s, e, who, text))
+    return lines
+
+
+def gap_text(sec):
+    m = round(sec / 60)
+    return f"— reconnected after {m} min —" if m >= 1 else f"— reconnected after {max(1, round(sec))} s —"
+
+
+def join_segments(parts):
+    """parts: [(offset_s, gap_before_s, lines)] -> one line list on the call's clock with a marker line at each gap."""
+    out = []
+    for off, gap, lines in parts:
+        if out or gap:
+            if gap is not None and (out or gap):
+                out.append((off, off, GAP, gap_text(gap)))
+        out += [(s + off, e + off, who, t) for s, e, who, t in lines]
+    return out
+
+
+def parse_srt(text):
+    segs = []
+    for block in re.split(r"\n\s*\n", text.replace("\r", "").strip()):
+        m = re.search(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)\s*\n(.*)", block, re.S)
+        if m:
+            g = [int(x) for x in m.groups()[:8]]
+            segs.append((g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000, g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000,
+                         " ".join(m.group(9).split())))
+    return segs
+
+
+def line_md(s, who, t):
+    """One transcript line: "[00:00:11] **Nate:** ..."; spoken while muted: "**Nate** _(muted)_: ..."; a gap marker."""
+    if not who:
+        return t
+    if who == GAP:
+        return f"_{t}_"
+    if who.endswith(MUTED):
+        return f"[{core.clock(s)}] **{who[:-len(MUTED)]}** _(muted)_: {t}"
+    return f"[{core.clock(s)}] **{who}:** {t}"
+
+
+def plain_line(s, who, t):
+    if not who:
+        return t
+    if who == GAP:
+        return t
+    return f"[{core.clock(s)}] {who}: {t}"
+
+
+# ---------------------------------------------------------------- summary (Claude Code, optional)
+SUMMARY_PROMPT = """Summarise this recorded call or meeting. {me} recorded it: \
+lines labelled {me} are {me}'s microphone and lines labelled "Them" are everyone else on the call (the call audio). \
+{context}Notes {me} typed during the call are included; treat them as {me}'s own observations.{muted}{gaps}
+
+Reply in Markdown with exactly these two sections and nothing else:
+
+### Summary
+3 to 7 bullets covering what the transcript actually contains: who was there, the purpose of the call, the key points, \
+decisions made, any numbers, prices or dates, and the next steps. Use only what is in the transcript; do not guess. \
+Do not label what kind of call it is unless that is useful to know, and do not list topics that did not come up.
+
+### Action items
+One line per task: "- [ ] Owner: task (due date if one was said)". Owner is {me}, Them, or a person named in the \
+call. Write "- None stated." if there are none.
+
+"""
+SUMMARY_SYSTEM = "You summarise recorded calls and meetings. Follow the requested format exactly."
+
+
+def summary_prompt(me, company=None, project=None, muted=False, gaps=False):
+    ctx = " and ".join(x for x in (f"the company or contact {company}" if company else "", f"the project {project}" if project else "") if x)
+    return SUMMARY_PROMPT.format(
+        me=me, context=f"For context, this call is filed under {ctx}. " if ctx else "",
+        muted=f" Lines marked (muted) were spoken while {me} was muted in the call app, so the others did not hear them."
+        if muted else "",
+        gaps=" A line like \"— reconnected after 2 min —\" marks where the call dropped and was rejoined; it is one call." if gaps else "")
+
+
+def background_block(parts):
+    """Optional background (calendar, email, project records) for the summary; capped."""
+    parts = [p.strip() for p in parts if p and p.strip()]
+    if not parts:
+        return ""
+    text = "\n\n".join(parts)[:4000]
+    return ("Background, only to help you understand who is speaking and what they refer to. Do not summarise it and "
+            "do not state anything from it that the transcript does not support:\n" + text + "\n\n")
+
+
+def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False):
+    p = os.path.join(core.sdir(sid), "summary.md")
+    if os.path.exists(p):
+        return open(p).read()
+    exe = shutil.which("claude")
+    if not exe or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY"):
+        return None
+    show("summarising")
+    body = summary_prompt(me, company, project, muted, gaps) + (background or "")
+    if notes:
+        body += "Notes typed during the call:\n" + "\n".join(notes) + "\n\n"
+    body += "Transcript:\n" + transcript
+    # Lean run: a pinned model, no tools, no MCP servers, no settings/CLAUDE.md and a one-line system prompt, so a summary
+    # costs the transcript and not the whole Claude Code prompt (about 600 tokens of overhead instead of ~3K).
+    cmd = [exe, "-p", "--output-format", "json", "--model", core.cfg().get("summary_model") or "sonnet", "--tools", "",
+           "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
+           "--system-prompt", SUMMARY_SYSTEM]
+    try:
+        r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=900, cwd=core.sdir(sid))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"callrec: summary skipped ({e})", file=sys.stderr)
+        return None
+    try:
+        j = json.loads(r.stdout)
+    except ValueError:
+        j = {}
+    text = (j.get("result") or "").strip() if isinstance(j, dict) else ""
+    if r.returncode or j.get("is_error") or "### Summary" not in text:
+        print(f"callrec: summary skipped (claude exit {r.returncode})", file=sys.stderr)
+        return None
+    u = j.get("usage") or {}
+    core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
+        "model": ", ".join(j.get("modelUsage") or {}) or core.cfg().get("summary_model"), "total_cost_usd": j.get("total_cost_usd"),
+        **{k: u.get(k) for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}})
+    text = text[text.index("### Summary"):]
+    open(p, "w").write(text + "\n")
+    return text
+
+
+# ---------------------------------------------------------------- the record
+def who_line(a):
+    n, e = a.get("name"), a.get("email")
+    return f"{n} <{e}>" if n and e else n or e or "?"
+
+
+def render(sid, transcript, summary, notes):
+    m = core.meta(sid)
+    when = datetime.fromtimestamp(m.get("started") or 0).astimezone()
+    key, label = m.get("key"), m.get("label")
+    ev = m.get("event") or {}
+    company = "personal (not shared)" if key in (None, "personal") and not m.get("integration") else \
+        (f"{label} ({key})" if label and label != key else key) or "not set"
+    title = f"# Call with {label or key}" if key and key != "personal" else f"# {ev['title']}" if ev.get("title") else "# Call (personal)"
+    L = [title, "", f"- company: {company}", f"- project: {m.get('project') or ''}",
+         f"- integration: {m.get('integration') or 'none (personal)'}", f"- date: {when.strftime('%Y-%m-%d %H:%M %Z')}",
+         f"- duration: {core.minutes(m.get('duration'))}", f"- participants: {m.get('participants', '')}"]
+    if ev.get("title"):
+        L.append(f"- event: {ev['title']}")
+    att = [a for a in ev.get("attendees") or [] if not a.get("self")]
+    if att:
+        L.append("- attendees: " + "; ".join(who_line(a) for a in att))
+    if m.get("also_joined"):
+        L.append("- also joined: " + ", ".join(m["also_joined"]))
+    elif m.get("names") and not att:
+        L.append("- seen in the call: " + ", ".join(m["names"]))
+    L += [f"- recorded by: {core.my_name()}", f"- source: {m.get('source', 'recorded')}", f"- audio: {core.sdir(sid)}", ""]
+    L += ["## Summary", "", summary.replace("### ", "#### ").replace("#### Summary\n", "").strip() if summary else
+          "_No summary (Claude Code not installed or the summary step failed). The full transcript is below._", ""]
+    if notes:
+        L += ["## Notes (typed during the call)", ""] + [f"- {n}" for n in notes] + [""]
+    L += ["## Transcript", "", transcript, ""]
+    return "\n".join(L)
+
+
+def compress(sid):
+    """Keep the audio small on disk: WAV -> m4a once transcribed (the JSON transcripts are cached alongside)."""
+    ff = shutil.which("ffmpeg")
+    if not ff or os.environ.get("CALLREC_KEEP_WAV"):
+        return
+    for s in core.segments(sid):
+        for t in ("mic", "sys"):
+            w = core.seg_file(sid, t + ".wav", s["n"])
+            if os.path.exists(w) and os.path.exists(w[:-4] + ".json") or (os.path.exists(w) and peak(w) <= 0.003):
+                if subprocess.run([ff, "-nostdin", "-loglevel", "error", "-y", "-i", w, "-c:a", "aac", "-b:a", "48k",
+                                   w[:-4] + ".m4a"], capture_output=True).returncode == 0:
+                    os.remove(w)

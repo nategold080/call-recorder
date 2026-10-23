@@ -1,0 +1,88 @@
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from callrec import library as cl
+
+
+def mk(root, cid, company, started, text="hello", personal=False):
+    d = root / cid
+    d.mkdir()
+    co = "personal (not shared)" if personal else company
+    (d / "transcript.md").write_text(
+        f"# Call\n\n- company: {co}\n- date: 2026-10-23 10:00 EDT\n- duration: 5 min\n- participants: A, B\n"
+        f"- recorded by: nate\n\n## Summary\n\n- First point about {company}.\n\n#### Action items\n- Send deck\n\n"
+        f"## Transcript\n\n[00:00:07] **Nate:** {text}\n[00:00:09] **Them:** reply\n")
+    (d / "meta.json").write_text(json.dumps({"id": cid, "started": started, "key": "personal" if personal else company}))
+    (d / "mic.m4a").write_bytes(b"x")
+
+
+def test_build_two_calls(tmp_path):
+    mk(tmp_path, "c1", "me", 1, personal=True)
+    mk(tmp_path, "c2", "Acme", 2, text="<script>alert(1)</script>")
+    html = open(cl.build(str(tmp_path))).read()
+    assert "Personal" in html and "Acme" in html and "c1" in html and "c2" in html
+    assert "<script>alert(1)" not in html and "\\u003cscript\\u003ealert(1)" in html
+    assert html.index('"id": "c2"') < html.index('"id": "c1"')  # newest first
+    calls = cl.load_calls(str(tmp_path))
+    assert calls[0]["actions"] == ["Send deck"] and calls[0]["audio"] == ["mic.m4a"]
+
+
+def test_size_50(tmp_path):
+    for i in range(50):
+        mk(tmp_path, f"c{i}", "Acme", i, text="word " * 200)
+    assert os.path.getsize(cl.build(str(tmp_path))) < 1_000_000
+
+
+def test_company_from_meta(tmp_path):
+    mk(tmp_path, "c1", "acme.com", 1)
+    (tmp_path / "c1" / "meta.json").write_text(json.dumps({"id": "c1", "started": 1, "key": "acme.com", "label": "Acme"}))
+    mk(tmp_path, "c2", "x", 2)
+    (tmp_path / "c2" / "transcript.md").write_text("# Call\n\n- company: not set\n\n## Transcript\n\n")
+    (tmp_path / "c2" / "meta.json").write_text(json.dumps({"id": "c2", "started": 2, "key": None}))
+    got = {c["id"]: c["company"] for c in cl.load_calls(str(tmp_path))}
+    assert got == {"c1": "Acme", "c2": "Unfiled"}  # filed after processing -> meta wins; no company is not "Personal"
+
+
+def test_open_uses_browser_and_fragment(tmp_path):
+    mk(tmp_path, "2026-10-23-004207", "Acme", 5)
+    runs = []
+    real_run, real_browser = cl.subprocess.run, cl.browser
+    cl.subprocess.run, cl.browser = (lambda a, **k: runs.append(a)), (lambda: "com.google.chrome")
+    try:
+        url = cl.open_call("latest", str(tmp_path))
+    finally:
+        cl.subprocess.run, cl.browser = real_run, real_browser
+    assert url == "file://" + str(tmp_path) + "/index.html#2026-10-23-004207"
+    assert runs == [["open", "-b", "com.google.chrome", url]]
+
+
+def test_muted_lines(tmp_path):
+    mk(tmp_path, "c1", "Acme", 1, text="hello\n[00:00:11] **Nate** _(muted)_: not heard by them")
+    lines = cl.load_calls(str(tmp_path))[0]["lines"]
+    assert ["00:00:11", "Nate (muted)", "not heard by them"] in lines and ["00:00:07", "Nate", "hello"] in lines
+
+
+
+def test_resumed_call_gap_line_and_segment_audio(tmp_path):
+    d = tmp_path / "c3"
+    d.mkdir()
+    (d / "transcript.md").write_text("# Call\n\n- company: Acme\n\n## Summary\n\n- x\n\n## Transcript\n\n"
+                                     "[00:00:07] **Nate:** before\n\n_\u2014 reconnected after 2 min \u2014_\n\n[00:03:01] **Them:** after\n")
+    (d / "meta.json").write_text(json.dumps({"id": "c3", "started": 3, "key": "acme.com", "label": "Acme"}))
+    for f in ("mic.m4a", "sys.m4a", "mic.2.m4a", "sys.2.m4a"):
+        (d / f).write_bytes(b"x")
+    c = cl.parse_call(str(d))
+    assert [l[1] for l in c["lines"]] == ["Nate", "\u2014", "Them"] and "reconnected after 2 min" in c["lines"][1][2]
+    assert c["audio"] == ["mic.m4a", "sys.m4a", "mic.2.m4a", "sys.2.m4a"]
+
+
+if __name__ == "__main__":  # no pytest needed: python3 tests/test_library.py
+    import pathlib, tempfile
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            with tempfile.TemporaryDirectory() as t:
+                fn(pathlib.Path(os.path.realpath(t)))
+            print("PASS", name)
+    print("ALL PASSED")

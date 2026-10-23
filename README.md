@@ -1,0 +1,156 @@
+# Nate's Call Recorder
+
+A botless call recorder for macOS. It records your microphone and the call audio (system output) as two separate
+tracks on your Mac, so nothing joins the call. Afterwards it transcribes them locally with Whisper, labels who said
+what (you, and everyone else on the call), optionally summarises the call with Claude Sonnet through your own
+Claude Code CLI, and adds it to a local call library you browse in your browser.
+
+It lives in the menu bar: it offers to record when a call app starts using the mic, stops as soon as the call ends,
+and lets you resume a dropped call into the same record. Projects can register as **integrations**, so a call with
+someone they know is filed there automatically (for example, the fractional-ops team hub).
+
+## Install
+
+Needs macOS 14.2+ (for system audio), Homebrew, the Xcode command line tools and Python 3.
+
+```sh
+git clone https://github.com/nategold080/call-recorder ~/git-mirrors/call-recorder
+~/git-mirrors/call-recorder/install.sh            # --small-model for older Macs, --no-menubar, --no-selftest
+```
+
+`install.sh` installs `whisper-cpp` and `ffmpeg`, downloads the Whisper model (large-v3-turbo by default) and the
+Silero VAD model into `~/.cache/call-recorder/models` (sha256-checked), builds `~/Applications/Nate's Call
+Recorder.app`, writes the `callrec` command to `~/.local/bin`, starts the menu-bar app at login and runs a 5-second
+self-test. It is safe to re-run. It never replaces the app while a call is recording.
+
+Upgrading from the fractional-ops copy (`tools/call.py`): `install.sh` runs `callrec migrate` first. That moves
+`~/fractional-ops-calls` to `~/call-recorder` (leaving a symlink), `~/.config/fractional-ops/calls.json` to
+`~/.config/call-recorder/config.json`, and the models to the new cache folder. The bundle id stays
+`com.fractional-ops.callrecorder`, so macOS keeps the Microphone and System Audio grants.
+
+## Permissions
+
+System Settings > Privacy & Security:
+
+- **Microphone**: allow Nate's Call Recorder (your side of the call).
+- **Screen & System Audio Recording**: allow it under **System Audio Recording Only** (the other side).
+- **Accessibility** (optional): lets it read the call app's mute button (lines you said while muted are marked
+  `(muted)`) and the participant names shown in the call window. The app is ad-hoc signed, so macOS drops this grant
+  on every rebuild: remove the old entry and add the app again after running `install.sh`.
+
+`callrec selftest` checks the microphone, system audio and Accessibility, and says what to fix.
+
+## Google Calendar and Gmail (optional)
+
+With Google connected, the calendar event happening at the start of a call gives the title, the attendees and the
+Meet link. Attendee emails are used to match the call to an integration, and recent email threads with the attendees
+(subjects and snippets only, capped) are given to the summary as background. Without Google, everything still works:
+you just pick who the call was with afterwards.
+
+One-time setup, with your own OAuth client:
+
+1. In the [Google Cloud Console](https://console.cloud.google.com/), create a project (or use one), and enable the
+   **Google Calendar API** and the **Gmail API**.
+2. Configure the OAuth consent screen (External is fine) and add your Google address as a **test user**.
+3. Create credentials: **OAuth client ID**, application type **Desktop app**. Download the JSON.
+4. Run `callrec google connect --credentials ~/path/to/client_secret.json` and approve in the browser.
+
+Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is stored in
+`~/.config/call-recorder/google_token.json` (mode 600). `callrec google status` shows the connection;
+`callrec google disconnect` deletes the token (also revoke it at myaccount.google.com if you like).
+
+## How a call goes
+
+- **Start**: when a call app (Zoom, Meet in a browser, FaceTime, Teams, Slack, ...) starts using the mic, a corner
+  card offers to record (or it records automatically, if you turn that on). You can also start from the menu or with
+  `callrec start`.
+- **Who it was with**: at the start it looks up the calendar event, then asks each integration whether it knows the
+  attendees (or the participant names seen in the call window). One clear match files the call there with no
+  questions. Otherwise, after the call a card asks who it was with, offering the matched candidates first. A call
+  that matches nothing stays **personal**: kept on this Mac only.
+- **Stop**: recording stops as soon as the call app releases the mic (about 1 s debounce, so a device switch doesn't
+  end it). You get "Call ended. Recording stopped." and, if needed, the who-was-it-with card. Then it transcribes,
+  summarises and files in the background; the menu bar shows progress and a View Transcript card when done.
+- **Resume**: if a new call starts within 15 minutes of the last recording and looks like the same call (same
+  calendar event or Meet link, otherwise the same app), the card offers **Resume [call]** or **New Recording**.
+  Resuming adds a new audio segment to the same call folder; the transcript is rebuilt as one record with correct
+  timestamps and a "— reconnected after 2 min —" line, and the integration's record is updated, not duplicated.
+  Also: menu > Resume Last Call (shown for 15 minutes after a stop), or `callrec resume [id]`.
+
+## Integrations
+
+A project opts in by putting a `.callrecorder.json` at its root; you register it with `callrec projects add <path>`
+(`projects list`, `projects remove <path>`).
+
+```json
+{"name": "fractional-ops",
+ "match": {"domains": [], "title_keywords": [], "lookup": ["python3", "tools/call_hook.py", "lookup"]},
+ "file": ["python3", "tools/call_hook.py", "file"],
+ "context": ["python3", "tools/call_hook.py", "context"],
+ "suggest": ["python3", "tools/call_hook.py", "suggest"]}
+```
+
+Matching uses any of: attendee email `domains`, `title_keywords` in the calendar event title, or a `lookup` command.
+Every command runs in the project folder with JSON on stdin:
+
+| command | stdin | stdout |
+|---|---|---|
+| `lookup` | `{"emails", "names", "title", "query"}` | JSON list `[{"key", "label", "project"?}]`, best first; `[]` = no match. For `query` (text you typed) it resolves domains, emails or names; for emails/names it returns only what it already knows. |
+| `suggest` | `{}` | JSON list `[{"key", "label"}]`, recent first, for the picker |
+| `context` | `{"key", "label", "emails", "names", "title"}` | plain text added to the summary prompt (capped at 2000 chars) |
+| `file` | payload: `id, key, label, project, started, duration, participants, source, app, me, transcript, event, names, ref, segments`; argv gets `<transcript.md> <meta.json>` | `{"ref", "label"?, "project"?}`; non-zero exit = not filed |
+
+`ref` is set when a resumed call is re-filed: the hook should update that record instead of creating a new one.
+Example: fractional-ops (`tools/call_hook.py`) writes `hub/calls/<you>/<date>-<company>.md`, emits a `call_held`
+event and pushes to the team hub.
+
+A target in the CLI is `personal`, `<integration>:<key>` (e.g. `fractional-ops:acme.com`), or free text that the
+integrations' `lookup` resolves.
+
+## CLI
+
+```
+callrec start [target] [--app Zoom]     record mic + call audio (keeps going if the terminal closes)
+callrec stop [target] [--detach]        stop, transcribe, summarise, file
+callrec note "text"                     timestamped note into the running call
+callrec resume [id]                     continue a call as a new segment
+callrec status [--json] | list          what's recording / recent calls
+callrec file <call|latest> <target>     file a saved call (or "personal")
+callrec add <target> <file|latest>      import audio (wav/m4a/mp3...) or a transcript (.txt/.srt)
+callrec open [call] | library           open / rebuild the call library
+callrec suggest [--json] [--call ID]    picker candidates
+callrec event [--json]                  the calendar event and matches right now (debug)
+callrec projects add|remove|list [path]
+callrec google connect --credentials P | status | disconnect
+callrec selftest | menubar [--off] | config [--model M] | migrate
+```
+
+## Files and config
+
+- `~/.config/call-recorder/config.json`: `audio_dir`, `model`, `language`, `detect` (offer to record),
+  `auto_record`, `auto_stop`, `resume_window_min`, `summary`, `summary_model`, `name` (your speaker label),
+  `projects`, `google_credentials`. Most are toggled from the menu's Settings.
+- `~/call-recorder/<id>/`: one folder per call: `mic.wav`/`sys.wav` (compressed to `.m4a` after transcription;
+  resumed segments are `mic.2.wav`, ...), Whisper JSON, `mute.json`, `participants.json`, `notes.jsonl`,
+  `summary.md`, `transcript.md`, `meta.json`, `watch.log`. `~/call-recorder/index.html` is the call library.
+- Models: `~/.cache/call-recorder/models`.
+
+## Privacy
+
+- Audio never leaves your Mac. Transcription is local (whisper.cpp).
+- Transcripts stay local unless a call is filed to an integration; then that project's own hook decides what it
+  shares (fractional-ops shares the transcript and summary with the team, never the audio).
+- The summary is made by your own Claude Code CLI (a lean run: no tools, no MCP, no settings). Turn it off in
+  Settings > Summarize Calls with Claude.
+- Google access is read-only; only the current event and the subjects/snippets of a few recent threads with the
+  attendees are read, and only to identify the call and give the summary context.
+- Participant names and the mute state are read locally from the call window through Accessibility; nothing is sent
+  anywhere and failures are silent.
+
+## Troubleshooting
+
+- `callrec selftest`: records 5 s while speaking a phrase and checks both tracks and the transcript.
+- `callrec status`: mic/system levels and the call app's mute state while recording.
+- `~/call-recorder/<id>/watch.log`: when the call app took and released the mic and when auto-stop fired;
+  `recorder.log` and `process.log` are beside it.
+- Mute markers or names missing after a rebuild: re-grant Accessibility (see Permissions).
