@@ -43,12 +43,16 @@ echo "$HASH" > "$APP/Contents/Resources/build-hash"
 # Sign with the stable local identity so TCC grants survive rebuilds; ad hoc (new cdhash every build) only as a fallback.
 SIGN_ID="Call Recorder Local Signing"
 ./signing.sh >/dev/null 2>&1 || true
-if ! security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then
-  echo "WARNING: signing identity \"$SIGN_ID\" unavailable: signing ad hoc, so macOS will ask for permissions again after this build" >&2
-  SIGN_ID=-
+sign_all() {   # sign_all <identity>: the binary, then the bundle
+  codesign --force --sign "$1" --identifier com.fractional-ops.callrecorder "$BIN" >/dev/null 2>&1 \
+    && codesign --force --sign "$1" --identifier com.fractional-ops.callrecorder "$APP" >/dev/null 2>&1
+}
+WARN="WARNING: could not sign with \"$SIGN_ID\" (missing, or the keychain prompt was denied): signed ad hoc instead, so macOS will ask for Microphone / System Audio / Accessibility again after this build. Re-run install.sh and enter your Mac login password + \"Always Allow\" if you want it to stick."
+if security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then
+  sign_all "$SIGN_ID" || { echo "$WARN" >&2; sign_all - || echo "WARNING: ad-hoc signing failed too; the app is unsigned" >&2; }
+else
+  echo "$WARN" >&2
+  sign_all - || echo "WARNING: ad-hoc signing failed too; the app is unsigned" >&2
 fi
-codesign --force --sign "$SIGN_ID" --identifier com.fractional-ops.callrecorder "$BIN" >/dev/null 2>&1
-codesign --force --sign "$SIGN_ID" --identifier com.fractional-ops.callrecorder "$APP" >/dev/null 2>&1 \
-  || { echo "codesign failed"; exit 1; }
 touch "$APP"   # so Finder and the Dock pick up the new icon
 echo "built $APP"

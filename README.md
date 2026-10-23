@@ -17,14 +17,17 @@ About 15 minutes, once, on your own Mac. The repo is private: Nate must add your
    summaries and live assist use it), and `gh auth login` done as the GitHub account Nate invited. The installer
    brings in the Xcode command line tools prompt, Python 3.12+, `whisper-cpp` and `ffmpeg` if they are missing.
 2. **Install.** From your fractional-ops checkout run `./setup.sh` (it clones this repo to `~/git-mirrors/call-recorder`,
-   runs `install.sh`, and registers fractional-ops with `callrec projects add`). Set `HUB_PERSON` in `secrets.env`
-   first so your transcript label is your name, or run `callrec config --name Example User` later. Without fractional-ops:
+   runs `install.sh`, and registers fractional-ops with `callrec projects add`). setup.sh asks for your hub name (`./setup.sh --person example-user`
+   skips the question) so your transcript label is your name, or run `callrec config --name Example User` later. Re-running it
+   pulls and installs the latest recorder. Without fractional-ops:
    `gh repo clone nategold080/call-recorder ~/git-mirrors/call-recorder && ~/git-mirrors/call-recorder/install.sh`.
    It downloads about 2.1 GB of models (large-v3-turbo 1.6 GB, small.en 0.5 GB, Silero VAD) once; use `--small-model`
    on a slow Mac.
    The first build creates a local self-signed code-signing certificate ("Call Recorder Local Signing") in your login
-   keychain; you may see one keychain "Always Allow" prompt on the first sign. Click it. Signing every build with it
-   keeps the macOS permissions across updates.
+   keychain; the first sign may ask for your **Mac login password** once: enter it and click **Always Allow**. Signing every
+   build with it keeps the macOS permissions across updates. If you deny it, the build still works (signed ad hoc, with a
+   warning) but macOS re-asks for permissions after each update. The installer also puts `callrec` on your PATH
+   (`~/.zshrc`): **open a new Terminal tab** after it finishes.
 3. **Accept the permission prompts** when the 5-second self-test runs: **Microphone**, **System Audio Recording**
    (System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only) and
    **Accessibility** (add Nate's Call Recorder by hand; it is optional but gives mute markers and participant names).

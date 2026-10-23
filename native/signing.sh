@@ -3,7 +3,7 @@
 # Signing every build with the same certificate keeps the app's designated requirement stable, so macOS keeps the
 # Accessibility / Microphone / System Audio grants across rebuilds (ad-hoc signing gives each build a new cdhash).
 # The certificate is self-signed and NOT trusted as a root; codesign does not need trust.
-# The first codesign may show one keychain "Always Allow" dialog: click it once. Exit 0 if the identity is usable.
+# The first codesign may show one keychain dialog asking for your Mac login password: enter it and click "Always Allow" (once). Exit 0 if the identity is usable.
 #   native/signing.sh
 set -euo pipefail
 ID="Call Recorder Local Signing"

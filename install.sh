@@ -3,7 +3,7 @@
 #   ./install.sh [--small-model] [--model NAME] [--no-menubar] [--no-selftest]
 # Installs whisper-cpp + ffmpeg, migrates an old fractional-ops install (config, calls, models), downloads the Whisper
 # model and the Silero VAD model from the official whisper.cpp Hugging Face repos into ~/.cache/call-recorder/models
-# (resumable, sha256-checked), builds "Nate's Call Recorder.app", writes the ~/.local/bin/callrec command, writes
+# (resumable, sha256-checked), builds "Nate's Call Recorder.app", symlinks the callrec command into ~/.local/bin (and onto PATH via ~/.zshrc), writes
 # ~/.config/call-recorder/config.json, starts the menu-bar app and runs a 5-second self-test.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -30,6 +30,7 @@ PY="$(newpy)" || {
 MODELS="$HOME/.cache/call-recorder/models"
 NAME="Nate's Call Recorder"
 SHIM_DIR="$HOME/.local/bin"
+SHIM_REAL_DIR="$HOME/.local/share/call-recorder"
 CLI() { PYTHONPATH="$REPO" "$PY" -m callrec "$@"; }
 step() { printf '\n== %s\n' "$*"; }
 
@@ -103,10 +104,18 @@ native/signing.sh || echo "note: no local signing certificate; the app will be s
 native/build.sh
 
 step "callrec command ($SHIM_DIR/callrec)"
-mkdir -p "$SHIM_DIR"
-printf '#!/bin/sh\nPYTHONPATH="%s" exec "%s" -m callrec "$@"\n' "$REPO" "$PY" > "$SHIM_DIR/callrec"
-chmod +x "$SHIM_DIR/callrec"
-case ":$PATH:" in *":$SHIM_DIR:"*) ;; *) echo "note: add $SHIM_DIR to your PATH to run 'callrec' directly" ;; esac
+mkdir -p "$SHIM_DIR" "$SHIM_REAL_DIR"
+printf '#!/bin/sh\nPYTHONPATH="%s" exec "%s" -m callrec "$@"\n' "$REPO" "$PY" > "$SHIM_REAL_DIR/callrec"
+chmod +x "$SHIM_REAL_DIR/callrec"
+ln -sf "$SHIM_REAL_DIR/callrec" "$SHIM_DIR/callrec"
+# Put ~/.local/bin on PATH for new terminals (idempotent): zsh -> ~/.zshrc, bash -> ~/.bash_profile.
+case "$(basename "${SHELL:-zsh}")" in bash) RC="$HOME/.bash_profile" ;; *) RC="$HOME/.zshrc" ;; esac
+if ! grep -qs '\.local/bin' "$RC"; then
+  printf '\n# added by Call Recorder install\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$RC"
+  echo "added ~/.local/bin to PATH in $RC: open a NEW Terminal window or tab so 'callrec' works"
+else
+  case ":$PATH:" in *":$SHIM_DIR:"*) ;; *) echo "open a NEW Terminal window or tab so 'callrec' is on your PATH" ;; esac
+fi
 CLI config --model "$MODEL" ${NAME_ARG:+--name "$NAME_ARG"}
 
 if [ "$MENUBAR" = 1 ]; then
