@@ -28,6 +28,10 @@ About 15 minutes, once, on your own Mac. The repo is private: Nate must add your
    build with it keeps the macOS permissions across updates. If you deny it, the build still works (signed ad hoc, with a
    warning) but macOS re-asks for permissions after each update. The installer also puts `callrec` on your PATH
    (`~/.zshrc`): **open a new Terminal tab** after it finishes.
+   **Setup Checklist.** On first launch (and whenever something required is missing) the menu bar app opens
+   **Setup Checklist…** (also in its menu): live status and a fix button for each permission, Claude Code login,
+   Google, Call Recorder Mic, the OpenAI key, the project integration, the Whisper models and the self-test, so steps
+   3-6 can be done from there. `callrec doctor` prints the same list in Terminal (`--json` for scripts).
 3. **Accept the permission prompts** when the 5-second self-test runs: **Microphone**, **System Audio Recording**
    (System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only) and
    **Accessibility** (add Nate's Call Recorder by hand; it is optional but gives mute markers and participant names).

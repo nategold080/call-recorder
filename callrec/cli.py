@@ -15,6 +15,8 @@
   callrec menubar [--off]                 Nate's Call Recorder in the menu bar, starts at login
   callrec config [--model M] [--name N]  write the config / move data from the fractional-ops layout
   callrec keys set openai|openrouter|typesafe [KEY] | list     decision-model keys for live assist (keys.env, 600)
+  callrec doctor [--json]                 setup checklist: permissions, models, Claude, Google, mic, keys, self-test
+  callrec models fetch                    download any missing Whisper model (resumable, verified)
 
 <target> is "personal", "<project>:<key>" (e.g. fractional-ops:acme.com) or a domain, email or company name that a
 registered project knows. <call> is an id from `list`, or "latest". A call that matches no project stays personal:
@@ -821,6 +823,8 @@ def selftest():
     if not ok_mic:
         print(f"  -> System Settings > Privacy & Security > Microphone: allow {core.APP_NAME}")
     good = ok_sys and ok_mic and match >= 0.6 and res["labelled"]
+    res["passed"] = bool(good)
+    core.write_json(os.path.join(core.CACHE, "selftest.json"), res)
     print("SELFTEST " + ("PASSED" if good else "FAILED"))
     return good
 
@@ -980,6 +984,9 @@ def main(argv=None):
     if cmd == "keys":      # decision-model API keys: keys set openrouter|typesafe|openai [KEY] | list
         from .assist import decide
         return decide.keys_main(a)
+    if cmd in ("doctor", "models"):  # setup checklist (the menu bar app's Setup Checklist window reads --json)
+        from . import doctor
+        return doctor.main(a) if cmd == "doctor" else doctor.models_main(a)
     if cmd == "assist":    # live assist engine: run | on | off | status
         from .assist import engine
         return engine.main(a)

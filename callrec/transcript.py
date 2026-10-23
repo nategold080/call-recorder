@@ -342,6 +342,11 @@ def summarize(sid, transcript, notes, me, company, show, project=None, muted=Fal
     text = (j.get("result") or "").strip() if isinstance(j, dict) else ""
     if r.returncode or j.get("is_error") or "### Summary" not in text:
         print(f"callrec: summary skipped (claude exit {r.returncode})", file=sys.stderr)
+        if r.returncode:
+            from . import doctor
+            problem = doctor.claude_problem()
+            if problem:   # the transcript is saved; say why there is no summary instead of skipping it quietly
+                core.notify("No summary for this call", problem)
         return None
     u = j.get("usage") or {}
     core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {

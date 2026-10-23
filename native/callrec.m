@@ -865,10 +865,332 @@ static int cmd_permissions(void) {
 
 // ---------------------------------------------------------------- menu bar
 @interface Bar : NSObject <NSApplicationDelegate, NSMenuDelegate>
+- (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done;
+- (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done;
+- (NSDictionary *)rec;
+- (BOOL)flag:(NSString *)k default:(BOOL)d;
+- (void)setCfg:(NSString *)k to:(id)v;
 @end
 
 static NSString *S(id x) { return [x isKindOfClass:NSString.class] && [x length] ? x : nil; }  // JSON null/"" -> nil
 static NSDictionary *D(id x) { return [x isKindOfClass:NSDictionary.class] ? x : nil; }
+
+// ---------------------------------------------------------------- setup checklist (callrec doctor --json, live)
+// A window listing each setup item with its status and a button that fixes it. The rows come from `callrec doctor
+// --json`; the three permissions belong to this app, so it writes what macOS says to permissions.json first and the
+// doctor (also `callrec doctor` in Terminal) reads that. Opens by itself on first launch and when a required item is
+// missing; Setup Checklist… in the menu opens it any time.
+static NSString *perms_file(void) {
+  NSString *p = NSProcessInfo.processInfo.environment[@"CALLREC_PERMS"];
+  return p.length ? p : [NSHomeDirectory() stringByAppendingPathComponent:@".cache/call-recorder/permissions.json"];
+}
+static void write_permissions(void) {
+  NSDictionary *now = @{@"mic": mic_status(), @"system_audio": tcc_status(@"kTCCServiceAudioCapture"),
+                        @"accessibility": ax_trusted() ? @"granted" : @"not granted"};
+  static NSDictionary *last; static double lastT;
+  if ([now isEqual:last] && host_now() - lastT < 600) return;
+  last = now; lastT = host_now();
+  [NSFileManager.defaultManager createDirectoryAtPath:perms_file().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  NSMutableDictionary *d = [now mutableCopy];
+  d[@"ts"] = @([[NSDate date] timeIntervalSince1970]);
+  write_json(d, perms_file());
+}
+// "callrec: x" / a Python traceback / nothing -> one sentence a teammate can act on.
+static NSString *friendly_error(NSString *o) {
+  NSString *t = [o ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSString *low = t.lowercaseString;
+  if ([low containsString:@"not logged in"] || [low containsString:@"please run /login"] || [low containsString:@"invalid api key"])
+    return @"Claude Code is not logged in on this Mac, so summaries and Live Assist can't run. Open the Setup Checklist and click Log In.";
+  if ([t hasPrefix:@"callrec: record, transcribe"])  // the usage text: this callrec predates the command the app ran
+    return @"The callrec scripts on this Mac are older than the app. Update with ./install.sh (or ./setup.sh in fractional-ops) and try again.";
+  if ([t containsString:@"Traceback (most recent call last)"]) {
+    NSString *lastLine = @"";
+    for (NSString *ln in [t componentsSeparatedByString:@"\n"]) {
+      NSString *s = [ln stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+      if (s.length) lastLine = s;
+    }
+    return [NSString stringWithFormat:@"Something went wrong inside callrec (%@). The Setup Checklist shows anything that is missing.", lastLine];
+  }
+  if ([t hasPrefix:@"callrec: "]) t = [t substringFromIndex:9];
+  if (t.length > 900) t = [[t substringToIndex:900] stringByAppendingString:@"…"];
+  return t.length ? t : @"No details were given. The Setup Checklist shows anything that is missing.";
+}
+
+@interface SetupFlipped : NSView
+@end
+@implementation SetupFlipped
+- (BOOL)isFlipped { return YES; }  // rows start at the top of the scroll view
+@end
+
+@interface SetupWindow : NSObject <NSWindowDelegate>
+@property (nonatomic, readonly) NSInteger missing;   // required items still to fix, as of the last check (-1: not checked)
+- (instancetype)initWithBar:(Bar *)bar;
+- (void)show;
+- (void)checkAtLaunch;
+- (void)refresh;
+@end
+
+@implementation SetupWindow {
+  __weak Bar *bar;
+  NSWindow *win;
+  NSStackView *rows;
+  NSTextField *summary;
+  NSArray *items;
+  NSMutableSet *busy;     // item ids whose fix is running
+  BOOL checking;
+  NSTimer *timer;
+}
+- (instancetype)initWithBar:(Bar *)b {
+  if ((self = [super init])) { bar = b; busy = [NSMutableSet set]; _missing = -1; }
+  return self;
+}
+- (void)check:(void (^)(void))then {
+  if (checking) return;
+  checking = YES;
+  write_permissions();
+  [bar call:@[@"doctor", @"--json"] then:^(NSString *o, int code) {
+    self->checking = NO;
+    NSDictionary *j = D([NSJSONSerialization JSONObjectWithData:[o dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data] options:0 error:nil]);
+    if (j) {
+      self->items = [j[@"items"] isKindOfClass:NSArray.class] ? j[@"items"] : @[];
+      self->_missing = [j[@"needs_setup"] isKindOfClass:NSArray.class] ? [j[@"needs_setup"] count] : 0;
+    } else {
+      self->items = @[@{@"id": @"doctor", @"title": @"callrec", @"status": @"missing", @"required": @YES,
+                        @"detail": friendly_error(o), @"hint": @"run install.sh again"}];
+      self->_missing = 1;
+    }
+    [self render];
+    if (then) then();
+  }];
+}
+// First launch (no setup_seen in the config) or a required item missing: open the checklist, never during a call.
+- (void)checkAtLaunch {
+  [self check:^{
+    if ([self->bar rec]) return;
+    if (![self->bar flag:@"setup_seen" default:NO] || self->_missing > 0) [self show];
+  }];
+}
+- (void)show {
+  if (![bar flag:@"setup_seen" default:NO]) [bar setCfg:@"setup_seen" to:@YES];
+  if (!win) [self build];
+  [self render];
+  [NSApp activateIgnoringOtherApps:YES];
+  [win makeKeyAndOrderFront:nil];
+  [self check:nil];
+  [timer invalidate];
+  timer = [NSTimer timerWithTimeInterval:4 target:self selector:@selector(poll) userInfo:nil repeats:YES];
+  [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+- (void)refresh { [self check:nil]; }
+- (void)poll { if (win.isVisible) [self check:nil]; else { [timer invalidate]; timer = nil; } }
+- (void)windowWillClose:(NSNotification *)n { [timer invalidate]; timer = nil; }
+
+- (void)build {
+  win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 600, 700)
+                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                                      backing:NSBackingStoreBuffered defer:NO];
+  win.title = @"Setup Checklist";
+  win.releasedWhenClosed = NO;
+  win.delegate = self;
+  win.minSize = NSMakeSize(480, 360);
+  NSTextField *head = [NSTextField wrappingLabelWithString:[NSString stringWithFormat:
+      @"Get %@ ready for your first call. Fix anything marked in red; grey items are optional extras. "
+       "This list updates by itself.", APP_NAME]];
+  head.font = [NSFont systemFontOfSize:12];
+  head.textColor = NSColor.secondaryLabelColor;
+  rows = [NSStackView new];
+  rows.orientation = NSUserInterfaceLayoutOrientationVertical;
+  rows.alignment = NSLayoutAttributeLeading;
+  rows.spacing = 10;
+  rows.edgeInsets = NSEdgeInsetsMake(4, 0, 4, 0);
+  NSScrollView *sv = [NSScrollView new];
+  sv.hasVerticalScroller = YES;
+  sv.drawsBackground = NO;
+  NSView *doc = [SetupFlipped new];
+  doc.translatesAutoresizingMaskIntoConstraints = NO;
+  rows.translatesAutoresizingMaskIntoConstraints = NO;
+  [doc addSubview:rows];
+  sv.documentView = doc;
+  [NSLayoutConstraint activateConstraints:@[
+    [rows.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor], [rows.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor],
+    [rows.topAnchor constraintEqualToAnchor:doc.topAnchor], [rows.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
+    [doc.widthAnchor constraintEqualToAnchor:sv.contentView.widthAnchor]]];
+  summary = [NSTextField labelWithString:@""];
+  summary.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+  NSButton *done = [NSButton buttonWithTitle:@"Done" target:win action:@selector(performClose:)];
+  done.keyEquivalent = @"\r";
+  NSStackView *foot = [NSStackView stackViewWithViews:@[summary, [NSView new], done]];
+  [foot setHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView *all = [NSStackView stackViewWithViews:@[head, sv, foot]];
+  all.orientation = NSUserInterfaceLayoutOrientationVertical;
+  all.alignment = NSLayoutAttributeLeading;
+  all.spacing = 12;
+  all.edgeInsets = NSEdgeInsetsMake(16, 18, 14, 18);
+  all.translatesAutoresizingMaskIntoConstraints = NO;
+  [win.contentView addSubview:all];
+  [NSLayoutConstraint activateConstraints:@[
+    [all.leadingAnchor constraintEqualToAnchor:win.contentView.leadingAnchor], [all.trailingAnchor constraintEqualToAnchor:win.contentView.trailingAnchor],
+    [all.topAnchor constraintEqualToAnchor:win.contentView.topAnchor], [all.bottomAnchor constraintEqualToAnchor:win.contentView.bottomAnchor],
+    [head.widthAnchor constraintEqualToAnchor:all.widthAnchor constant:-36], [sv.widthAnchor constraintEqualToAnchor:all.widthAnchor constant:-36],
+    [foot.widthAnchor constraintEqualToAnchor:all.widthAnchor constant:-36]]];
+  [sv setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationVertical];
+  [win center];
+}
+
+- (NSView *)rowFor:(NSDictionary *)it {
+  NSString *st = S(it[@"status"]) ?: @"unknown";
+  NSString *sym = [st isEqual:@"ok"] ? @"checkmark.circle.fill" : [st isEqual:@"missing"] ? @"xmark.circle.fill"
+                : [st isEqual:@"optional"] ? @"circle.dashed" : @"questionmark.circle";
+  NSColor *col = [st isEqual:@"ok"] ? NSColor.systemGreenColor : [st isEqual:@"missing"] ? NSColor.systemRedColor
+               : [st isEqual:@"optional"] ? NSColor.tertiaryLabelColor : NSColor.systemOrangeColor;
+  NSImageView *iv = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:sym accessibilityDescription:st] ?: [NSImage new]];
+  iv.contentTintColor = col;
+  iv.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightRegular];
+  [iv setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSTextField *title = [NSTextField labelWithString:[NSString stringWithFormat:@"%@%@", S(it[@"title"]) ?: @"?",
+                                                     [it[@"required"] boolValue] ? @"" : @"  (optional)"]];
+  title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+  NSTextField *detail = [NSTextField wrappingLabelWithString:S(it[@"detail"]) ?: @""];
+  detail.font = [NSFont systemFontOfSize:11];
+  detail.textColor = NSColor.secondaryLabelColor;
+  detail.selectable = NO;
+  [detail setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView *text = [NSStackView stackViewWithViews:@[title, detail]];
+  text.orientation = NSUserInterfaceLayoutOrientationVertical;
+  text.alignment = NSLayoutAttributeLeading;
+  text.spacing = 2;
+  [text setHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSMutableArray *views = [NSMutableArray array];  // the button or spinner, kept at the row's trailing edge
+  NSDictionary *f = D(it[@"fix"]);
+  NSString *iid = S(it[@"id"]) ?: @"";
+  if ([busy containsObject:iid]) {
+    NSProgressIndicator *spin = [NSProgressIndicator new];
+    spin.style = NSProgressIndicatorStyleSpinning;
+    spin.controlSize = NSControlSizeSmall;
+    [spin startAnimation:nil];
+    NSTextField *w = [NSTextField labelWithString:@"Working…"];
+    w.font = [NSFont systemFontOfSize:11];
+    [views addObjectsFromArray:@[spin, w]];
+  } else if (f && S(f[@"label"]) && (![st isEqual:@"ok"] || [iid isEqual:@"selftest"] || [iid isEqual:@"openai"])) {
+    NSButton *b = [NSButton buttonWithTitle:f[@"label"] target:self action:@selector(fix:)];
+    b.identifier = iid;
+    b.controlSize = NSControlSizeRegular;
+    if ([st isEqual:@"missing"]) b.bezelColor = NSColor.controlAccentColor;
+    [views addObject:b];
+  }
+  NSStackView *row = [NSStackView stackViewWithViews:@[iv, text]];
+  for (NSView *v in views) [row addView:v inGravity:NSStackViewGravityTrailing];
+  row.alignment = NSLayoutAttributeCenterY;
+  row.spacing = 10;
+  return row;
+}
+
+- (void)render {
+  if (!win) return;
+  for (NSView *v in rows.arrangedSubviews.copy) { [rows removeArrangedSubview:v]; [v removeFromSuperview]; }
+  for (NSDictionary *it in items) {
+    if (![it isKindOfClass:NSDictionary.class]) continue;
+    NSView *r = [self rowFor:it];
+    [rows addArrangedSubview:r];
+    [r.widthAnchor constraintEqualToAnchor:rows.widthAnchor].active = YES;
+  }
+  if (!items) summary.stringValue = @"Checking…";
+  else if (_missing > 0) summary.stringValue = [NSString stringWithFormat:@"%ld required item%@ to fix", (long)_missing, _missing == 1 ? @"" : @"s"];
+  else summary.stringValue = @"Ready for your first call.";
+  summary.textColor = _missing > 0 ? NSColor.systemRedColor : NSColor.systemGreenColor;
+}
+
+- (NSDictionary *)itemNamed:(NSString *)iid {
+  for (NSDictionary *it in items) if ([S(it[@"id"]) isEqual:iid]) return it;
+  return nil;
+}
+- (void)fix:(NSButton *)b {
+  NSString *iid = b.identifier;
+  NSDictionary *f = D([self itemNamed:iid][@"fix"]);
+  NSString *kind = S(f[@"kind"]);
+  id arg = f[@"arg"];
+  if ([kind isEqual:@"perm"]) [self permission:S(arg)];
+  else if ([kind isEqual:@"cli"] && [arg isKindOfClass:NSArray.class]) [self run:arg item:iid input:nil];
+  else if ([kind isEqual:@"terminal"] && S(arg)) [self terminal:arg];
+  else if ([kind isEqual:@"url"] && S(arg)) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:arg]];
+  else if ([kind isEqual:@"key"] && S(arg)) [self askKey:arg item:iid];
+  else if ([kind isEqual:@"folder"]) [self addProject:iid];
+}
+- (void)run:(NSArray *)args item:(NSString *)iid input:(NSString *)input {
+  [busy addObject:iid];
+  [self render];
+  [bar call:args input:input then:^(NSString *o, int code) {
+    [self->busy removeObject:iid];
+    if (code) [self problem:[NSString stringWithFormat:@"%@ did not finish", S([self itemNamed:iid][@"title"]) ?: @"That step"] text:o];
+    else if ([iid isEqual:@"selftest"]) [self problem:@"Self-Test Passed" text:@"Microphone, call audio and transcription all work. You are ready for a call."];
+    [self check:nil];
+  }];
+}
+- (void)problem:(NSString *)title text:(NSString *)o {
+  NSAlert *a = [NSAlert new];
+  a.messageText = title;
+  a.informativeText = friendly_error(o);
+  [a beginSheetModalForWindow:win completionHandler:nil];
+}
+// Microphone and System Audio: ask macOS directly the first time (its own prompt), else open the right Settings pane.
+- (void)permission:(NSString *)which {
+  NSDictionary *panes = @{@"mic": @"Privacy_Microphone", @"audio": @"Privacy_ScreenCapture", @"ax": @"Privacy_Accessibility"};
+  void (^pane)(void) = ^{
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?"
+                                                                stringByAppendingString:panes[which] ?: @""]]];
+  };
+  if ([which isEqual:@"mic"] && [mic_status() isEqual:@"not asked"]) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
+      dispatch_async(dispatch_get_main_queue(), ^{ [self check:nil]; });
+    }];
+  } else if ([which isEqual:@"audio"] && [tcc_status(@"kTCCServiceAudioCapture") isEqual:@"not asked"]) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_LAZY);
+    void (*req)(CFStringRef, CFDictionaryRef, void (^)(BOOL)) = h ? dlsym(h, "TCCAccessRequest") : NULL;
+    if (req) req(CFSTR("kTCCServiceAudioCapture"), NULL, ^(BOOL ok) { dispatch_async(dispatch_get_main_queue(), ^{ [self check:nil]; }); });
+    else pane();
+  } else if ([which isEqual:@"ax"]) {
+    if (!ax_prompt()) pane();
+  } else pane();
+}
+// Commands that need a real terminal (Homebrew, `claude auth login`): a .command file opened in Terminal.
+- (void)terminal:(NSString *)cmd {
+  NSString *sh = [NSString stringWithFormat:@"#!/bin/zsh\nexport PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n%@\n"
+                   "echo\necho 'Done. Close this window; the Setup Checklist updates by itself.'\n", cmd];
+  NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"callrec-setup.command"];
+  NSURL *term = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.Terminal"];
+  if (![sh writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil] || !term) {
+    [self problem:@"Could Not Open Terminal" text:[@"Run this in Terminal: " stringByAppendingString:cmd]];
+    return;
+  }
+  [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0700} ofItemAtPath:path error:nil];
+  [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:path]] withApplicationAtURL:term
+                          configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+}
+// The key goes to `callrec keys set` on stdin (never argv, never shown); keys.env is mode 600.
+- (void)askKey:(NSString *)provider item:(NSString *)iid {
+  NSAlert *a = [NSAlert new];
+  a.messageText = [NSString stringWithFormat:@"%@ API Key", [provider isEqual:@"openai"] ? @"OpenAI" : provider.capitalizedString];
+  a.informativeText = @"Paste the key. It is saved on this Mac only (~/.config/call-recorder/keys.env) and never shown again.";
+  NSSecureTextField *f = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 300, 24)];
+  a.accessoryView = f;
+  [a addButtonWithTitle:@"Save"];
+  [a addButtonWithTitle:@"Cancel"];
+  a.window.initialFirstResponder = f;
+  [a beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    NSString *k = [f.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (r == NSAlertFirstButtonReturn && k.length) [self run:@[@"keys", @"set", provider] item:iid input:[k stringByAppendingString:@"\n"]];
+  }];
+}
+- (void)addProject:(NSString *)iid {
+  NSOpenPanel *p = [NSOpenPanel openPanel];
+  p.canChooseDirectories = YES; p.canChooseFiles = NO; p.allowsMultipleSelection = NO;
+  p.message = @"Choose the project folder (a repo with a .callrecorder.json file, e.g. your fractional-ops checkout).";
+  p.prompt = @"Register";
+  [p beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r == NSModalResponseOK && p.URL.path) [self run:@[@"projects", @"add", p.URL.path] item:iid input:nil];
+  }];
+}
+@end
 static NSString *clock_str(int s) {
   return s >= 3600 ? [NSString stringWithFormat:@"%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60] : [NSString stringWithFormat:@"%d:%02d", s / 60, s % 60];
 }
@@ -1972,6 +2294,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSString *asking;         // call app whose `resumable` check is in flight
   double assistBusy;        // host_now() when a `callrec assist on/off` started, 0 when none runs
   Assist *assist;           // the live assist panel, hotkeys and socket (armed only while it runs for this recording)
+  SetupWindow *setup;       // Setup Checklist… (callrec doctor)
 }
 
 - (NSString *)cfgPath {
@@ -1994,7 +2317,8 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (NSString *)audioDir { return [(S(cfg[@"audio_dir"]) ?: @"~/call-recorder") stringByExpandingTildeInPath]; }
 
 // Run the callrec CLI (cfg.python -m callrec, with PYTHONPATH = cfg.repo); the reply (stdout) arrives on the main queue.
-- (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done {
+- (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done { [self call:args input:nil then:done]; }
+- (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done {
   NSTask *t = [NSTask new];
   t.executableURL = [NSURL fileURLWithPath:S(cfg[@"python"]) ?: @"/usr/bin/python3"];
   t.arguments = [@[@"-m", @"callrec"] arrayByAddingObjectsFromArray:args];
@@ -2014,12 +2338,19 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   dispatch_group_enter(g);
   dispatch_group_enter(g);
   t.terminationHandler = ^(NSTask *x) { status = x.terminationStatus; dispatch_group_leave(g); };
+  NSPipe *in = input ? [NSPipe pipe] : nil;  // stdin for secrets (`keys set`): never on the command line
+  if (in) t.standardInput = in;
   NSError *e = nil;
   if (![t launchAndReturnError:&e]) {  // callers still hear back (and clear their busy flags); they show the error
     NSString *msg = [@"Could not run callrec: " stringByAppendingString:e.localizedDescription ?: @"launch failed"];
     if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(msg, 127); });
     else [self alert:@"Could not run callrec" text:e.localizedDescription];
     return;
+  }
+  if (in) {
+    NSFileHandle *wh = in.fileHandleForWriting;
+    [wh writeData:[input dataUsingEncoding:NSUTF8StringEncoding]];
+    [wh closeFile];
   }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     outData = [rh readDataToEndOfFile];
@@ -2069,7 +2400,11 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   // of this ad-hoc-signed app resets the grant); if it's denied, nothing is marked.
   NSString *ver = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
   if (!ax_trusted() && ![S(cfg[@"ax_prompted"]) isEqual:ver]) { [self setCfg:@"ax_prompted" to:ver]; ax_prompt(); }
+  setup = [[SetupWindow alloc] initWithBar:self];
+  write_permissions();  // for `callrec doctor` in Terminal: the permissions are this app's, not Terminal's
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self->setup checkAtLaunch]; });
 }
+- (void)showSetup { [setup show]; }
 
 // A pid from state.json is alive only if it is a real positive number and kill(pid, 0) succeeds or fails with EPERM
 // (exists, not ours). ESRCH, a missing pid, 0 or a negative value (kill(0/-n) signals a process group) is not alive.
@@ -2224,6 +2559,9 @@ static BOOL pid_alive(id v) {
 
   add(m, @"Open Call Library", @selector(openLibrary), @"l");
   add(m, @"Prep Cards & Terms…", @selector(prepUI), nil);
+  [setup refresh];  // async: the count below is from the previous check
+  add(m, setup.missing > 0 ? [NSString stringWithFormat:@"Setup Checklist (%ld to Fix)…", (long)setup.missing] : @"Setup Checklist…",
+      @selector(showSetup), nil);
   NSMenu *recent = [NSMenu new];
   recent.autoenablesItems = NO;
   NSArray *ids = [self recentCalls:8];
@@ -2266,8 +2604,10 @@ static BOOL pid_alive(id v) {
 - (void)alert:(NSString *)title text:(NSString *)text {
   [NSApp activateIgnoringOtherApps:YES];
   NSAlert *a = [NSAlert new];
-  a.messageText = title; a.informativeText = text ?: @"";
-  [a runModal];
+  a.messageText = title; a.informativeText = friendly_error(text);  // never a raw traceback or an empty box
+  [a addButtonWithTitle:@"OK"];
+  [a addButtonWithTitle:@"Setup Checklist…"];
+  if ([a runModal] == NSAlertSecondButtonReturn) [self showSetup];
 }
 
 - (void)start { [self startFor:nil]; }

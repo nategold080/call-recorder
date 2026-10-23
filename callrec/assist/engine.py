@@ -1394,6 +1394,12 @@ def main(argv):
         if not matched(m):
             print(f"assist stays off for {sid}: personal or unmatched call (turn it on from the menu or `callrec assist on`)")
             return 0
+        from .. import doctor
+        problem = doctor.claude_problem()
+        if problem:
+            print(f"assist not started: {problem}", file=sys.stderr)
+            core.notify("Live Assist is off", problem)
+            return 1
         lk = engine_lock()
         if lk is None:
             print("assist already running; not starting a second one", file=sys.stderr)
@@ -1404,6 +1410,10 @@ def main(argv):
         if running():
             print(f"assist already running for {running()['sid']}")
             return 0
+        from .. import doctor
+        problem = doctor.claude_problem()
+        if problem:          # say why now, instead of an engine that dies quietly in the background
+            sys.exit(problem)
         from .. import cli
         cli.bg(["assist", "run", sid], os.path.join(core.sdir(sid), "assist.log"))
         print(f"assist on for {sid}")
