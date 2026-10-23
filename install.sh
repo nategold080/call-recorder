@@ -8,17 +8,25 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REPO="$(pwd)"
-MODEL="" MENUBAR=1 SELFTEST=1
+MODEL="" MENUBAR=1 SELFTEST=1 NAME_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --small-model) MODEL=small.en ;;   # ~3x faster, a little less accurate: for older or busy Macs
     --model) MODEL="$2"; shift ;;
+    --name) NAME_ARG="$2"; shift ;;   # your speaker label in transcripts (default: first name of this Mac account)
     --no-menubar) MENUBAR=0 ;;
     --no-selftest) SELFTEST=0 ;;
   esac
   shift
 done
-PY="$(command -v python3)"
+# callrec needs Python 3.12+ (the macOS-bundled python3 is 3.9): use a new enough one, else install it with Homebrew.
+newpy() { for c in python3.14 python3.13 python3.12 python3; do p=$(command -v "$c" 2>/dev/null) || continue
+  "$p" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null && { echo "$p"; return; }; done; return 1; }
+xcode-select -p >/dev/null 2>&1 || { echo "Apple command line tools missing: run 'xcode-select --install', wait for it to finish, then re-run"; exit 1; }
+PY="$(newpy)" || {
+  command -v brew >/dev/null || { echo "Python 3.12+ is needed and there is no Homebrew: install https://brew.sh then re-run"; exit 1; }
+  brew install python@3.13 && PY="$(newpy)" || { echo "could not install Python 3.12+"; exit 1; }
+}
 MODELS="$HOME/.cache/call-recorder/models"
 NAME="Nate's Call Recorder"
 SHIM_DIR="$HOME/.local/bin"
@@ -98,7 +106,7 @@ mkdir -p "$SHIM_DIR"
 printf '#!/bin/sh\nPYTHONPATH="%s" exec "%s" -m callrec "$@"\n' "$REPO" "$PY" > "$SHIM_DIR/callrec"
 chmod +x "$SHIM_DIR/callrec"
 case ":$PATH:" in *":$SHIM_DIR:"*) ;; *) echo "note: add $SHIM_DIR to your PATH to run 'callrec' directly" ;; esac
-CLI config --model "$MODEL"
+CLI config --model "$MODEL" ${NAME_ARG:+--name "$NAME_ARG"}
 
 if [ "$MENUBAR" = 1 ]; then
   step "Menu bar"

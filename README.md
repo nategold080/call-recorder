@@ -9,13 +9,39 @@ It lives in the menu bar: it offers to record when a call app starts using the m
 and lets you resume a dropped call into the same record. Projects can register as **integrations**, so a call with
 someone they know is filed there automatically (for example, the fractional-ops team hub).
 
+## Teammate setup (Example User, Example Collaborator)
+
+About 15 minutes, once, on your own Mac. The repo is private: Nate must add your GitHub account as a collaborator first.
+
+1. **Prerequisites.** macOS 14.2+, [Homebrew](https://brew.sh), Claude Code installed and logged in (`claude` works;
+   summaries and live assist use it), and `gh auth login` done as the GitHub account Nate invited. The installer
+   brings in the Xcode command line tools prompt, Python 3.12+, `whisper-cpp` and `ffmpeg` if they are missing.
+2. **Install.** From your fractional-ops checkout run `./setup.sh` (it clones this repo to `~/git-mirrors/call-recorder`,
+   runs `install.sh`, and registers fractional-ops with `callrec projects add`). Set `HUB_PERSON` in `secrets.env`
+   first so your transcript label is your name, or run `callrec config --name Example User` later. Without fractional-ops:
+   `gh repo clone nategold080/call-recorder ~/git-mirrors/call-recorder && ~/git-mirrors/call-recorder/install.sh`.
+   It downloads about 2.1 GB of models (large-v3-turbo 1.6 GB, small.en 0.5 GB, Silero VAD) once; use `--small-model`
+   on a slow Mac.
+3. **Accept the permission prompts** when the 5-second self-test runs: **Microphone**, **System Audio Recording**
+   (System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only) and
+   **Accessibility** (add Nate's Call Recorder by hand; it is optional but gives mute markers and participant names).
+   Re-run `callrec selftest` after granting; it says what is still missing.
+4. **Connect Google:** `callrec google connect`, approve in the browser (read-only Calendar and Gmail; the team's
+   built-in client is used. If Google says the app is unverified: Advanced > Go to Example Desktop client).
+5. **Push-to-ask mic:** `callrec install-mic` (a macOS password dialog; sound blips for a second). Then in Meet
+   choose **Call Recorder Mic** as the microphone (Zoom: Settings > Audio).
+6. **Two-minute self-test:** run `callrec selftest` (it must pass: mic, system audio, transcript). Add two prep
+   cards (`callrec prep add-card "How much does it cost?" "Starts at ..."`), start a Meet with a friend or a second
+   device, turn on **Live Assist** in the menu bar, have them ask your card question, and check the card appears.
+   Hang up and check `callrec open` shows the transcript.
+
 ## Install
 
-Needs macOS 14.2+ (for system audio), Homebrew, the Xcode command line tools and Python 3.
+Needs macOS 14.2+ (for system audio), Homebrew and the Xcode command line tools. Python 3.12+ is installed with Homebrew if missing (the macOS-bundled python3 is too old).
 
 ```sh
 git clone https://github.com/nategold080/call-recorder ~/git-mirrors/call-recorder
-~/git-mirrors/call-recorder/install.sh            # --small-model for older Macs, --no-menubar, --no-selftest
+~/git-mirrors/call-recorder/install.sh            # --name Example User, --small-model for older Macs, --no-menubar, --no-selftest
 ```
 
 `install.sh` installs `whisper-cpp` and `ffmpeg`, downloads the Whisper model (large-v3-turbo by default) and the

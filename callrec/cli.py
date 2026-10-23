@@ -13,7 +13,7 @@
   callrec event                           the calendar event and project match the recorder would use right now
   callrec selftest                        5-second check: plays a phrase through the speakers and records it
   callrec menubar [--off]                 Nate's Call Recorder in the menu bar, starts at login
-  callrec config [--model M] | migrate    write the config / move data from the fractional-ops layout
+  callrec config [--model M] [--name N]  write the config / move data from the fractional-ops layout
 
 <target> is "personal", "<project>:<key>" (e.g. fractional-ops:acme.com) or a domain, email or company name that a
 registered project knows. <call> is an id from `list`, or "latest". A call that matches no project stays personal:
@@ -801,11 +801,13 @@ def menubar(off=False):
           else f"could not start {core.APP_NAME}: {r.stderr.strip()}")
 
 
-def init_config(model=None):
+def init_config(model=None, name=None):
     c = core.read_json(core.cfg_path()) or {}
-    c.update(repo=core.REPO, python=shutil.which("python3") or sys.executable)
+    c.update(repo=core.REPO, python=sys.executable)
     if model:
         c["model"] = model
+    if name:
+        c["name"] = name.split()[0]
     for k, v in core.DEFAULTS.items():
         c.setdefault(k, v)
     os.makedirs(os.path.dirname(core.cfg_path()), exist_ok=True)
@@ -949,7 +951,7 @@ def main(argv=None):
     elif cmd == "menubar":
         menubar("--off" in flags)
     elif cmd == "config":
-        init_config(opt(a, "--model"))
+        init_config(opt(a, "--model"), opt(a, "--name"))
     elif cmd == "migrate":
         migrate()
     elif cmd == "projects":
