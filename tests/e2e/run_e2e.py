@@ -750,6 +750,14 @@ def assess(sid):
         if early:
             raw_first.append(f"{ti[:40]!r} raw shown {t_final - early[0]['t']:.1f}s before")
     check("panel never shows the raw question before the final title", not raw_first, "; ".join(raw_first)[:240])
+    # AUTO mode, a question the gate skips (personal): the panel must not change at all, not even a brief ack
+    keys = [x["key"] for x in tl]
+    if "personal" in keys and T0:
+        i = keys.index("personal")
+        a, b = T0 + tl[i]["start"], T0 + (tl[i + 1]["start"] if i + 1 < len(tl) else tl[i]["end"] + 6)
+        flicker = [p for p in renders if a <= p["t"] < b]
+        check("auto mode: a skipped personal question changes nothing on the panel", not flicker,
+              "; ".join(f"ack={p.get('ack')} {p.get('title', '')[:40]!r}" for p in flicker)[:240])
     # push-to-ask
     ptt = json.load(open(os.path.join(cdir, "ptt.json"))) if os.path.exists(os.path.join(cdir, "ptt.json")) else None
     spans = (ptt if isinstance(ptt, list) else (ptt or {}).get("spans")) or []
