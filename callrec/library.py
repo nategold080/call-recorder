@@ -90,6 +90,7 @@ def parse_call(d):
             lines.append(["", "—", ln.strip().strip("_")])
         elif ln.strip() and lines:
             lines[-1][2] += " " + ln.strip()
+    lines = _pull_answers(lines)
     assist = []
     for ln in secs.get("assist", []):
         m = ASSIST.match(ln.strip())
@@ -127,6 +128,24 @@ def _secs(ts):
     for p in ts.split(":"):
         n = n * 60 + int(p)
     return n
+
+
+def _pull_answers(lines, window=15):
+    """Move each ANSWER row to sit directly beneath the to-assistant line it answers (call_t within `window` s)."""
+    out, used = list(lines), set()
+    for l in lines:
+        if l[1] == "@assist" or not l[1].endswith("(to assistant)") or not l[0]:
+            continue
+        t0 = _secs(l[0])
+        for j, a in enumerate(lines):
+            if j in used or a[1] != "@assist" or a[3] != "ANSWER" or not a[0]:
+                continue
+            if 0 <= _secs(a[0]) - t0 <= window:
+                used.add(j)
+                out = [x for x in out if x is not a]
+                out.insert(next(k for k, x in enumerate(out) if x is l) + 1, a)
+                break
+    return out
 
 
 def _merge_assist(lines, assist):
@@ -250,7 +269,10 @@ code{background:var(--btn);padding:2px 6px;border-radius:5px;word-break:break-al
 .badge{font-size:10px;font-weight:600;letter-spacing:.05em;padding:0 7px;line-height:17px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--mute);flex:none}
 .badge.TERM,.badge.CARD,.badge.ANSWER,.badge.FILLER{background:transparent;color:var(--mute)}
 .as small,.pi small{color:var(--mute)}
-.bub.ptt{background:transparent;border:1px dashed var(--me)}
+.bub.ptt,.line.me .bub.ptt{background:transparent;border:1px dashed var(--me)}
+.tag{display:inline-block;font-size:10px;font-weight:600;letter-spacing:.04em;line-height:15px;padding:0 6px;margin-left:6px;border-radius:999px;border:1px solid var(--line);color:var(--mute);vertical-align:1px;text-transform:none}
+.tag.ptt{border-color:var(--me);color:var(--me)}
+.line.muted .bub{border-style:dotted}.line.muted .bub>span{color:var(--ink2)}
 .pi{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}.pi .body{flex:1;min-width:0}
 .pi .a{color:var(--mute);white-space:pre-wrap}
 .form{display:grid;gap:6px;margin:8px 0}.form input,.form textarea,.form select,.btns select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
@@ -311,8 +333,10 @@ function renderCall(){
       if(l[4])t.append(el("b",0,l[4]+(l[5]?" \u2192 ":"")));
       t.append(document.createTextNode(l[5]));
       r.onclick=()=>r.classList.toggle("open");V.append(r);return}
-    const r=el("div","line "+(isMe(c,l[1])?"me":"them")),bb=el("div","bub"+(/\(to assistant\)$/.test(l[1])?" ptt":""));
-    bb.append(el("b",0,l[1]),document.createTextNode(l[2]));
+    const mt=/^(.*?)\s*\((to assistant|muted)\)$/.exec(l[1]),nm=mt?mt[1]:l[1],ptt=mt&&mt[2]==="to assistant",mu=mt&&mt[2]==="muted";
+    const r=el("div","line "+(isMe(c,nm)?"me":"them")+(mu?" muted":"")),bb=el("div","bub"+(ptt?" ptt":""));
+    const nb=el("b",0,nm);if(ptt)nb.append(el("span","tag ptt","To assistant"));if(mu)nb.append(el("span","tag","muted"));
+    bb.append(nb,el("span",0,l[2]));
     r.append(el("div","ts",l[0]),bb);V.append(r);
   });
   if(!c.lines.length)V.append(el("div","empty","No transcript."));

@@ -114,3 +114,19 @@ if __name__ == "__main__":  # no pytest needed: python3 tests/test_library.py
                 fn(pathlib.Path(os.path.realpath(t)))
             print("PASS", name)
     print("ALL PASSED")
+
+
+def test_to_assistant_and_muted(tmp_path):
+    d = tmp_path / "c1"
+    d.mkdir()
+    (d / "transcript.md").write_text(
+        "# Call\n\n- company: Acme\n- date: 2026-10-23 10:00 EDT\n- duration: 1 min\n- participants: A, B\n- recorded by: Nate\n\n"
+        "## Transcript\n\n[00:00:05] **Nate** _(to assistant)_: How should I price this?\n"
+        "[00:00:06] **Them:** Sure\n[00:00:09] **Nate** _(muted)_: Hold on.\n"
+        "> [00:00:12] Assist · ANSWER: How should I price this? → Quote per customer.\n")
+    (d / "meta.json").write_text(json.dumps({"id": "c1", "started": 1, "key": "Acme"}))
+    c = cl.load_calls(str(tmp_path))[0]["lines"]
+    assert c[0][1] == "Nate (to assistant)" and c[1][1] == "@assist" and c[1][3] == "ANSWER"   # answer pulled beneath
+    assert c[3][1] == "Nate (muted)"
+    html = open(cl.build(str(tmp_path))).read()
+    assert "To assistant" in html and ".tag" in html and "muted" in html
