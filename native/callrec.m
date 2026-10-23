@@ -1541,7 +1541,8 @@ PANEL_COLOR(hud_bg, rgba(0x1F2024, 0.94), rgba(0xF2F3F5, 0.96))
 }
 @end
 
-// The hint pill: a short line ("3 / 7", "Auto on") centered at the top of the card for a moment. High contrast
+// The hint pill: a short line ("3 / 7", "Auto on") for a moment, centered just outside the card (below it, or above
+// when there is no room below) in a small window of its own, so it never covers the question or the answer. High contrast
 // in both modes (near-black pill on a white card, light pill on a dark one) with a hairline edge and a soft shadow.
 @interface AssistPill : NSView
 @property(copy) NSString *text;
@@ -1752,6 +1753,7 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   AssistBG *bg;
   NSTextField *question, *autoDot, *strip, *ask;
   AssistPill *hud;
+  NSPanel *hudWin;  // the pill's own borderless window, a child of the panel while shown
   AssistPtt *pttView;
   float pttTestLevel;  // preview only: >0 overrides the mic level
   BOOL engineHints;  // the engine sends its own {"type":"hint"} lines: the local nav flash stays quiet
@@ -1831,6 +1833,7 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   [self removeTap];
   if (panel.isKeyWindow) [panel makeFirstResponder:nil];
   panel.allowKey = NO;
+  hudToken++; hud.hidden = YES; [panel removeChildWindow:hudWin]; [hudWin orderOut:nil];
   [panel orderOut:nil];  // kept, not released: a second window can't claim the "LiveAssistPanel" autosave name
 }
 
@@ -2238,9 +2241,21 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   hud.layer.shadowRadius = 4;
   hud.layer.shadowOffset = CGSizeMake(0, -1);
   hud.hidden = YES;
+  hudWin = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 10, 10) styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                        backing:NSBackingStoreBuffered defer:YES];
+  hudWin.opaque = NO;
+  hudWin.backgroundColor = NSColor.clearColor;
+  hudWin.hasShadow = NO;
+  hudWin.ignoresMouseEvents = YES;
+  hudWin.releasedWhenClosed = NO;
+  hudWin.level = panel.level;
+  hudWin.sharingType = panel.sharingType;
+  hudWin.collectionBehavior = panel.collectionBehavior;
+  hudWin.contentView.wantsLayer = YES;
+  [hudWin.contentView addSubview:hud];
   dots = [[AssistDots alloc] initWithFrame:NSZeroRect];
   dots.hidden = YES;
-  for (NSView *x in @[question, autoDot, scroll, dots, strip, ask, hud]) [bg addSubview:x];
+  for (NSView *x in @[question, autoDot, scroll, dots, strip, ask]) [bg addSubview:x];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(layout) name:NSWindowDidResizeNotification object:panel];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(panelResignedKey) name:NSWindowDidResignKeyNotification object:panel];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(userResized) name:NSWindowDidEndLiveResizeNotification object:panel];
@@ -2279,6 +2294,9 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (void)fit {
   if (fitting || panel.inLiveResize) return;
   if (noDebounce) { [self fitNow]; return; }
+  // A new card fits at once (no debounce), so its text never draws clipped in the old, smaller frame. The debounce
+  // still paces a streaming card's own growth.
+  if (![[self fitCardId] isEqual:fitId ?: @""]) { [self fitNow]; return; }
   if (fitPending) return;
   double wait = [self num:@"panel_resize_debounce_ms" def:150 lo:0 hi:5000] / 1000 - (host_now() - fitLast);
   if (wait <= 0) { [self fitNow]; return; }
@@ -2287,6 +2305,10 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     self->fitPending = NO;
     [self fitNow];
   });
+}
+- (NSString *)fitCardId {
+  NSDictionary *c = ack ? nil : card;
+  return ack ? [@"ack:" stringByAppendingString:S(ack[@"id"]) ?: @""] : S(c[@"id"]) ?: @"";
 }
 - (BOOL)waitingQuestion { return ack && [S(ack[@"state"]) isEqual:@"waiting_question"] && !S(ack[@"title"]).length; }
 - (void)fitNow {
@@ -2318,7 +2340,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (pttShown) { w = ceil(baseSize.width); h = ceil(MAX(minH, baseSize.height)); }  // push-to-ask card: the base size, not the card's
   NSDictionary *c = ack ? nil : card;
   BOOL streaming = !pttShown && [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
-  NSString *cid = ack ? [@"ack:" stringByAppendingString:S(ack[@"id"]) ?: @""] : S(c[@"id"]) ?: @"";
+  NSString *cid = [self fitCardId];
   if (streaming && [cid isEqual:fitId ?: @""]) {  // streaming: stable; grow only when needed, a line ahead
     if (h > NSHeight(f) + 0.5) h = MIN(maxH, h + 24);
     h = MAX(h, NSHeight(f)); w = MAX(w, NSWidth(f));
@@ -2333,14 +2355,20 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   x = MAX(NSMinX(vis), MIN(x, NSMaxX(vis) - w));
   NSRect to = NSMakeRect(x, NSMaxY(f) - h, w, h);
   fitting = YES;
-  if (panel.visible && !noDebounce) {  // grow or shrink, one short ease (top edge fixed)
+  // Growing snaps in the same pass as the new text (an eased grow would show the text clipped for a frame or two);
+  // shrinking eases (top edge fixed).
+  if (panel.visible && !noDebounce && shrink) {
     fitAnimating = YES;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-      ctx.duration = shrink ? 0.16 : 0.12;
+      ctx.duration = 0.16;
       ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
       [self->panel.animator setFrame:to display:YES];
     } completionHandler:^{ self->fitAnimating = NO; [self layout]; }];
   } else {
+    if (fitAnimating) [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {  // supersede an easing shrink
+      ctx.duration = 0;
+      [self->panel.animator setFrame:to display:NO];
+    }];
     [panel setFrame:to display:YES];
   }
   fitting = NO;
@@ -2394,11 +2422,17 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSRect b = bg.bounds;
   const CGFloat pad = 12, W = NSWidth(b), H = NSHeight(b);
   CGFloat y = 8;
-  // The hint pill floats over the top of the card, centered; it takes no room of its own, so it never resizes the panel.
+  // The hint pill sits just outside the card, centered (below it, or above it near the bottom of the screen): it never
+  // covers the card's text and takes no room in it, so it never resizes the panel.
   if (!hud.hidden) {
     NSSize ps = hud.fittingSize;
+    const CGFloat m = 6, gap = 4;  // m: room for the pill's shadow
     CGFloat hw = MIN(W - 2 * pad, ps.width);
-    hud.frame = NSMakeRect(floor((W - hw) / 2), H - 8 - ps.height, hw, ps.height);
+    NSRect f = panel.frame, vis = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
+    CGFloat ww = hw + 2 * m, wh = ps.height + 2 * m, wy = NSMinY(f) - gap - wh + m;
+    if (wy < NSMinY(vis)) wy = NSMaxY(f) + gap - m;
+    [hudWin setFrame:NSMakeRect(round(NSMidX(f) - ww / 2), wy, ww, wh) display:NO];
+    hud.frame = NSMakeRect(m, m, hw, ps.height);
     hud.needsDisplay = YES;
   }
   if (!ask.hidden) {
@@ -2458,12 +2492,19 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   hud.hidden = NO;
   hud.alphaValue = 1;
   [self layout];
+  if (panel.visible && hudWin.parentWindow != panel) [panel addChildWindow:hudWin ordered:NSWindowAbove];
+  if (panel.visible) [hudWin orderFrontRegardless];
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     if (t != self->hudToken) return;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
       ctx.duration = 0.35;
       self->hud.animator.alphaValue = 0;
-    } completionHandler:^{ if (t == self->hudToken) { self->hud.hidden = YES; [self layout]; } }];
+    } completionHandler:^{
+      if (t != self->hudToken) return;
+      self->hud.hidden = YES;
+      [self->panel removeChildWindow:self->hudWin];
+      [self->hudWin orderOut:nil];
+    }];
   });
 }
 
