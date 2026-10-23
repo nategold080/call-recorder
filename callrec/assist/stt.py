@@ -28,6 +28,10 @@ FRAME_S = FRAME / SR
 MODELS_DIR = os.path.expanduser("~/.cache/call-recorder/models")
 SILERO = "ggml-silero-v5.1.2.bin"
 VAD_BUDGET = 0.25  # hard cap (s) on the best-effort Silero check; it never gates the utterance event
+TAIL_PARTIAL = 0.2  # s of trailing silence after which the sys track decodes the whole utterance once ("tail" partial):
+                    # a speculative answer starts on it, and if no speech follows before the endpoint it IS the final
+                    # (no second decode: the final lands ~decode time sooner)
+TAIL_COVER = 0.15   # ... it may stand in for the final only if its audio runs at least this far past the last speech
 
 
 # ---------------------------------------------------------------- pure parts
@@ -357,6 +361,8 @@ class _Track:
         self.gen = 0  # utterance generation
         self.last_partial = 0.0
         self.speaking_since = None
+        self.tail_for = None  # ep.last a tail partial was taken for (one per stretch of trailing silence)
+        self.tail_job = None  # that tail partial's meta (pending or decoded): a candidate final may reuse it
 
     def path(self, d):
         return os.path.join(d, "%s%s.wav" % (self.name, "" if self.seg <= 1 else ".%d" % self.seg))
@@ -463,13 +469,20 @@ class LiveSTT:
             kind, tr, samples, meta = job
             if kind == "partial":
                 self.partial_pending = False
-                if meta["gen"] != tr.gen:
-                    continue  # utterance already finished
+                with self.lock:
+                    if meta["gen"] != tr.gen and not meta.get("final"):
+                        continue  # utterance already finished
             text = self._decode_samples(samples)
             if kind == "partial":
-                if text and meta["gen"] == tr.gen:
+                with self.lock:
+                    meta["text"], meta["done"] = text, True
+                    fin, live = meta.get("final"), meta["gen"] == tr.gen
+                if text and live:
                     self._emit({"type": "partial", "track": tr.name, "text": text, "t0": meta["t0"],
                                 "wall": time.time()})
+                if fin is not None:
+                    self._final_from_tail(tr, meta, fin)
+                continue
             elif text and not meta["drop"].is_set():
                 self._emit({"type": "utterance", "track": tr.name, "text": text, "t0": meta["t0"],
                             "t1": meta["t1"], "wall": time.time(), "end_wall": meta["end_wall"]})
@@ -526,6 +539,23 @@ class LiveSTT:
             if len(s) >= SR // 2:
                 self.partial_pending = True
                 self._job(1, ("partial", tr, s, {"gen": tr.gen, "t0": tr.ep.t0}))
+        elif tr.name == "sys" and tr.ep.state == "speaking" and not self.partial_pending \
+                and tr.tail_for != tr.ep.last and tr.tail.pos / SR - tr.ep.last >= TAIL_PARTIAL:
+            # Them stopped talking: decode the whole utterance now instead of waiting for the endpoint + a decode
+            tr.tail_for, tr.last_partial = tr.ep.last, now
+            a, b = max(0, int((tr.ep.t0 - 0.2) * SR)), tr.tail.pos
+            s = tr.tail.read(a, b)
+            if len(s) >= SR // 2:
+                self.partial_pending = True
+                meta = {"gen": tr.gen, "t0": tr.ep.t0, "last": tr.ep.last, "s1": b, "drop": threading.Event(),
+                        "vad": threading.Event()}
+                with self.lock:
+                    tr.tail_job = meta
+                if self.vad_exe and os.path.exists(self.vad_model) and not self.server.vad:
+                    threading.Thread(target=self._vad_check, args=(s, meta["drop"], meta["vad"]), daemon=True).start()
+                else:
+                    meta["vad"].set()
+                self._job(1, ("partial", tr, s, meta))
         # next segment
         if not len(data) and os.path.exists(nxt):
             if tr.ep.speaking and tr.ep.valid:
@@ -550,14 +580,39 @@ class LiveSTT:
     def _finish(self, tr, t0, last, flush=False):
         a = max(0, int((t0 - 0.2) * SR))
         b = int((last + 0.3) * SR)
-        samples = tr.tail.read(a, b)
-        tr.gen += 1
         meta = {"t0": t0, "t1": last, "end_wall": (tr.start_wall or time.time()) + last, "drop": threading.Event()}
+        with self.lock:
+            tj, tr.tail_job = tr.tail_job, None
+            gen0 = tr.gen
+            tr.gen += 1
+            if (not flush and tj is not None and tj["gen"] == gen0 and tj["last"] == last
+                    and tj["s1"] >= int((last + TAIL_COVER) * SR)):
+                # the tail partial heard all of it and no speech followed: it is the final (no second decode)
+                tj["final"] = meta
+                if not tj.get("done"):
+                    return            # the decode thread finishes it (_final_from_tail)
+            else:
+                tj = None
+        if tj is not None:
+            threading.Thread(target=self._final_from_tail, args=(tr, tj, meta), daemon=True).start()
+            return
+        samples = tr.tail.read(a, b)
         self._job(0 if tr.name == "sys" else 2, ("utt", tr, samples, meta))
         if self.vad_exe and os.path.exists(self.vad_model) and not self.server.vad:
             threading.Thread(target=self._vad_check, args=(samples, meta["drop"]), daemon=True).start()
 
-    def _vad_check(self, samples, drop):
+    def _final_from_tail(self, tr, tj, meta):
+        """Emit the final from a tail partial's text (after its Silero check, at most vad_budget), else decode as usual."""
+        if not tj["text"]:
+            samples = tr.tail.read(max(0, int((meta["t0"] - 0.2) * SR)), int((meta["t1"] + 0.3) * SR))
+            self._job(0 if tr.name == "sys" else 2, ("utt", tr, samples, meta))
+            return
+        tj["vad"].wait(self.vad_budget + 0.05)
+        if not tj["drop"].is_set():
+            self._emit({"type": "utterance", "track": tr.name, "text": tj["text"], "t0": meta["t0"],
+                        "t1": meta["t1"], "wall": time.time(), "end_wall": meta["end_wall"]})
+
+    def _vad_check(self, samples, drop, done=None):
         """Best-effort, off the hot path: set `drop` only if Silero clearly hears no speech within vad_budget.
         On timeout or any error the energy gate stands and the process is killed."""
         d = tempfile.mkdtemp(prefix="cr-vad-")
@@ -584,6 +639,8 @@ class LiveSTT:
                 except Exception:
                     pass
             shutil.rmtree(d, ignore_errors=True)
+            if done is not None:
+                done.set()
 
 
 def LiveSTTPath(tr, d):

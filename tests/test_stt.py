@@ -297,6 +297,59 @@ def test_never_reuses_a_foreign_whisper_port(tmp_path):
         squat.close()
 
 
+def _tail_run(tmp_path, audio, post):
+    s = stt.LiveSTT(str(tmp_path), on_event=lambda e: None, port=8199, models_dir=str(tmp_path), tracks=("sys",))
+    s.vad_exe = None
+    s.server.ready.set()
+    s.server.post = post
+    events = []
+    s.on_event = events.append
+    p = tmp_path / "sys.wav"
+    raw, step = audio.tobytes(), int(stt.SR * 0.05) * 2       # the recorder appends 50 ms at a time (real time)
+    p.write_bytes(_hdr(len(raw)) + raw[:step])
+    s.threads = [threading.Thread(target=f, daemon=True) for f in (s._decode, s._dispatch)]
+    for t in s.threads:
+        t.start()
+    tr = s.tracks["sys"]
+    s._open(tr, False)
+    end, i = time.time() + 6, step
+    while time.time() < end and not any(e["type"] == "utterance" for e in events):
+        if i < len(raw):
+            with open(p, "ab") as f:
+                f.write(raw[i:i + step])
+            i += step
+        s._poll_track(tr)
+        time.sleep(0.05)
+    return events
+
+
+def test_tail_partial_stands_in_for_the_final(tmp_path):
+    """Trailing silence: the whole utterance is decoded once (a partial), and with no speech after it, that text is the
+    final (no second decode, so the final lands sooner)."""
+    calls = []
+
+    def post(wav, prompt=None):
+        calls.append(len(wav))
+        return "what does it cost?"
+    ev = _tail_run(tmp_path, silence(0.3, 15) + tone(1.2) + silence(1.5, 15), post)
+    kinds = [e["type"] for e in ev]
+    assert "utterance" in kinds and kinds.index("partial") < kinds.index("utterance"), kinds
+    assert [e["text"] for e in ev if e["type"] == "utterance"] == ["what does it cost?"]
+    assert len(calls) == kinds.count("partial"), (calls, kinds)   # partials only: no extra decode for the final
+
+
+def test_speech_after_tail_partial_decodes_the_final(tmp_path):
+    """Them pauses (a tail partial is taken) and goes on: the final is decoded afresh over the whole utterance."""
+    calls = []
+
+    def post(wav, prompt=None):
+        calls.append(len(wav))
+        return "first part" if len(calls) == 1 else "first part and the rest?"
+    ev = _tail_run(tmp_path, silence(0.3, 15) + tone(1.2) + silence(0.35, 15) + tone(1.0) + silence(1.5, 15), post)
+    assert [e["text"] for e in ev if e["type"] == "utterance"] == ["first part and the rest?"], ev
+    assert len(calls) >= 2
+
+
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_stt.py
     import pathlib, tempfile
     for name, fn in list(globals().items()):
