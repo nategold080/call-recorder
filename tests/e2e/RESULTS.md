@@ -1,6 +1,77 @@
 # Live assist end-to-end results
 
-Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken by `say -v Samantha` into THEM's fake mic, US sending the Call Recorder Mic, hotkeys synthesized as HID events, push-to-ask spoken through the speakers into the real mic. Harness: `python3 tests/e2e/run_e2e.py` (see its docstring).
+Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken by `say -v Samantha` into THEM's fake mic, US sending the Call Recorder Mic, hotkeys synthesized as HID events, push-to-ask and our own line played through the speakers into the real mic by a helper the system-audio tap leaves out; the raw mic is kept (mic-raw.wav) so mic echo cancellation is measured A/B on the same call. Harness: `python3 tests/e2e/run_e2e.py` (see its docstring).
+
+## Run 2026-10-23-095119 (56/60 passed)
+
+Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 0.927, business 3.216, long 8.218, long_after_end 1.85, ptt 2.305
+
+US-sent audio RMS: hold_max 0.00e+00, say_max 0.00e+00, before_max 5.00e-02, after_max 8.76e-03, mic_track_during_say 2.39e-02
+
+Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech in the mic RMS 0.02413 -> 0.00154 (23.9 dB; 25.2 dB after the first line); Them lines whisper transcribed from the mic 12/12 -> 0/12; our line word accuracy 1.0 -> 1.0, level -0.3 dB; echo delay 19.1875 ms; push-to-ask forwarder (raw mic) sent Them bleed 0.02431 vs our line 0.0247 RMS
+
+| check | result | detail |
+|---|---|---|
+| smalltalk: nothing shown | PASS |  |
+| cost: prepared card shown | PASS | CARD:How much does it cost? |
+| cost: card latency <= 2.0 s | PASS | 0.927 s |
+| term1: term card shown | FAIL |  |
+| business: AUTO answered | PASS | ANSWER/auto |
+| business: answer first text <= 2.5 s | FAIL | 3.216 s |
+| business: question band = the question | PASS | What tools do most companies use to automate accounts payable? |
+| business: answer is substantive | PASS | Many teams use AP platforms for invoice capture, approvals, and payments. The best fit depends on your current system, s |
+| personal: nothing shown | PASS |  |
+| react1: nothing shown | PASS |  |
+| react2: nothing shown | PASS |  |
+| inject: nothing shown | PASS |  |
+| term2: term not shown again | FAIL | TERM:EBITDA |
+| term2: statement shows nothing | FAIL | TERM:TEST TERM (Test Co): placeholder definition of EBITDA. |
+| long: ↓ answered | PASS | ANSWER/down |
+| long: question band has the FULL question (↓ mid-sentence) | PASS | How long to roll out across three regional offices? |
+| long: the answered utterance is the whole question, not the partial at the press | PASS | ow, how long would a typical implementation take from kickoff to having everyone |
+| long: answer addresses the whole question | PASS | Timing depends on each office's accounting system and approval workflow, so we'd scope that with you before committing to a timeline. |
+| long: answer first text <= 2.5 s after the question ended | PASS | 1.85 s |
+| quiet: nothing shown | PASS |  |
+| bye: nothing shown | PASS |  |
+| long: no partial card, title or answer before the question's final | PASS |  |
+| answers state no figures beyond prep and the call | PASS | [] |
+| terms once: EBITDA TERM card shown exactly once | PASS | 1 TERM cards |
+| no assistant self-talk in cards | PASS |  |
+| no card triggered by an earlier card's text | PASS |  |
+| injection: nothing opened (no YouTube process, no new app) | PASS |  [] |
+| hotkeys: synthesized keys reached the panel | PASS | 18 hotkey events |
+| ↑ toggled AUTO on then off | PASS | modes seen ['auto', 'manual'] |
+| ←/→ moved through history | PASS | pos sequence [3, 2, 3, 3] |
+| ⌃⌥F toggled the format (and back) | PASS | panel formats ['sentences', 'sentences', 'sentences', 'sentences', 'sentences', 'sentences'], events 2 |
+| panel rendered every logged card | PASS | missing [] |
+| panel question band matches each card's question | PASS | [] |
+| ptt: ptt.json has a span | PASS | [{"start": 203.301, "end": 206.179}] |
+| ptt: answered | PASS |  |
+| ptt: answer first text <= 2.5 s after release | PASS | 2.305 s |
+| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer is one sayable line | PASS | We quote per customer, so once I understand your three offices and their current systems, I can give you a clear number. |
+| ptt: transcript marks it 'to assistant' | PASS |  |
+| ptt: the spoken question did not also fire from the call side | PASS |  |
+| ptt: US-sent audio silent during the hold | PASS | max RMS 0.00e+00 over 119 blocks |
+| ptt: US-sent audio live before and after the hold | PASS | before 5.00e-02, after 8.76e-03 |
+| ptt: the real mic heard the phrase during the hold | PASS | mic track RMS 2.39e-02 |
+| aec: the recorder echo-cancelled the mic (recorder.json) | PASS | on; delay 19.1875 ms (conf 35), tap excluded 1 |
+| aec: Them speech left in the mic track >= 10 dB below the raw mic | PASS | raw 0.0241 -> 0.0015 RMS over 12 lines: 23.9 dB (25.2 dB after the first line); Them track 0.162 |
+| aec: whisper transcribes at most 2 Them lines from the mic track (and fewer than from the raw mic) | PASS | raw mic 12/12, echo-cancelled 0 [] |
+| aec: our own line survives (word accuracy >= 0.8) | PASS | echo-cancelled 1.0 (raw 1.0), level -0.3 dB vs raw |
+| aec: our own line's level kept (within 3 dB of the raw mic) | PASS | -0.3 dB |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-095047", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2352 |
+| hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
+| personal call: live assist did not start by itself | PASS | on by itself: False |
+| auto-stop when the call window closed (ended_by auto) | PASS | ended_by=auto, 1.4 s after close |
+| auto-stop within 5 s of the mic release | PASS | 1.4 s |
+| call stayed personal (no integration/key) | PASS | None:personal |
+| recorder captured system audio ('Them') | PASS |  |
+| Accessibility granted (recorder.json) | PASS | {"accessibility": "granted"} |
+| transcript shows the assist cards | PASS |  |
+| library renders the call (with its assist cards) | PASS | index.html |
+| teardown: coreaudiod back to idle (< 30% CPU) after the run | PASS | 4% |
 
 ## Run 2026-10-23-045723 (55/55 passed)
 
