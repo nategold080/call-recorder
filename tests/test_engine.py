@@ -278,7 +278,8 @@ def test_routing_gated_single_card_and_card_beats_term():
     eng.join()
     ks = [(c["kind"], c["title"]) for c in cards(out)]
     assert ks.count(("CARD", "What is the price?")) == 1 and not [k for k in ks if k[0] == "TERM" and k[1] == "ARR" and False]
-    assert "TERM" not in [k for k, _ in ks][-2:] and eng.hist[-1]["kind"] == "CARD"
+    assert ks[-1][0] == "CARD"                                      # the CARD keeps the view
+    assert [h["kind"] for h in eng.hist][-2:] == ["CARD", "TERM"]   # the spotted TERM waits in history behind it
 
 
 def test_term_shown_after_wait_if_router_slow():
@@ -325,18 +326,19 @@ def test_dedup_card_60s_card_beats_term():
     eng, clk, out = mk()
     utt(eng, clk, "ARR and the price?")
     eng.join()
-    assert [(c["kind"], c["source"]) for c in cards(out)] == [("CARD", "prepared")]     # CARD beats TERM
-    assert cards(out)[0]["title"] == "What is the price?"
+    assert [(c["kind"], c["source"]) for c in cards(out)] == [("CARD", "prepared")]     # CARD takes the view
+    assert cards(out)[0]["title"] == "What is the price?" and [h["kind"] for h in eng.hist] == ["CARD", "TERM"]
     clk.adv(30)
     utt(eng, clk, "ARR and the price?")
     eng.join()
-    assert len(cards(out)) == 1
+    assert len(cards(out)) == 1 and len(eng.hist) == 2
     clk.adv(31)
     utt(eng, clk, "ARR and the price?")
     eng.join()
-    assert len(cards(out)) == 2
+    assert len(cards(out)) == 2 and len(eng.hist) == 4
     r = eng.log.cards[0]
     assert r["trigger"] == "route" and r["t_trigger"] == 1000.0
+    clk.adv(61)
     utt(eng, clk, "ARR is great")                                   # no card: the TERM shows
     eng.join()
     assert cards(out)[-1]["kind"] == "TERM" and cards(out)[-1]["title"] == "ARR"
@@ -439,12 +441,6 @@ def test_failed_answer_keeps_partial_and_never_streams_forever():
     eng2.on_cmd({"cmd": "down"})
     assert eng2.join() and cards(out2)[-1]["text"] == E.NO_ANSWER
 
-if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("PASS", name)
-    print("ALL PASSED")
 
 
 def test_term_not_spotted_on_partials():
@@ -481,4 +477,120 @@ def test_router_returning_glossary_id_loses_to_card():
     eng.router = R()
     utt(eng, clk, "What is the price and ARR?")
     eng.join()
-    assert [h["kind"] for h in eng.hist] == ["CARD"]
+    assert [h["kind"] for h in eng.hist] == ["CARD", "TERM"] and cards(out)[-1]["kind"] == "CARD"
+
+
+# ---------------------------------------------------------------- first live test (call 2026-01-01-120000)
+def mk_real(**kw):
+    """Engine with the real TermSpotter and question rule, a router and a card, like the live call."""
+    from callrec.assist import route
+    eb = {"id": "t_eb", "kind": "term", "q": "EBITDA", "a": "Earnings before interest, taxes, depreciation, and amortization.",
+          "source": "general knowledge", "aliases": []}
+    clk, out = Clock(), []
+    eng = E.Engine("sid", stt=FakeSTT(), llm=kw.pop("llm", FakeLLM()), router=kw.pop("router", FakeRouter(["c_1"])),
+                   clock=clk, sink=out.append, log=FakeLog(), cards=CARDS, terms=[eb],
+                   spotter=route.TermSpotter([eb]), config={"assist_filler": True, "assist_filler_delay": 1.7},
+                   fillers=type("F", (), {"pick": lambda s, ctx=None: "Good question..."})(), **kw)
+    return eng, clk, out
+
+
+def test_ebitda_statement_shows_term():
+    eng, clk, out = mk_real()
+    utt(eng, clk, "EBITDA has been flat this year.")       # a statement: no router call, the term still shows
+    eng.join(); eng.tick(); clk.adv(2); eng.tick()
+    assert [(c["kind"], c["title"]) for c in cards(out)] == [("TERM", "EBITDA")]
+    clk.adv(20)
+    utt(eng, clk, "synthetic test line")              # within 60 s: no repeat
+    eng.join(); clk.adv(2); eng.tick()
+    assert len([c for c in cards(out) if c["kind"] == "TERM"]) == 1
+    clk.adv(61)
+    utt(eng, clk, "Don't see an EBITDA box.")               # after 60 s: shows again
+    eng.join(); clk.adv(2); eng.tick()
+    assert len([c for c in cards(out) if c["kind"] == "TERM"]) == 2
+
+
+def test_ebitda_term_shown_even_when_card_wins():
+    class R:
+        def route(self, text):
+            return ["c_1"]
+    eng, clk, out = mk_real(router=R())
+    utt(eng, clk, "synthetic test line")
+    eng.join()
+    assert cards(out)[-1]["kind"] == "CARD" and [h["kind"] for h in eng.hist] == ["CARD", "TERM"]
+
+
+def test_ack_on_question_and_down():
+    llm = FakeLLM(gated=True)
+    eng, clk, out = mk(llm=llm)
+    utt(eng, clk, "okay sounds good")                        # small talk: no ack
+    eng.join()
+    assert not [m for m in out if m["type"] == "ack"]
+    utt(eng, clk, "Can you send the deck?")                  # manual, router NONE: ack, then cleared, no card
+    eng.join()
+    acks = [m for m in out if m["type"] in ("ack", "ack_clear")]
+    assert [m["type"] for m in acks] == ["ack", "ack_clear"] and acks[0]["title"] == "Can you send the deck?"
+    assert not cards(out)
+    out.clear()
+    utt(eng, clk, "What is the price?")                      # router CARD replaces the ack
+    eng.join()
+    assert [m["type"] for m in out if m["type"] in ("ack", "ack_clear", "card")] == ["ack", "card"] and eng.ack is None
+    out.clear()
+    eng.on_cmd({"cmd": "down"})                              # down: ack at once, filler at 1.7 s replaces it
+    assert out[0]["type"] == "ack" and out[0]["title"] == "What is the price?"
+    clk.adv(1.8); eng.tick()
+    assert cards(out)[-1]["kind"] == "FILLER" and eng.ack is None
+    llm.gate.set(); eng.join()
+
+
+def test_ack_auto_mode_kept_until_answer_and_times_out():
+    llm = FakeLLM(gated=True)
+    eng, clk, out = mk(llm=llm)
+    eng.on_cmd({"cmd": "up"})
+    utt(eng, clk, "Can you send the deck?")                  # router NONE but AUTO answers: the ack stays
+    clk.adv(0.5); eng.tick()
+    assert [m["type"] for m in out if m["type"].startswith("ack")] == ["ack"] and eng.ack is not None
+    llm.gate.set(); eng.join(); clk.adv(1); eng.tick()
+    assert cards(out)[-1]["kind"] == "ANSWER" and eng.ack is None
+    eng2, clk2, out2 = mk(llm=FakeLLM(gated=True))
+    eng2.on_cmd({"cmd": "up"})
+    utt(eng2, clk2, "Can you send the deck?")
+    clk2.adv(E.ACK_TIMEOUT + 0.1); eng2.tick()
+    assert out2[-1]["type"] == "ack_clear"
+    eng2.llm.gate.set(); eng2.join()
+
+
+def test_personal_question_never_invents_biography():
+    story = ("[general] synthetic test line "
+             "see what was inside.")
+    eng, clk, out = mk(llm=FakeLLM(story))
+    eng.on_cmd({"cmd": "up"})
+    utt(eng, clk, "synthetic test line")
+    eng.join(); clk.adv(1); eng.tick()
+    shown = [c["text"] for c in cards(out) if c["kind"] == "ANSWER"]
+    assert shown and all("kid who" not in t for t in shown) and shown[-1] == E.PERSONAL
+    assert "Never invent biography" in E.ANSWER_SYSTEM and "[personal]" in E.ANSWER_SYSTEM
+    tagged = "[personal]\n- synthetic test line\n- synthetic test line\n- Ask what drew them in\n- x"
+    assert E.vet_answer(*E.parse_answer(tagged), final=True) == (
+        "personal", E.PERSONAL + "\n- synthetic test line\n- Ask what drew them in")
+    assert E.vet_answer("our docs", "synthetic test line", True)[1].startswith("We quote")
+    assert E.vet_answer("general knowledge", "It depends on scope; I'd want to see the brief first.", True)[0] == "general knowledge"
+    assert E.vet_answer("general knowledge", "I was", False) is None      # held until it can be checked
+
+
+def test_prompt_weights_them_side():
+    eng, clk, out = mk()
+    for i in range(5):
+        utt(eng, clk, f"synthetic test line {i} " + "x" * 300, track="mic"); clk.adv(1)
+    utt(eng, clk, "synthetic test line")
+    p = eng.prompt("synthetic test line")
+    assert p.count("Me: ") == E.MIC_TURNS and "number 0" not in p and "number 4" in p
+    assert max(len(l) for l in p.splitlines() if l.startswith("Me: ")) <= E.MIC_CHARS + 4
+    assert "Them: synthetic test line" in p and "side chatter" in p
+
+
+if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("PASS", name)
+    print("ALL PASSED")

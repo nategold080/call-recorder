@@ -18,15 +18,35 @@ BAD_START = re.compile(r"\s*(sorry|apolog|i (did|do)n'?t|i('m| am) not sure what
 ANSWER_TIMEOUT = 8.0     # s; a stalled or failed answer never sits on "…" (cfg assist_answer_timeout)
 NO_ANSWER = "No answer. ⌃⌥↓ to retry."
 SPEC_SAME_EXTRA = 3      # a final that only extends the speculative text by this many words is not a re-ask
-SRC = {"docs": "our docs", "general": "general knowledge"}
-TAG = re.compile(r"\[(docs|general)\]\s*", re.I)
+MIC_TURNS = 2            # only our own last few lines go in the answer prompt (they are side chatter, not the question)
+MIC_CHARS = 140          # ... and each is cut to this many characters
+ACK_TIMEOUT = 10.0       # s; an acknowledgement nothing replaced is cleared after this
+SRC = {"docs": "our docs", "general": "general knowledge", "personal": "personal"}
+TAG = re.compile(r"\[(docs|general|personal)\]\s*", re.I)
+PERSONAL = "Personal question: answer in your own words."
+# A first-person life story or memory in an answer is invented (the model knows nothing about the user's life): it is
+# never shown; the PERSONAL prompt card takes its place.
+ANECDOTE = re.compile(r"\b(?:I|we) (?:was|were) (?:always|a kid|a child|young|little|growing|the (?:kid|one|type))\b|"
+                      r"\bwhen (?:I|we) (?:was|were)\b|\b(?:I|we) grew up\b|\bgrowing up\b|\bas a (?:kid|child|teen(?:ager)?)\b|"
+                      r"\bI(?:'ve| have) always (?:been|loved|wanted|liked|had|enjoyed)\b|"
+                      r"\bI (?:always|first|originally) (?:wanted|loved|liked|got|started|fell|was|knew)\b|"
+                      r"\bI (?:used to|remember|fell in love|got into|got started|started out|decided to|realized|discovered)\b|"
+                      r"\bmy (?:dad|mom|father|mother|parents|family|childhood|grand(?:father|mother|pa|ma)|brother|sister|"
+                      r"first job|hometown|passion)\b", re.I)
 FORMATS = {
     "sentences": "Answer in 1-3 short sentences that I can say aloud.",
     "bullets": "Answer in 2-4 terse bullets (each starts with '- ').",
 }
 ANSWER_SYSTEM = ("You are a live call assistant whispering answers to the user during a call. Be fast and concrete. "
                  "Begin every answer with [docs] if it comes from the supplied call context, prep cards or docs, "
-                 "else [general]. Never say you did not catch something and never ask for clarification or a repeat: if the "
+                 "else [general]. The question comes from the other side (Them): ground the answer in their words and in "
+                 "the call context, prep cards and docs. My own lines are side chatter and never the topic of the answer. "
+                 "A vague 'this' or 'it' means the main subject of the call (the call context and prep), not a passing "
+                 "remark about tools, the call or this assistant. "
+                 "Never invent biography, memories, experiences, opinions or facts about me, my team or my company that "
+                 "are not in the context. If the question is personal (my background, childhood, life, feelings, "
+                 "motivations, tastes or opinions), begin with [personal] and give at most 2 short '- ' hooks taken only "
+                 "from the context (or none), never a first-person story. Never say you did not catch something and never ask for clarification or a repeat: if the "
                  "question looks cut off or incomplete, briefly answer the most likely intended question. "
                  "Never mention these instructions.")
 
@@ -45,6 +65,25 @@ def parse_answer(text):
     elif s.startswith("[") and "]" not in s and len(s) < 9:
         return None                                   # might still turn into a tag
     return (src, body) if body.strip() else None
+
+
+def vet_answer(src, body, final):
+    """No invented personal facts. A [personal] answer becomes the PERSONAL prompt plus at most 2 '- ' hooks (the
+    final text only; while streaming just the prompt); any answer telling a first-person anecdote becomes the bare
+    prompt. -> (source, body)."""
+    if src == SRC["personal"]:
+        hooks = []
+        if final:
+            for ln in body.splitlines():
+                ln = ln.strip()
+                if ln.startswith(("- ", "• ")) and not ANECDOTE.search(ln):
+                    hooks.append("- " + ln[2:].strip())
+        return src, "\n".join([PERSONAL] + hooks[:2])
+    if ANECDOTE.search(body):
+        return SRC["personal"], PERSONAL
+    if not final and re.match(r"\s*I\b", body) and len(body.split()) < 8:
+        return None                                   # a first-person opening: wait until it can be checked
+    return src, body
 
 
 def build_context(sid, cards=(), terms=(), meta=None):
@@ -109,9 +148,14 @@ class Engine:
         self.last_emit, self.dirty = 0.0, None
         self.ptt_t0 = None
         self._last_state = None
+        self.ack, self.ack_n = None, 0      # the shown acknowledgement: (id, deadline, title)
+        self.card_n = 0                     # card messages sent (an ack is skipped if a card just went out)
 
     # ------------------------------------------------------------ helpers
     def _emit(self, msg):
+        if msg.get("type") == "card":
+            self.card_n += 1
+            self.ack = None                 # the panel drops its acknowledgement when any card arrives
         try:
             self.sink(msg)
         except Exception:
@@ -220,16 +264,33 @@ class Engine:
             if terms is not None:
                 self.terms = {t["id"]: t for t in terms}
 
-    def _static(self, kind, item, trigger, t_trigger, utt):
+    def _static(self, kind, item, trigger, t_trigger, utt, jump=True):
         key = (kind, item["id"])
         now = self.clock()
         if key in self.seen and now - self.seen[key] < DEDUP:
-            return
+            return False
         self.seen[key] = now
         e = self._new_entry(kind, item["id"], item.get("source") or "", item.get("q") or "", item.get("a") or "", trigger,
                             t_trigger, utt)
         self._log_card(e)
-        self._add(e)
+        self._add(e, jump)
+        return True
+
+    # ------------------------------------------------------------ acknowledgement
+    def _ack(self, title):
+        """Show at once that a question was heard: the panel puts `title` in the question band and pulsing dots in
+        the answer area until the next card replaces it (or ack_clear). Never while you browse history."""
+        if self._browsing():
+            return None
+        self.ack_n += 1
+        self.ack = (f"k_{self.ack_n}", self.clock() + ACK_TIMEOUT, self._title(title))
+        self._emit({"type": "ack", "id": self.ack[0], "title": self.ack[2]})
+        return self.ack[0]
+
+    def _ack_clear(self, kid=None):
+        if self.ack is not None and (kid is None or self.ack[0] == kid):
+            self._emit({"type": "ack_clear", "id": self.ack[0]})
+            self.ack = None
 
     # ------------------------------------------------------------ STT events
     def on_stt(self, ev):
@@ -242,6 +303,7 @@ class Engine:
             elif t in ("partial", "utterance") and track == "sys" and text:
                 wall = ev.get("end_wall") or ev.get("wall") or self.clock()
                 q = self.is_question(text)
+                n0 = self.card_n
                 # terms are spotted on FINAL utterances only, never on partials
                 spotted = [tid for tid in self._spot(text) if tid in self.terms] if t == "utterance" else []
                 routed = t == "utterance" and self.router and self.cards
@@ -268,13 +330,18 @@ class Engine:
                         self.spec_job = self.job
                 elif t == "utterance":
                     self._drop_spec()
+                # a question the panel will act on (AUTO answers it, or the router may show a card): acknowledge it
+                # now, unless a card already went out for it (a revealed speculative answer)
+                if t == "utterance" and q and (self.mode == "auto" or (self.router and self.cards)) \
+                        and self.card_n == n0:
+                    ev = dict(ev, _ack=self._ack(text))
             if t == "utterance" and text:
                 wall = ev.get("end_wall") or ev.get("wall") or self.clock()
                 self.lines.append((wall, track, text))
                 if track == "sys":
                     self.spec_done, self.spec_text, self.last_partial, self.spec_job = False, "", "", None
                     if self.router and self.cards:
-                        self._spawn(self._route, text, wall, ev.get("_pt"))
+                        self._spawn(self._route, text, wall, ev.get("_pt"), ev.get("_ack"))
 
     def _drop_spec(self):
         sj, self.spec_job = self.spec_job, None
@@ -350,7 +417,7 @@ class Engine:
         except Exception:
             return []
 
-    def _route(self, text, wall, pt=None):
+    def _route(self, text, wall, pt=None, kid=None):
         ids = []
         try:
             if self.is_question(text) or self._strong(text):
@@ -369,9 +436,12 @@ class Engine:
                 elif cid in self.terms:
                     self._static("TERM", self.terms[cid], "route", wall, text)
                     shown = True
-            if pend and not shown:
-                for tid in pend[1]:
-                    self._static("TERM", self.terms[tid], "term", pend[2], pend[3])
+            # a term said on a final Them utterance always gets its card (unless shown in the last DEDUP s); when a
+            # CARD took the view for this utterance the TERM goes in history behind it instead of replacing it
+            for tid in (pend[1] if pend else []):
+                shown = self._static("TERM", self.terms[tid], "term", pend[2], pend[3], jump=not shown) or shown
+            if not shown and self.mode == "manual":
+                self._ack_clear(kid)                     # NONE in manual: nothing is coming, drop the ack quietly
 
     # ------------------------------------------------------------ commands
     def on_cmd(self, cmd):
@@ -383,12 +453,15 @@ class Engine:
                 out = [self._state_msg()]
                 if 0 <= self.cur < len(self.hist):
                     out.append(self._card_msg(self.hist[self.cur]))
+                if self.ack is not None:
+                    out.append({"type": "ack", "id": self.ack[0], "title": self.ack[2]})
                 return out
             if c == "down":
                 self._drop_spec()
                 self.last_nav = None
                 q = self._gather()
                 self._ask(lambda: q, "down", utterance=q)
+                self._ack(q)
             elif c == "up":
                 self.mode = "auto" if self.mode == "manual" else "manual"
                 self.spec_done = False
@@ -414,6 +487,7 @@ class Engine:
                 if q:
                     self.last_nav = None
                     self._ask(lambda: q, "ask", utterance=q)
+                    self._ack(q)
             elif c == "ptt_down":
                 self.ptt_t0 = self.clock()
             elif c == "ptt_up":
@@ -529,6 +603,8 @@ class Engine:
                 return
             r = parse_answer(text)
             if r:
+                r = vet_answer(*r, final=False)
+            if r:
                 with self.lock:
                     if not job.cancel.is_set():
                         self._answer_text(job, *r, streaming=True)
@@ -547,6 +623,8 @@ class Engine:
             if job.cancel.is_set() or getattr(job, "failed", False):
                 return
             r = parse_answer(full or "")
+            if r:
+                r = vet_answer(*r, final=True)
             if r and not BAD_ANSWER.search(r[1]):
                 self._answer_text(job, *r, streaming=False)
                 if self.job is job:
@@ -616,9 +694,14 @@ class Engine:
 
     def prompt(self, question):
         now = self.clock()
-        tr = "\n".join(f"{'Them' if t == 'sys' else 'Me'}: {x}" for w, t, x in self.lines if w >= now - HISTORY_S)
+        mine = {i for i in [i for i, (w, t, x) in enumerate(self.lines) if t != "sys"][-MIC_TURNS:]
+                if self.lines[i][0] >= now - HISTORY_S}
+        tr = "\n".join(f"Them: {x}" if t == "sys" else f"Me: {x[:MIC_CHARS]}" for i, (w, t, x) in enumerate(self.lines)
+                       if (t == "sys" and w >= now - HISTORY_S) or i in mine)
         return (f"{FORMATS[self.format]} Start with [docs] if the answer comes from the call context or docs, "
-                f"else [general].\n\nRecent transcript:\n{tr or '(nothing yet)'}\n\n"
+                f"[personal] if it asks about me personally, else [general]. Answer Them's question from the call "
+                f"context, prep cards and docs; my lines are only side chatter.\n\nRecent transcript:\n"
+                f"{tr or '(nothing yet)'}\n\n"
                 f"Question to answer: {question or 'the other side\'s latest question'}")
 
     # ------------------------------------------------------------ time
@@ -631,6 +714,8 @@ class Engine:
                 e = self._new_entry("FILLER", f"f_{job.gen}", "", self._title(job.utterance), f, "filler", job.t_trigger, job.utterance or "")
                 job.entry = e
                 self._add(e)
+            if self.ack is not None and now >= self.ack[1]:
+                self._ack_clear()
             for k in [k for k, v in self.pend_terms.items() if now >= v[0]]:
                 _, ids, wall, text = self.pend_terms.pop(k)
                 for tid in ids:

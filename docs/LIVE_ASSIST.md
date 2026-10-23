@@ -71,7 +71,9 @@ API:
   `{"key","label","emails","names","title"}`, stdout `{"cards":[{"q","a"}],"terms":[{"term","definition"?}]}`. The
   results are stored at company scope (project scope when there is no key) with source `"our docs"`, replacing the
   previous `"our docs"` items in that scope.
-- `whisper_prompt(terms, max_tokens=224) -> (prompt, overflow)`: comma-joined terms in the given priority order.
+- `whisper_prompt(terms, max_tokens=224) -> (prompt, overflow)`: `"Glossary: A, B, C."` with the terms in the given
+  priority order. The framing matters: with a bare `EBITDA` prompt, small.en heard "IWITDA" / "NIBDA" at the start of
+  an utterance (first live test, call 2026-01-01-120000); `Glossary: EBITDA.` decodes it right.
   It estimates tokens as `ceil(len(text)/3.5)` and stops before the budget. `overflow` lists the terms left out.
 - CLI: `callrec prep add-card "Q" "A" [--project N|--company I:K|--call ID|next]`,
   `add-term "T" ["def"] [scope]`, `import <file> [scope]`, `list [scope] [--json]`, `rm <id>`, `define [scope]`,
@@ -118,9 +120,10 @@ mocked E2E.
 `Engine(sid, stt=None, llm=None, router=None, clock=time.time, sink=None, log=None)` is a pure state machine with
 `.on_stt(ev)`, `.on_cmd(cmd)` and `.tick()`. The real run (`callrec assist run <sid>`) wires up LiveSTT, the
 sessions, the router and the socket server.
-- Term spotted in a `sys` partial or utterance: a TERM card (no repeat of the same term within 60 s). When a router
-  and cards exist, a term from a final utterance (or from a question partial) waits for routing, at most 1.5 s, because
-  a CARD beats a TERM from the same utterance.
+- Term spotted (whole word, any case) in a FINAL `sys` utterance, never a partial: a TERM card always, unless the
+  same term was shown in the last 60 s. When a router and cards exist it waits for routing, at most 1.5 s: if a CARD
+  takes the view for the same utterance, the TERM is added to history right behind it (one ← away) without
+  replacing it.
 - Final `sys` utterance: it is routed only if `is_question` or the router's lexical match is strong (>= 0.8). At most
   ONE card (the first id) is shown per utterance (no repeat within 60 s).
 - `down`: answer the LATEST other-side utterance only: the in-progress partial (`stt.partial`) if they are speaking,
@@ -142,7 +145,19 @@ sessions, the router and the socket server.
   10 s).
 - `format`: toggle sentences/bullets (it saves `assist_format`). `ask` with `text`: answer the typed question
   (MANUAL rules apply).
-- Answers start with a `[docs]` or `[general]` tag that the engine strips and maps to the source.
+- Answers start with a `[docs]`, `[general]` or `[personal]` tag that the engine strips and maps to the source.
+- No invented personal facts: the answer prompt forbids biography, memories, opinions or facts about the user, team
+  or company that are not in the context. A personal or opinion question gets `[personal]` and is shown as
+  "Personal question: answer in your own words." plus at most 2 `- ` hooks from the context. As a mechanical check,
+  any answer telling a first-person anecdote ("I was always…", "when I was", "growing up", "my dad"…) is replaced by
+  that prompt, and a streamed answer that opens with "I" is held until it can be checked.
+- Answer prompt context: every Them line from the last 180 s, but only our own last 2 mic lines (each cut to 140
+  characters), so our side chatter (for example about the panel itself) cannot become the topic. Prep cards, terms
+  and integration context are in the session preload.
+- Acknowledgement: as soon as a final Them utterance passes the local question rule (`is_question`) and something
+  will act on it (AUTO, or a router with cards), or on `down`/`ask`, the engine sends `ack` with the question text.
+  The next card (a routed CARD, a TERM, the FILLER, the ANSWER) replaces it in place. A router NONE in MANUAL sends
+  `ack_clear`, and so does a 10 s timeout. There is no ack for small talk or statements, or while you browse history.
 
 Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
 the recording call, and `off` stops it. While it runs, `state.json` has
@@ -156,9 +171,12 @@ Engine to panel:
 - `{"type":"card","id","kind":"TERM"|"CARD"|"ANSWER"|"FILLER","source":"prepared"|"our docs"|"general knowledge"|"",
   "title","text","streaming":true|false,"pos","total"}`: it replaces the shown card in full (it is resent as text
   streams in, at most every 50 ms). The panel shows ANSWER as "ANSWER · generated".
+- `{"type":"ack","id":"k_N","title"}`: the question was heard. The panel shows `title` in the question band and
+  pulsing dots in the answer area. Any `card` message drops it.
+- `{"type":"ack_clear","id":"k_N"}`: drop that ack if it is still shown (the previous card or the idle text returns).
 - `{"type":"bye"}`
 
-Panel to engine: `{"cmd":"hello"}` (the reply is the state plus the current card), `{"cmd":"down"|"up"|"left"|"right"|"format"}`,
+Panel to engine: `{"cmd":"hello"}` (the reply is the state plus the current card, plus the ack if one is up), `{"cmd":"down"|"up"|"left"|"right"|"format"}`,
 `{"cmd":"ask","text":"..."}`, `{"cmd":"ptt_down"}`, `{"cmd":"ptt_up"}`.
 Engine to panel also sends `{"type":"warn","text"}` (shown briefly in the hud, fading after about 3 s; never a standing strip).
 

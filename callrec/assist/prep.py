@@ -329,15 +329,21 @@ def pull(sid_or_target=None):
 
 
 # ---------------------------------------------------------------- whisper
+GLOSSARY = "Glossary: "
+
+
 def whisper_prompt(terms, max_tokens=224):
-    """Comma-joined terms in priority order, stopping before the token budget. -> (prompt, overflow)."""
+    """'Glossary: A, B, C.' with terms in priority order, stopping before the token budget. -> (prompt, overflow).
+    The framing matters: small.en heard a bare 'EBITDA' prompt's word as 'IWITDA' / 'NIBDA' at the start of an
+    utterance (call 2026-01-01-120000); 'Glossary: EBITDA.' decodes it right."""
     names = [(x.get("q") if isinstance(x, dict) else str(x)) for x in terms]
+    fmt = lambda ks: GLOSSARY + ", ".join(ks) + "." if ks else ""
     kept = []
     for n, t in enumerate(names):
-        if math.ceil(len(", ".join(kept + [t])) / 3.5) > max_tokens:
-            return ", ".join(kept), list(terms[n:])
+        if math.ceil(len(fmt(kept + [t])) / 3.5) > max_tokens:
+            return fmt(kept), list(terms[n:])
         kept.append(t)
-    return ", ".join(kept), []
+    return fmt(kept), []
 
 
 # ---------------------------------------------------------------- CLI
