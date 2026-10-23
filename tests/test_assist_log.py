@@ -46,6 +46,14 @@ def test_ptt_marking_and_summary_exclusion(tmp_path):
     # the same filter cli.process uses for the summary input
     plain = "\n".join(tr.plain_line(s, w, t) for s, e, w, t in lines if not w.endswith(tr.PTT))
     assert "price" not in plain and "hello there" in plain
+    # e2e 040653: the system track also carried the spoken question (speakers); inside the span it is still ours
+    both = tr.merge([(10.5, 13, "How should I explain our pricing?")], [(10.6, 13.1, "How should I explain our pricing?")],
+                    me="Nate", ptt=spans)
+    assert ("Nate" + tr.PTT) in [l[2] for l in both]
+    # outside a span the same overlap is still their voice leaking into our mic: dropped
+    leak = tr.merge([(20.5, 23, "How should I explain our pricing?")], [(20.6, 23.1, "How should I explain our pricing?")],
+                    me="Nate", ptt=spans)
+    assert [l[2] for l in leak] == ["Them"]
 
 
 if __name__ == "__main__":

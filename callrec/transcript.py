@@ -139,7 +139,8 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=
     """Interleave our track and theirs into speaker-labelled lines.
 
     mic, sys_: [(start_s, end_s, text)]. A mic segment whose words mostly repeat what the system track said at the same
-    moment is their voice leaking from the speakers into our mic, so it is dropped. Mic segments spoken mostly inside a
+    moment is their voice leaking from the speakers into our mic, so it is dropped (never inside a push-to-ask span: that
+    speech is ours, said to the assistant while the call hears silence). Mic segments spoken mostly inside a
     `muted` span [(start_s, end_s)] are labelled me + MUTED, and inside a push-to-ask `ptt` span me + PTT. Segment starts
     are first moved to where the speech plausibly began (speech_start), since whisper's starts run early after silence. Consecutive segments from the same speaker (and mute state)
     less than `gap` seconds apart are joined, but only while the joined line stays at `max_sentences` sentences or fewer,
@@ -151,13 +152,14 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=
         w = words(text)
         if not w:
             continue
+        in_ptt = bool(ptt) and is_muted(s, e, ptt)
         near = [x for x in sys_ if x[0] < e + window and x[1] > s - window]
         theirs = [y for x in near for y in words(x[2])]
-        if theirs:
+        if theirs and not in_ptt:   # push-to-ask speech is ours by definition (the call hears silence): never echo
             same = sum(b.size for b in difflib.SequenceMatcher(None, w, theirs, autojunk=False).get_matching_blocks())
             if same / len(w) >= echo:
                 continue
-        who = me + PTT if ptt and is_muted(s, e, ptt) else me + MUTED if muted and is_muted(s, e, muted) else me
+        who = me + PTT if in_ptt else me + MUTED if muted and is_muted(s, e, muted) else me
         out.append((s, e, who, text.strip()))
     out += [(s, e, them, text.strip()) for s, e, text in sys_ if words(text)]
     out.sort(key=lambda x: (x[0], x[2]))
