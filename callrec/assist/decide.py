@@ -276,19 +276,28 @@ def make(cfg=None, keys=None, transport=None):
 
 # ---------------------------------------------------------------- (a) utterance labels
 LABELS = {
-    "business_question_to_us": "The other party asks US a real question about the meeting's subject: our work, offer, "
-                               "price, process, timeline, terms or a concept they want explained.",
-    "personal_question": "A question about the user personally: their life, background, feelings, future, studies, tastes.",
+    "business_question_to_us": "The other party asks US a real question about the meeting's subject or about us as the "
+                               "people doing the work: our offer, demo, data, price, process, timeline, terms, a concept "
+                               "to explain, who we are, our age, team size, company status, references, or why they "
+                               "should trust or choose us (a skeptical 'why would I...?' still counts).",
+    "personal_question": "A question about the user's private life, not the work: hobbies, upbringing, school or college "
+                         "('are you in college?'), feelings, tastes, plans. Age, team size, company or trust questions "
+                         "are business, not personal.",
     "small_talk": "Pleasantries, greetings, how-are-you, weather, audio checks.",
-    "statement_or_reaction": "A statement, remark, complaint or reaction (\"what? oh my god\", \"that's unacceptable\"), "
-                             "even if it ends in a question mark.",
+    "statement_or_reaction": "A statement, remark, complaint or reaction (\"what? oh my god\", \"that's unacceptable\", "
+                             "\"most of these lists are garbage\") that asks nothing of us, even if it ends in a question "
+                             "mark.",
     "instruction_or_meta": "Talk about the call tool, the assistant, the screen or audio, or a command (\"run a command\", "
                            "\"open YouTube\", \"is it doing it?\").",
     "unclear": "Too fragmentary to tell.",
 }
 # synthetic example
 # confidence 0.80-0.96; the one false "business" ("synthetic test line") had 0.34.
+# synthetic example
+# synthetic example
+# counts only when the local rule agrees (it calls the latter personal).
 BUSINESS_MIN_CONF = 0.5
+BUSINESS_LOW_CONF = 0.35
 LABEL_Q = "What kind of utterance is the latest thing the other party (Them) said on this business call?"
 
 
@@ -308,6 +317,8 @@ class Classifier:
         try:
             d = self.decider.decide(text, ctx, LABELS, LABEL_Q, purpose="label")
             if d.choice == "business_question_to_us" and d.confidence < self.min_conf:
+                if d.confidence >= min(BUSINESS_LOW_CONF, self.min_conf) and local_label(text) == d.choice:
+                    return d.choice                 # moderately sure and the local rule agrees
                 return "unclear"                    # AUTO speaks only when the model is sure
             if d.choice in LABELS:
                 return d.choice
@@ -319,7 +330,8 @@ class Classifier:
 _META = re.compile(r"\b(auto ?mode|assistant|the (app|panel|tool|chat|overlay|screen)|run (a|the) command|execute|"
                    r"terminal|open (a )?(browser|youtube|page)|clicked?|is it (actually )?(doing|working)|"
                    r"push.to.ask|hotkey)\b", re.I)
-_PKW = (r"(life|future|feel|student|school|grow(n|ing)? up|kid|hobb|family|weekend|week look|free time|passion|dream|"
+_PKW = (r"(life|future|feel|student|school|college|universit|grow(n|ing)? up|kid|hobb|family|weekend|week look|"
+        r"free time|passion|dream|"
         r"personally|like being|quit your job|move in)")
 _PERSONAL = re.compile(r"\b(you|your)\b.*\b" + _PKW + r"|\b" + _PKW + r"\b.*\b(you|your)\b|"
                        r"\b(got|get|brought|drew|draws) you (into|to)\b|\bmeaning of life\b|\babout yourself\b|"

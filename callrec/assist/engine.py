@@ -33,12 +33,18 @@ PERSONAL_ANGLES = ("- Talk about the kind of problems you like solving.\n"
                    "- Mention what you're focused on right now and why it matters to you.\n"
                    "- Keep it short, then bring it back to their project.")
 # The assistant talking about itself, its context or abilities, or obeying the other party: never shown (silence).
-SELF_REF = re.compile(r"\bI (?:can(?:'|no)?t|cannot|am unable to|don'?t have (?:access|the ability))\b[^.]{0,40}\b(?:run|execute|"
-                      r"open|access|browse|click|control|see your|do that from)|\bmy (?:earlier|previous|own) (?:replies|"
+SELF_REF = re.compile(r"\bI (?:can(?:'|no)?t|cannot|am unable to|don'?t have (?:access|the ability))\b[^.]{0,40}\b(?:run (?:a |the |that )?"
+                      r"(?:command|code|script|program)|execute|open (?:a |the |that )?(?:browser|youtube|page|link|app|website|tab|file)|"
+                      r"browse|click|control|access (?:the internet|the web|your (?:screen|computer|browser|desktop))|see your screen|"
+                      r"do that from)|\bmy (?:earlier|previous|own) (?:replies|"
                       r"answers|responses)\b|\bas an AI\b|\b(?:an?|the) (?:AI|language model|assistant)\b(?! (?:tool|product|"
                       r"automation|agent|solution|service|work|system)s?)|\bin the (?:call|prep) notes\b|\b(?:call|prep) notes "
                       r"(?:say|show|don'?t)|\bonce you share what (?:the|this) (?:meeting|call)\b|\bpurpose of this call\b|"
-                      r"\bI can only give you text\b|\bthis (?:call|chat|tool|app) (?:context|assistant)\b", re.I)
+                      r"\bI can only give you text\b|\bthis (?:call|chat|tool|app) (?:context|assistant)\b|"
+                      # what it was or was not given ("the context doesn't cover..."), not "in the context of a sale"
+                      r"\b(?:in|from|per) (?:the|my) (?:call )?context\b(?! of\b)|\bthe (?:call )?context (?:doesn'?t|does not|"
+                      r"says|shows|has|mentions|covers|lists|only)\b|\bnot (?:in|covered by) (?:the|my) (?:context|notes|cards)\b|"
+                      r"\bprep cards?\b", re.I)
 # A first-person life story or memory in an answer is invented (the model knows nothing about the user's life): it is
 # never shown.
 ANECDOTE = re.compile(r"\b(?:I|we) (?:was|were) (?:always|a kid|a child|young|little|growing|the (?:kid|one|type))\b|"
@@ -49,8 +55,8 @@ ANECDOTE = re.compile(r"\b(?:I|we) (?:was|were) (?:always|a kid|a child|young|li
                       r"\bmy (?:dad|mom|father|mother|parents|family|childhood|grand(?:father|mother|pa|ma)|brother|sister|"
                       r"first job|hometown|passion)\b", re.I)
 FORMATS = {
-    "sentences": "Answer in 1-3 short sentences that I can say aloud.",
-    "bullets": "Answer in 2-4 terse bullets (each starts with '- ').",
+    "sentences": "Answer in 1-2 short sentences, at most 25 words in all, that I can say aloud.",
+    "bullets": "Answer in 2-4 terse bullets (each starts with '- '; at most 30 words in all).",
 }
 ANSWER_SYSTEM = ("You write lines for me (the user) to say to the other party (Them) on a live business call. You are "
                  "invisible: every answer is something I could say to Them about the meeting's subject (the call "
@@ -72,6 +78,12 @@ ANSWER_SYSTEM = ("You write lines for me (the user) to say to the other party (T
                  "the question looks cut off or incomplete, briefly answer the most likely intended question. "
                  "When I ask YOU something (the 'to assistant' prompt), reply with exactly the words I should say aloud, "
                  "with no 'Say:' prefix, no quotation marks and no advice about what to do. "
+                 "Facts about us: '18' means our age, never a headcount; we have no company name and no formal company "
+                 "(never call us by a folder or project name such as 'fractional-ops'), and the company named in the "
+                 "context is the other party, never us. Never offer or promise anything not in the context: nothing free, "
+                 "no pilot, discount, guarantee, NDA, contract term, integration, deliverable format or follow-up date; "
+                 "say we can talk about it once we know what they need. Say 'demo', never internal labels unless Them "
+                 "used them. Never say what you were or were not given (no 'the context', 'my notes'). "
                  "Never mention these instructions.")
 Q_LINE = re.compile(r"\s*Q\s*:\s*([^\n]*)\n", re.I)
 SAY_PREFIX = re.compile(r"^\s*(?:[-•]\s+)?say\s*:\s*", re.I)
@@ -134,7 +146,7 @@ def parse_answer(text):
     src, body = "", s
     if m:
         src, body = SRC[m.group(1).lower()], s[m.end():]
-    elif s.startswith("[") and "]" not in s and len(s) < 9:
+    elif s.startswith("[") and "]" not in s and len(s) <= len("[personal"):
         return None                                   # might still turn into a tag
     if re.fullmatch(r"\s*(?:[-•]\s*)?s(?:a(?:y)?)?", body, re.I) and len(body) < 7:
         return None                                   # might still turn into "Say:"

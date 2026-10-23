@@ -71,6 +71,13 @@ def test_refusal_unknown_and_errors():
     assert c.label("synthetic test line") == "instruction_or_meta"     # local rule fallback
     low = D.Classifier(D.HTTPDecider("openai", "k", transport=Transport("luna", "business_question_to_us", 0.34)))
     assert low.label("synthetic test line") == "unclear"          # unsure: AUTO stays silent
+    def at(conf):
+        return D.Classifier(D.HTTPDecider("openai", "k", transport=Transport("luna", "business_question_to_us", conf)))
+    # run5: a clear business question at 0.41 shows (the local rule agrees); a personal one at 0.2 or 0.41 does not
+    assert at(0.41).label("What tools do most companies use to automate their accounts payable?") == "business_question_to_us"
+    assert at(0.2).label("What got you into this?") == "unclear"
+    assert at(0.41).label("What got you into this?") == "unclear"
+    assert at(0.2).label("What tools do most companies use to automate their accounts payable?") == "unclear"
     print("PASS test_refusal_unknown_and_errors")
 
 

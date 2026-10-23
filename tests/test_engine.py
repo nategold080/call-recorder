@@ -127,7 +127,7 @@ def test_down_answer_strips_tag_and_logs():
     last = cards(out)[-1]
     assert last["kind"] == "ANSWER" and last["source"] == "our docs" and not last["streaming"]
     assert last["text"] == "We ship it fast. Really." and "[docs]" not in last["text"]
-    assert "1-3 short sentences" in eng.prompt("x")
+    assert "1-2 short sentences, at most 25 words in all" in eng.prompt("x")
     assert "Them: When do you ship?" in eng.llm.prompts[0] and "and the price" in eng.llm.prompts[0]
     rec = eng.log.cards[-1]
     assert rec["trigger"] == "down" and rec["t_trigger"] == 1000.5 and rec["lat_first"] == 0 and rec["lat_done"] == 0
@@ -838,6 +838,8 @@ def test_033329_meeting_context_preloaded():
     ctx = prep.call_context(m, CARDS, TERMS, integration=Integ())
     assert ctx.index("Meeting: Acme x fractional-ops") < ctx.index("fixed-price pilot") < ctx.index("Prepared cards")
     assert "Agenda: scope" in ctx and "ARR" in ctx and len(ctx) <= prep.CONTEXT_CHARS
+    assert "Our side" not in ctx and "(fractional-ops)" not in ctx               # a folder name is never "us"
+    assert "From our CRM (the other party's record, our offer and our standing answers):" in ctx
     assert prep.call_context({}) == prep.NEUTRAL_CONTEXT
     big = prep.call_context(m, [{"q": f"Q{i}?", "a": "x" * 200} for i in range(100)], integration=Integ())
     assert len(big) <= prep.CONTEXT_CHARS
@@ -928,6 +930,63 @@ def test_assist_default_only_for_matched_calls():
     assert not E.matched({"integration": None, "key": "personal"})
     assert not E.matched({"candidates": []})
     assert not E.matched({"integration": "fractional-ops", "key": "personal"})
+
+
+class CharLLM(FakeLLM):
+    """Streams `reply` one character per delta (as the real stream can split a tag mid-word)."""
+    def ask(self, prompt, on_delta=None, cancel=None, timeout=None):
+        self.prompts.append(prompt)
+        for i in range(1, len(self.reply) + 1):
+            if on_delta:
+                on_delta(self.reply[:i])
+        return self.reply
+
+
+def test_partial_personal_tag_never_streams():
+    assert E.parse_answer("[personal") is None and E.parse_answer("[general") is None and E.parse_answer("[pers") is None
+    assert E.parse_answer("[personal] - Talk about it.") == ("personal", "- Talk about it.")
+    reply = "[personal]\n- Talk about what you're learning.\n- synthetic test line"
+    eng, clk, out = mk_live(llm=CharLLM(reply), classifier=Labels({"synthetic test line": "business_question_to_us"}))
+    eng.on_cmd({"cmd": "up"}); out.clear()
+    utt(eng, clk, "synthetic test line"); eng.join(); clk.adv(1); eng.tick()
+    assert not cards(out), cards(out)                       # labelled business, but a [personal] reply stays silent in AUTO
+    assert not any("[" in (m.get("text") or "") for m in out)
+
+
+def test_self_ref_context_talk_rejected_business_speech_kept():
+    for bad in ("Honestly the context doesn't cover how we estimate revenue.",
+                "I don't have an exact headcount in the context, so I'd rather not say.",
+                "That's not in my notes yet.", "The prep cards only list pricing.",
+                "I can't run that command.", "I can't open YouTube from here.", "I can't access the internet."):
+        assert E.SELF_REF.search(bad), bad
+    for ok in ("I can't say until we see your rent roll.", "I can't tell you without access to your rent roll.",
+               "In the context of a sale, adjusted EBITDA adds back owner pay.", "I can't open the books for you, but we can.",
+               "We look at the rent roll first, then the comps."):
+        assert not E.SELF_REF.search(ok), ok
+    reply = "[docs] I can't say until we see your rent roll, but that's where leaks usually hide."
+    eng, clk, out = mk_live(llm=FakeLLM(reply), classifier=Labels({"How much could we be leaking?": "business_question_to_us"}))
+    eng.on_cmd({"cmd": "up"}); out.clear()
+    utt(eng, clk, "How much could we be leaking?"); eng.join(); clk.adv(1); eng.tick()
+    assert cards(out) and cards(out)[-1]["text"].startswith("I can't say until we see your rent roll")
+
+
+def test_answer_rules_glanceable_and_facts_about_us():
+    assert "at most 25 words" in E.FORMATS["sentences"] and "at most 30 words" in E.FORMATS["bullets"]
+    s = E.ANSWER_SYSTEM
+    assert "'18' means our age, never a headcount" in s and "never call us by a folder or project name" in s
+    assert "company named in the context is the other party" in s and "nothing free, no pilot" in s
+    assert "no 'the context', 'my notes'" in s
+
+
+def test_age_team_trust_questions_are_business_labels():
+    from callrec.assist import decide
+    b, p = decide.LABELS["business_question_to_us"], decide.LABELS["personal_question"]
+    assert "our age" in b and "team size" in b and "trust" in b and "Age, team size, company or trust" in p
+    assert "college" in p and "asks nothing of us" in decide.LABELS["statement_or_reaction"]
+    for t in ("How old are you guys?", "Why would I trust a couple of teenagers with my business data?",
+              "How many people are on your team?"):
+        assert decide.local_label(t) == "business_question_to_us", t
+    assert decide.local_label("synthetic test line") == "personal_question"
 
 
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py
