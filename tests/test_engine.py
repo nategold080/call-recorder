@@ -232,6 +232,62 @@ def test_auto_reasks_when_final_differs():
     assert len(ans) == 1 and ans[0]["title"].startswith("What is the price")   # one ANSWER card per utterance
 
 
+class BusyLLM(FakeLLM):
+    """A session with ClaudeSession's busy()/ready(): busy while an ask() runs (incl. a cancelled turn draining)."""
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.running = 0
+
+    def busy(self):
+        return self.running > 0
+
+    def ready(self):
+        return True
+
+    def ask(self, prompt, on_delta=None, cancel=None, timeout=None):
+        self.running += 1
+        try:
+            while not self.gate.wait(0.01):     # a cancelled turn keeps the session until its reply ends (drain)
+                pass
+            return super().ask(prompt, on_delta, None, timeout)
+        finally:
+            self.running -= 1
+
+
+def test_auto_dropped_speculative_answer_does_not_block_the_final_one():
+    # e2e 100642: the speculative answer to a partial was dropped (final differed) and the final's answer waited
+    # 1-3 s for the cancelled turn to drain the one claude session (business 3.14 s). It goes to the spare instead.
+    main, alt = BusyLLM(gated=True), BusyLLM("[general] synthetic test line")
+    eng, clk, out = mk(llm=main)
+    made = []
+    eng.llm_alt_factory = lambda: (made.append(1), setattr(eng, "llm_alt", alt))
+    eng.on_cmd({"cmd": "up"})
+    assert until(lambda: eng.llm_alt is alt) and made == [1]
+    eng.on_stt({"type": "speech_start", "track": "sys", "t": 0, "wall": clk()})
+    partial(eng, clk, "synthetic test line")
+    assert until(main.busy)                                # the speculative turn is running on the main session
+    utt(eng, clk, "What tools do most companies use to automate their accounts payable?")
+    assert until(lambda: any(c["kind"] == "ANSWER" and "AP platform" in c["text"] for c in cards(out)))
+    assert len(alt.prompts) == 1 and "accounts payable" in alt.prompts[0] and main.busy()   # main still draining
+    main.gate.set()
+    eng.join()
+    eng.on_cmd({"cmd": "up"})
+    eng.on_cmd({"cmd": "up"})
+    assert made == [1]                                     # the spare is made once
+
+
+def test_pick_llm_uses_main_when_idle_or_spare_not_warm():
+    main, alt = BusyLLM(), BusyLLM()
+    eng, clk, out = mk(llm=main)
+    assert eng._pick_llm() is main                         # no spare
+    eng.llm_alt = alt
+    assert eng._pick_llm() is main                         # main idle
+    main.running = 1
+    assert eng._pick_llm() is alt
+    alt.ready = lambda: False
+    assert eng._pick_llm() is main                         # spare still warming: waiting on main is no worse
+
+
 def test_bad_answer_filtered_and_prompt():
     eng, clk, out = mk(llm=FakeLLM("[general] Sorry, I didn't catch that. Could you repeat?"))
     eng.on_cmd({"cmd": "down"})

@@ -292,6 +292,10 @@ class Engine:
         self.held_job = None
         self.classifier = classifier        # .label(text, recent) -> decide.LABELS key; None: the local rule
         self.classifier_factory = None      # called once (in a thread) the first time AUTO turns on
+        self.llm_alt = None                 # a second warm answer session: used while self.llm still drains a
+                                            # cancelled turn (a dropped speculative AUTO answer held the next
+                                            # answer 1-3 s behind it: e2e business 3.1-3.4 s)
+        self.llm_alt_factory = None         # called once (in a thread) the first time AUTO turns on
         self.cond = threading.Condition(self.lock)
         self.sys_open, self.last_partial_t, self.sys_seq, self.finals = False, None, 0, {}
         self.spec_job = None
@@ -796,6 +800,9 @@ class Engine:
                 f, self.classifier_factory = self.classifier_factory, None
                 if f is not None and self.mode == "auto" and self.classifier is None:
                     threading.Thread(target=f, daemon=True).start()
+                f, self.llm_alt_factory = self.llm_alt_factory, None
+                if f is not None and self.mode == "auto":
+                    threading.Thread(target=f, daemon=True).start()
                 self.spec_done = False
                 self._drop_spec()
                 self._event("mode", mode=self.mode)
@@ -1003,7 +1010,7 @@ class Engine:
         dog.daemon = True
         dog.start()
         try:
-            full = self.llm.ask(prompt, on_delta=on_delta, cancel=job.cancel, timeout=limit)
+            full = self._pick_llm().ask(prompt, on_delta=on_delta, cancel=job.cancel, timeout=limit)
         except Exception as ex:
             dog.cancel()
             self._fail(job, f"error: {ex}"[:120])
@@ -1054,6 +1061,14 @@ class Engine:
             if self.job is job:
                 self.job = None
             job.cancel.set()
+
+    def _pick_llm(self):
+        """The answer session, or the spare while the main one is still busy (draining a cancelled turn)."""
+        alt, busy = self.llm_alt, getattr(self.llm, "busy", None)
+        if (alt is not None and busy is not None and busy() and getattr(alt, "ready", lambda: True)()
+                and not getattr(alt, "busy", lambda: False)()):
+            return alt
+        return self.llm
 
     def _choose_filler(self, job, q):
         try:
@@ -1356,6 +1371,16 @@ def run(sid, llm=None, router=None):
     answer = llm or llmmod.ClaudeSession(model=c.get("assist_answer_model", "haiku"), system=ANSWER_SYSTEM, context=ctx)
     eng.llm = answer
     sessions = [answer]
+    if llm is None:
+        def answer_alt():
+            # warmed only once AUTO is on (speculative answers are AUTO-only), like haiku_labels below
+            try:
+                alt = llmmod.ClaudeSession(model=c.get("assist_answer_model", "haiku"), system=ANSWER_SYSTEM, context=ctx)
+                sessions.append(alt)
+                eng.llm_alt = alt
+            except Exception as e:
+                print(f"assist: spare answer session unavailable ({e})", file=sys.stderr)
+        eng.llm_alt_factory = answer_alt
     if dec is not None:
         eng.classifier = decide.Classifier(dec)
     else:

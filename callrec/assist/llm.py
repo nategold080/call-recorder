@@ -209,6 +209,14 @@ class ClaudeSession:
         finally:
             self._lock.release()
 
+    def busy(self):
+        """A turn is running (or a cancelled one still draining): a new ask() would wait behind it."""
+        return self._lock.locked()
+
+    def ready(self):
+        """Warm: an ask() now would not wait for the process to start."""
+        return self._cur.ev.is_set() and self._cur.proc is not None and not self._closed
+
     def close(self):
         self._closed = True
         for s in (self._cur, self._next):
