@@ -193,6 +193,7 @@ KEYS_BIN = os.path.join(SCRATCH, "keys")
 
 
 def build_keys():
+    os.makedirs(SCRATCH, exist_ok=True)
     src = os.path.join(HERE, "keys.swift")
     if not os.path.exists(KEYS_BIN) or os.path.getmtime(KEYS_BIN) < os.path.getmtime(src):
         sh("swiftc", "-O", src, "-o", KEYS_BIN, check=True)
@@ -263,6 +264,20 @@ def set_cfg(**kw):
     return old
 
 
+def coreaudiod_cpu(samples=4, gap=1.0):
+    """Mean CPU % of coreaudiod over a few samples (ps), or None if it can't be read."""
+    pid = (sh("pgrep", "-x", "coreaudiod").stdout.split() or [None])[0]
+    vals = []
+    for i in range(samples if pid else 0):
+        try:
+            vals.append(float(sh("ps", "-o", "%cpu=", "-p", pid).stdout.strip()))
+        except ValueError:
+            pass
+        if i < samples - 1:
+            time.sleep(gap)
+    return sum(vals) / len(vals) if vals else None
+
+
 def apps_running():
     r = sh("lsappinfo", "list").stdout
     return set(re.findall(r'^\s*\d+\) "([^"]+)"', r, re.M))
@@ -331,6 +346,10 @@ def run_call():
     st = callrec("status")
     if not st.startswith("Not recording"):
         sys.exit(f"a recording is running; not starting the e2e call:\n{st}")
+    cpu = coreaudiod_cpu()
+    if cpu is not None and cpu > 50:
+        sys.exit(f"coreaudiod is already busy ({cpu:.0f}% CPU) before the run: audio timing would be unreliable. "
+                 "Restart it (sudo killall coreaudiod) and re-run.")
     build_keys()
     build_speaker()
     try:
@@ -806,6 +825,10 @@ def assess(sid):
               ("assist" in json.dumps(c).lower()), os.path.basename(idx))
     except Exception as e:
         check("library renders the call", False, repr(e))
+    time.sleep(5)   # the recorder, taps and browsers are gone by now: coreaudiod must be back to idle
+    cpu = coreaudiod_cpu()
+    check("teardown: coreaudiod back to idle (< 30% CPU) after the run", cpu is None or cpu < 30,
+          "unreadable" if cpu is None else f"{cpu:.0f}%")
     info["lat"] = lat
     info["lat_all"] = lat_all
     json.dump(info, open(os.path.join(OUT, "info.json"), "w"), indent=1)
