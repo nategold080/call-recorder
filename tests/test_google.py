@@ -155,6 +155,8 @@ def msgs(u, p, d):
         return {"messages": [{"id": "m3"}]}
     if '"Nate G"' in p["q"]:
         return {"messages": [{"id": "m4"}]}
+    if '"Ann Smith"' in p["q"] or '"Ann"' in p["q"]:
+        return {"messages": [{"id": "m1"}]}
     if '"Boom"' in p["q"]:
         raise RuntimeError("HTTP 500")
     return {}
@@ -164,6 +166,8 @@ ROUTES[google.GMAIL + "messages"] = msgs
 got = google.emails_for_names(["Ann Lee", "Bob Ray", "Nobody Here", "Nate G", "Boom"])
 check("emails_for_names: From: matched on the name, own address and errors skipped",
       got == {"Ann Lee": "ann@acme.com", "Bob Ray": "bob@beta.io"})
+check("emails_for_names: a full name needs every word in the sender's name (Ann Smith is not Ann Lee)",
+      google.emails_for_names(["Ann Smith"]) == {} and google.emails_for_names(["Ann"]) == {"Ann": "ann@acme.com"})
 check("emails_for_names respects max_names", len(google.emails_for_names(["Ann Lee", "Bob Ray"], max_names=1)) == 1)
 
 # ---- CALLREC_NO_GOOGLE and a failing token refresh

@@ -171,6 +171,7 @@ def connect(credentials_path=None):
     with open(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         json.dump({"client_id": c["client_id"], "client_secret": c.get("client_secret", ""), "token_uri": c["token_uri"],
                    "refresh_token": tok["refresh_token"], "scope": tok.get("scope", " ".join(SCOPES))}, f)
+    os.chmod(p, 0o600)      # O_CREAT's mode does not tighten an existing file
     _cache.update(token=tok.get("access_token"), exp=time.time() + float(tok.get("expires_in") or 3600),
                   refresh=tok["refresh_token"])
     mine = _discover_emails()
@@ -319,7 +320,9 @@ def recent_threads(emails, days=30, max_threads=5, cap=1500):
 
 
 def emails_for_names(names, days=180, max_names=6):
-    """{name: email} for people seen on a call, from the From: header of recent mail they sent. {} on any failure."""
+    """{name: email} for people seen on a call, from the From: header of recent mail they sent. {} on any failure.
+    A full name must match every word of the sender's display name (a first-name hit is not "Ann Lee"). These are
+    guesses: the caller may only offer them as suggestions in the company picker, never auto-file on them."""
     if not names or not connected():
         return {}
     mine, out = set(me()), {}
@@ -331,8 +334,8 @@ def emails_for_names(names, days=180, max_names=6):
                 msg = _get(GMAIL + f"messages/{m['id']}", {"format": "metadata", "metadataHeaders": "From"})
                 disp, addr = email.utils.parseaddr(_header(msg or {}, "From"))
                 addr = addr.lower()
-                first = name.split()[0].lower()
-                if addr and "@" in addr and addr not in mine and first in (disp or addr).lower():
+                words = (disp or addr).lower().replace(".", " ").replace("@", " ").split()
+                if addr and "@" in addr and addr not in mine and all(w in words for w in name.lower().split()):
                     out[name] = addr
                     break
         except Exception:

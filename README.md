@@ -121,6 +121,9 @@ A project opts in by putting a `.callrecorder.json` at its root; you register it
 ```
 
 Matching uses any of: attendee email `domains`, `title_keywords` in the calendar event title, or a `lookup` command.
+A call is filed without asking only on an exact attendee email or a non-free-mail attendee domain (gmail.com and the
+like match only by exact address). A match on a name (an attendee's display name, a name seen in the call window, or
+an address guessed for it from Gmail) is only offered first in the company picker.
 Every command runs in the project folder with JSON on stdin:
 
 | command | stdin | stdout |
@@ -128,7 +131,7 @@ Every command runs in the project folder with JSON on stdin:
 | `lookup` | `{"emails", "names", "title", "query"}` | JSON list `[{"key", "label", "project"?}]`, best first; `[]` = no match. For `query` (text you typed) it resolves domains, emails or names; for emails/names it returns only what it already knows. |
 | `suggest` | `{}` | JSON list `[{"key", "label"}]`, recent first, for the picker |
 | `context` | `{"key", "label", "emails", "names", "title"}` | plain text added to the summary prompt (capped at 2000 chars) |
-| `file` | payload: `id, key, label, project, started, duration, participants, source, app, me, transcript, event, names, ref, segments`; argv gets `<transcript.md> <meta.json>` | `{"ref", "label"?, "project"?}`; non-zero exit = not filed |
+| `file` | payload (a fixed whitelist): `id, key, label, project, started, date, duration, participants, attendees` (`[{"name","email"}]`)`, recorded_by, me, source, ref, transcript`; argv gets `<hub.md> <hub_meta.json>` (the shareable copy and the same whitelisted fields, never the full `meta.json`) | `{"ref", "label"?, "project"?}`; non-zero exit = not filed |
 
 `ref` is set when a resumed call is re-filed: the hook should update that record instead of creating a new one.
 Example: fractional-ops (`tools/call_hook.py`) writes `hub/calls/<you>/<date>-<company>.md`, emits a `call_held`
@@ -269,8 +272,12 @@ edit `native/callrec.m` itself (`native/build.sh`).
 ## Privacy
 
 - Audio never leaves your Mac. Transcription is local (whisper.cpp).
-- Transcripts stay local unless a call is filed to an integration; then that project's own hook decides what it
-  shares (fractional-ops shares the transcript and summary with the team, never the audio).
+- Transcripts stay local unless a call is filed to an integration. The hook then gets `hub.md`: the summary and what
+  was said on the call. Lines you said while muted, push-to-ask lines to the assistant, every assist item (cards,
+  terms, answers) and your typed notes stay in the local `transcript.md` only, and the summary is written without
+  muted and push-to-ask lines. The hook gets only the whitelisted metadata above, never the audio.
+- Recordings are private to your macOS account: call folders are 0700 and files 0600, both from the Python side
+  (umask 077) and the native recorder. `callrec migrate` tightens folders made before this fix.
 - The summary is made by your own Claude Code CLI (a lean run: no tools, no MCP, no settings). Turn it off in
   Settings > Summarize Calls with Claude.
 - Google access is read-only; only the current event and the subjects/snippets of a few recent threads with the

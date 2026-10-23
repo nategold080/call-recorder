@@ -180,7 +180,8 @@ elif cmd == "file":
     open(ref, "w").write(open(transcript).read())
     with open("filed.log", "a") as f:
         f.write(json.dumps({"op": "update" if p.get("ref") else "new", "ref": ref, "id": p["id"], "duration": p["duration"],
-                            "names": p["names"], "segments": p["segments"], "me": p["me"]}) + "\n")
+                            "names": [a["name"] for a in p.get("attendees") or [] if not a.get("email")], "me": p["me"],
+                            "keys": sorted(p), "transcript": transcript, "meta_keys": sorted(json.load(open(meta_path)))}) + "\n")
     print(json.dumps({"ref": ref, "label": KNOWN.get(p["key"]), "project": "audit" if p["key"] == "acme.com" else None}))
 ''')
 json.dump({"name": "demo", "match": {"domains": ["globex.com"], "title_keywords": ["demo sync"],
@@ -255,7 +256,21 @@ check("ambiguous: no target, candidates kept for the question (offered first)", 
 fake_google(None, emails_for={"Raj Patel": "raj@beta.io"})
 new_call("2026-10-22-120000")
 m = cli.identify("2026-10-22-120000", names=["Raj Patel"])
-check("impromptu call: names from the call window -> Gmail address -> project", m.get("key") == "beta.io" and not m.get("event"))
+check("impromptu call: a name-only match (Gmail guess / known contact name) is a suggestion, never auto-filed",
+      not m.get("key") and not m.get("event") and [(c["key"], c["via"]) for c in m["candidates"]] == [("beta.io", "name")]
+      and cli.suggest("2026-10-22-120000")[0]["key"] == "demo:beta.io")
+fake_google({"id": "e9", "title": "Chat", "attendees": [{"email": "raj.patel@gmail.com", "name": "Raj Patel"}]})
+new_call("2026-10-22-121000")
+m = cli.identify("2026-10-22-121000")
+check("calendar attendee whose display NAME matches a contact but email does not: suggestion only",
+      not m.get("key") and [(c["key"], c["via"]) for c in m["candidates"]] == [("beta.io", "name")])
+fake_google({"id": "e10", "title": "Chat", "attendees": [{"email": "pal@gmail.com"}, {"email": "x@globex.com"}]})
+new_call("2026-10-22-122000")
+m = cli.identify("2026-10-22-122000")
+check("exact attendee email domain (non-free-mail) still auto-files; free-mail never matches on its domain",
+      m.get("key") == "globex.com" and [c["via"] for c in m["candidates"]] == ["domain"])
+check("free-mail attendee alone: no domain match", integrations.match(ev("pal@gmail.com")) == []
+      and cli.candidates(ev("pal@gmail.com")) == ([], None))
 google.connected = lambda: False
 new_call("2026-10-22-130000")
 m = cli.identify("2026-10-22-130000")
@@ -299,7 +314,11 @@ check("record header: company, project, event, invited attendees, also joined, p
 pj = json.load(open(os.path.join(d, "participants.json")))
 check("participants.json gets the cleaned names with first-seen times", [n["name"] for n in pj["names"]] == ["Sarah Chen", "Raj Patel", "Maria Lopez"]
       and pj["names"][1]["first_seen"] == 9)
-check("payload carries the names", log[0]["names"] == ["Sarah Chen", "Raj Patel", "Maria Lopez"])
+check("payload carries the names seen (as attendees without email)", log[0]["names"] == ["Sarah Chen", "Raj Patel", "Maria Lopez"])
+check("file hook gets only the whitelisted payload and a whitelisted meta file, never meta.json",
+      set(log[0]["keys"]) <= set(cli.HUB_KEYS) | {"transcript"} and set(log[0]["meta_keys"]) <= set(cli.HUB_KEYS)
+      and not {"event", "app", "candidates", "names", "segments"} & set(log[0]["keys"] + log[0]["meta_keys"])
+      and log[0]["transcript"].endswith("hub.md"))
 check("the hook's record has the summary + transcript", "**Them:** We manage forty" in open(os.path.join(PROJ, mt["filed"])).read())
 
 d2 = fake_call("2026-10-22-160000", [(1, 3, "Hey mum, call you back later.")], [])
@@ -318,6 +337,70 @@ check(".srt import: dated from the file name, timestamps kept, filed",
       imp and "[00:01:02] **Speaker:** Yes, speaking." in open(os.path.join(core.audio_dir(), imp[0], "transcript.md")).read()
       and core.meta(imp[0]).get("filed"))
 check("list shows where each call went", "demo: records/" in run("list").stdout and "personal" not in "")
+
+# ---- 5b. privacy: what reaches the hub, the summary input, file permissions
+sid = "2026-10-22-171500"
+d = fake_call(sid, [(1, 3, "Hi there, thanks for joining."), (10, 12, "Psst, don't go below eight k."),
+                    (20, 22, "How should I price this?")], [(5, 8, "We want an audit of the sites.")],
+              notes=[(30, "private typed note")], integration="demo", key="acme.com", label="Acme Storage")
+json.dump({"spans": [{"start": 9.5, "end": 13}]}, open(core.seg_file(sid, "mute.json", 1), "w"))
+json.dump([{"start": 19.5, "end": 23}], open(core.seg_file(sid, "ptt.json", 1), "w"))
+open(os.path.join(d, "assist.jsonl"), "w").write(json.dumps({"call_t": 21, "kind": "answer", "title": "Pricing", "text": "Floor 8k"}) + "\n"
+                                                 + json.dumps({"call_t": 6, "kind": "card", "title": "Audit price", "text": "12k list"}) + "\n")
+json.dump({"pid": 1, "segment": 1, "gaps": [{"track": "sys", "start": 14.0, "end": 17.2, "seconds": 3.2, "attempts": 2}]},
+          open(os.path.join(d, "recorder.json"), "w"))
+seen_by_summary = []
+real_summarize = tr.summarize
+tr.summarize = lambda sid_, plain, *a, **k: seen_by_summary.append(plain) or "### Summary\n- They want an audit."
+try:
+    cli.process(sid)
+finally:
+    tr.summarize = real_summarize
+local = open(os.path.join(d, "transcript.md")).read()
+hub = open(os.path.join(PROJ, core.meta(sid)["filed"])).read()
+check("local transcript keeps muted, to-assistant, assist and notes",
+      all(x in local for x in ("_(muted)_: Psst", "_(to assistant)_: How should", "Assist · answer: Pricing", "12k list", "private typed note")))
+check("hub copy: summary + what was said, no muted / to-assistant lines, no assist items, no notes, no local path",
+      all(x in hub for x in ("They want an audit.", "**Them:** We want an audit", "**Nate:** Hi there"))
+      and not any(x in hub for x in ("Psst", "price this", "Assist", "Floor 8k", "12k list", "private typed note", "- audio:")))
+check("audio gap from recorder.json shows inline, locally and in the hub copy",
+      "[00:00:14] _(audio gap 3 s: Them)_" in local and "[00:00:14] _(audio gap 3 s: Them)_" in hub)
+check("audio gap lines: open/unrecovered gap and junk entries",
+      [t for *_, t in tr.audio_gap_lines([{"track": "mic", "start": 40, "end": None, "unrecovered": True}, {"bad": 1},
+                                          {"track": "sys", "start": 1, "end": 91}], me="Nate")]
+      == ["(audio gap: Nate audio lost from here)", "(audio gap 2 min: Them)"])
+check("summary input excludes muted and to-assistant lines",
+      len(seen_by_summary) == 1 and "audit" in seen_by_summary[0] and "Psst" not in seen_by_summary[0]
+      and "price this" not in seen_by_summary[0])
+hm = json.load(open(os.path.join(d, "hub_meta.json")))
+check("hub_meta.json: whitelisted keys only", set(hm) <= set(cli.HUB_KEYS) and hm["key"] == "acme.com" and hm["recorded_by"] == "Nate")
+check("hub_copy on rendered markdown", tr.hub_copy("a\n\n[00:00:01] **N** _(muted)_: x\n\n> [00:00:02] Assist · card: y\n\nb") == "a\n\nb")
+
+# push-to-ask pressed in the middle of a long whisper segment (e2e run4): split at the span edge
+l4 = tr.merge([(100.0, 110.0, "so the sites are mostly in ohio and the rest are near "
+                              "the lake okay what do they usually pay for this")], [], me="Nate", ptt=[(106.0, 113.0)])
+check("ptt edge inside a 10 s segment: the part after the press is (to assistant)",
+      [w for s_, e_, w, t_ in l4] == ["Nate", "Nate" + tr.PTT] and l4[1][3].endswith("pay for this") and l4[1][0] == 106.0
+      and " ".join(t_ for *_, t_ in l4).startswith("so the sites"))
+l5 = tr.merge([(100.0, 110.0, "one two three four", [(100, 101, "one"), (101, 102, "two"), (107, 108, "three"), (108, 109, "four")])],
+              [], me="Nate", muted=[(105.0, 120.0)])
+check("split uses word timestamps when present", [(w, t_) for s_, e_, w, t_ in l5] == [("Nate", "one two"), ("Nate" + tr.MUTED, "three four")])
+
+# permissions: new call folders 0700 / files 0600; migrate tightens old ones
+open(os.path.join(TMP, "perm.txt"), "w").write("Just a note.")
+r = run("add", "personal", os.path.join(TMP, "perm.txt"))
+pd = core.sdir(sorted(core.sessions(), key=lambda x: os.path.getmtime(core.sdir(x)))[-1])
+check("new call folder 0700 and its files 0600",
+      r.returncode == 0 and os.stat(pd).st_mode & 0o777 == 0o700
+      and all(os.stat(os.path.join(pd, f)).st_mode & 0o777 == 0o600 for f in os.listdir(pd)))
+old = os.path.join(TMP, "oldtree", "2026-01-01-100000")
+os.makedirs(old)
+open(os.path.join(old, "mic.wav"), "w").write("x")
+os.chmod(old, 0o755); os.chmod(os.path.dirname(old), 0o755); os.chmod(os.path.join(old, "mic.wav"), 0o644)
+cli.private_tree(os.path.dirname(old))
+check("migrate's private_tree: existing folders 0700, files 0600",
+      os.stat(old).st_mode & 0o777 == 0o700 and os.stat(os.path.dirname(old)).st_mode & 0o777 == 0o700
+      and os.stat(os.path.join(old, "mic.wav")).st_mode & 0o777 == 0o600)
 
 # ---- 6. resume: segments, gap marker, offsets, update instead of duplicate
 fake_procs = []
@@ -378,7 +461,7 @@ check("segment 2 lines sit at their real offset on the call's clock", "[00:03:01
       and "[00:03:03] **Them:** No problem" in t and "[00:00:01] **Nate:** Before the drop" in t)
 check("duration counts the recorded audio of both segments", core.meta(sid)["duration"] == 90)
 check("the project record is updated, not duplicated", log[-1]["op"] == "update" and log[-1]["ref"] == first_ref
-      and log[-1]["segments"] == 2 and core.meta(sid)["filed"] == first_ref and not core.meta(sid)["refile"]
+      and core.meta(sid)["filed"] == first_ref and not core.meta(sid)["refile"]
       and sum(1 for x in log if x["id"] == sid) == 2)
 check("resume refused while recording", subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); from callrec import cli, core; core.state(recording={'id': 'x', 'pid': %d, 'started': 0}); cli.resume()" % (REPO, os.getpid())],
                                                        capture_output=True, text=True, env=dict(os.environ)).returncode != 0)

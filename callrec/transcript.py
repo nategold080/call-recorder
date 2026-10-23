@@ -7,6 +7,7 @@ from . import core
 
 MUTED = " (muted)"  # suffix on our speaker label for mic lines spoken while the call app had us muted
 PTT = " (to assistant)"  # suffix on our speaker label for mic lines spoken to the assistant (push-to-ask)
+AUDIO_GAP = "audio gap"  # speaker value of a "(audio gap 3 s: Them)" line: a track was down after a device change
 GAP = "gap"         # speaker value of the "reconnected after N min" marker line between segments
 
 
@@ -118,6 +119,52 @@ def is_muted(s, e, spans):
     return sum(max(0.0, min(e, b) - max(s, a)) for a, b in spans) / dur >= 0.5
 
 
+def split_at_edges(s, e, text, edges, word_times=None, min_part=1.5, min_words=2):
+    """Cut one mic segment at each mute / push-to-ask span edge that falls inside it, so the part said inside the span
+    is labelled on its own. Whisper can run one segment across a push-to-ask press (e2e run4: a 10 s segment of which
+    only the last 4 s were to the assistant), and is_muted() wants most of a segment inside the span, so the
+    "(to assistant)" mark was lost. Words are placed with `word_times` [(start, end, word)] when the segment has them,
+    else proportionally to time. Edges within `min_part` s of either end, or cuts leaving a piece under `min_words`
+    words, are ignored: whisper's segment starts are fuzzy, and speech_start() already handles an early start.
+    -> [(s, e, text)]"""
+    cuts = sorted({x for x in edges if s + min_part < x < e - min_part})
+    toks = text.split()
+    if not cuts or len(toks) < 2:
+        return [(s, e, text)]
+    if word_times and len(word_times) == len(toks):
+        at = [(ws + we) / 2 for ws, we, _ in word_times]
+    else:
+        at = [s + (e - s) * (i + 0.5) / len(toks) for i in range(len(toks))]
+    out, bounds = [], [s] + cuts + [e]
+    for a, b in zip(bounds, bounds[1:]):
+        part = [w for w, t in zip(toks, at) if a <= t < b or (b == e and t >= b)]
+        if part:
+            out.append((a, b, " ".join(part)))
+    if len(out) < 2 or any(len(t.split()) < min_words for _, _, t in out):
+        return [(s, e, text)]
+    return out
+
+
+def audio_gap_lines(gaps, me="Me", them="Them", end=None):
+    """recorder.json "gaps" ([{"track": "sys"|"mic", "start", "end", "seconds", ...}], docs/LIVE_ASSIST.md) ->
+    [(start, end, AUDIO_GAP, "(audio gap 3 s: Them)")] lines on the segment's clock."""
+    out = []
+    for g in gaps if isinstance(gaps, list) else []:
+        try:
+            a = float(g["start"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        who = them if g.get("track") == "sys" else me
+        b = g.get("end")
+        sec = g.get("seconds") if g.get("seconds") is not None else (float(b) - a if b is not None else None)
+        if sec is None:
+            text = f"(audio gap: {who} audio lost from here)"
+        else:
+            text = f"(audio gap {core.minutes(max(1.0, float(sec)))}: {who}{', not recovered' if g.get('unrecovered') else ''})"
+        out.append((a, float(b) if b is not None else (end or a), AUDIO_GAP, text))
+    return out
+
+
 def load_mute(path):
     """mute[.N].json (written by the recorder from the call app's mute button, best effort) -> [(start_s, end_s)]."""
     try:
@@ -141,11 +188,15 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=
     mic, sys_: [(start_s, end_s, text)]. A mic segment whose words mostly repeat what the system track said at the same
     moment is their voice leaking from the speakers into our mic, so it is dropped (never inside a push-to-ask span: that
     speech is ours, said to the assistant while the call hears silence). Mic segments spoken mostly inside a
-    `muted` span [(start_s, end_s)] are labelled me + MUTED, and inside a push-to-ask `ptt` span me + PTT. Segment starts
+    `muted` span [(start_s, end_s)] are labelled me + MUTED, and inside a push-to-ask `ptt` span me + PTT; a mic segment
+    that straddles a span edge is first split there (split_at_edges; an optional 4th tuple item gives word times). Segment starts
     are first moved to where the speech plausibly began (speech_start), since whisper's starts run early after silence. Consecutive segments from the same speaker (and mute state)
     less than `gap` seconds apart are joined, but only while the joined line stays at `max_sentences` sentences or fewer,
     so a long monologue still reads as several timestamped lines. Returns [(start_s, end_s, speaker, text)]."""
-    mic = [(speech_start(s, e, t), e, t) for s, e, t in mic]
+    edges = [x for a, b in list(ptt) + list(muted) for x in (a, b) if x != float("inf")]
+    mic = [p for seg in mic for p in split_at_edges(
+        max(seg[0], seg[3][0][0]) if len(seg) > 3 and seg[3] else speech_start(seg[0], seg[1], seg[2]), seg[1], seg[2], edges,
+        seg[3] if len(seg) > 3 else None)]
     sys_ = [(speech_start(s, e, t), e, t) for s, e, t in sys_]
     out = []
     for s, e, text in mic:
@@ -205,11 +256,18 @@ def line_md(s, who, t):
         return t
     if who == GAP:
         return f"_{t}_"
-    if who.endswith(MUTED):
-        return f"[{core.clock(s)}] **{who[:-len(MUTED)]}** _(muted)_: {t}"
+    if who == AUDIO_GAP:
+        return f"[{core.clock(s)}] _{t}_"
+    if who.endswith(MUTED):         # kept on one line so hub_copy() can drop it whole
+        return f"[{core.clock(s)}] **{who[:-len(MUTED)]}** _(muted)_: {' '.join(str(t).split())}"
     if who.endswith(PTT):
-        return f"[{core.clock(s)}] **{who[:-len(PTT)]}** _(to assistant)_: {t}"
+        return f"[{core.clock(s)}] **{who[:-len(PTT)]}** _(to assistant)_: {' '.join(str(t).split())}"
     return f"[{core.clock(s)}] **{who}:** {t}"
+
+
+def private(who):
+    """A line the others on the call did not hear: spoken while muted, or push-to-ask to the assistant."""
+    return bool(who) and (who.endswith(MUTED) or who.endswith(PTT))
 
 
 def plain_line(s, who, t):
@@ -382,6 +440,27 @@ def render(sid, transcript, summary, notes):
         L += ["## Notes (typed during the call)", ""] + [f"- {n}" for n in notes] + [""]
     L += ["## Transcript", "", merge_assist(transcript, assist_items(core.sdir(sid))), ""]
     return "\n".join(L)
+
+
+# What the project hub (a shared repo) may receive: the summary and what was actually said on the call. Never muted
+# asides, push-to-ask lines, assist cards/terms/answers or typed notes; those stay in the local transcript.md only.
+_HUB_DROP = re.compile(r"^(?:\[\d+:\d{2}:\d{2}\] \*\*.*?\*\* _\((?:muted|to assistant)\)_: "
+                       r"|> \[\d+:\d{2}:\d{2}\] Assist \u00b7|- audio: )")
+_HUB_DROP_SECTIONS = ("## Notes (typed during the call)",)
+
+
+def hub_copy(md):
+    """The shareable copy of a rendered transcript.md (see above)."""
+    out, skip = [], False
+    for ln in (md or "").split("\n"):
+        if ln.startswith("## "):
+            skip = ln.strip() in _HUB_DROP_SECTIONS
+        if skip or _HUB_DROP.match(ln):
+            continue
+        if ln == "" and out and out[-1] == "":
+            continue
+        out.append(ln)
+    return "\n".join(out)
 
 
 def compress(sid):

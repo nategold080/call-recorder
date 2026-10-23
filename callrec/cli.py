@@ -50,8 +50,9 @@ def launch(d, segment=1):
     if helper_ok():
         log = os.path.join(d, "recorder.log")
         rj = os.path.join(d, "recorder.json")
-        if os.path.exists(rj):
-            os.remove(rj)
+        if os.path.exists(rj):        # keep the previous segment's audio gaps: recorder.<n>.json
+            old = core.read_json(rj) or {}
+            os.replace(rj, os.path.join(d, f"recorder.{old.get('segment') or max(1, segment - 1)}.json"))
         args = ["record", "--dir", d] + (["--segment", str(segment)] if segment > 1 else [])
         subprocess.run(["open", "-n", "-g", "-a", core.app_path(), "--stdout", log, "--stderr", log, "--args", *args], check=True)
         info = {}
@@ -75,7 +76,7 @@ def assist_hook(sid):
     """Live assist for the new recording when `assist_default` is on (docs/LIVE_ASSIST.md)."""
     if core.cfg().get("assist_default"):
         try:
-            bg(["assist", "on", sid], os.path.join(sdir(sid), "assist.log"))
+            bg(["assist", "auto", sid], os.path.join(sdir(sid), "assist.log"))
         except OSError as e:
             print(f"callrec: assist not started ({e})", file=sys.stderr)
 
@@ -92,9 +93,25 @@ def set_target(sid, integration, key, label, project=None):
     return m
 
 
+def candidates(ev, names=(), extra_emails=()):
+    """-> (candidates, auto pick or None). Only an exact attendee EMAIL or a (non-free-mail) attendee email DOMAIN may
+    file a call without asking: the project lookup sees just the invited addresses for that. Names (attendee display
+    names, names seen in the call window) and addresses guessed from them in Gmail are only suggestions for the
+    company picker (via "name"), so a friend called John never auto-files to a client's John."""
+    mine = core.cfg().get("my_emails") or []
+    strict_ev = dict(ev, attendees=[{"email": a.get("email"), "self": a.get("self")} for a in ev.get("attendees") or []
+                                    if a.get("email")]) if ev else None
+    strong = integrations.match(strict_ev, my_emails=mine)
+    seen = {(c["integration"], c["key"]) for c in strong}
+    weak = [dict(c, via="name") for c in integrations.match(ev, names=names, extra_emails=extra_emails, my_emails=mine)
+            if c.get("key") and (c["integration"], c["key"]) not in seen] if (names or extra_emails or ev) else []
+    return strong + weak, integrations.decide([c for c in strong if c.get("via") in ("domain", "lookup")])
+
+
 def identify(sid, now=None, names=()):
     """Calendar event (title, attendees, Meet link) + project match for the call. Sets the target when exactly one
-    project company matches; keeps the candidates for the company question otherwise. Silent without Google."""
+    project company matches an attendee email or domain; keeps the candidates for the company question otherwise
+    (name-only matches are suggestions there, never filed by themselves). Silent without Google."""
     m = meta(sid)
     ev = m.get("event")
     if not ev and google.connected():
@@ -104,9 +121,8 @@ def identify(sid, now=None, names=()):
     extra = []
     if names and not ev and google.connected():          # impromptu call: names from the call window -> email addresses
         extra = list((google.emails_for_names(list(names)) or {}).values())
-    cands = integrations.match(ev, names=names, extra_emails=extra, my_emails=core.cfg().get("my_emails") or [])
+    cands, pick = candidates(ev, names=names, extra_emails=extra)
     m = meta(sid, candidates=cands)
-    pick = integrations.decide(cands)
     if pick and not m.get("key"):
         m = set_target(sid, pick["integration"], pick["key"], pick["label"], pick.get("project"))
     return m
@@ -281,7 +297,17 @@ def segment_lines(sid, s, me, progress):
     lines = tr.merge(got["mic"], got["sys"], me=me if separate else "Speaker", them="Them",
                      muted=tr.load_mute(f("mute", ".json")), ptt=tr.load_ptt(f("ptt", ".json")))
     secs = s.get("seconds") or max([tr.wav_seconds(f(t, ".wav")) for t in ("mic", "sys")] + [l[1] for l in lines] + [0])
+    lines = sorted(lines + tr.audio_gap_lines(rec_gaps(sid, n), me=me if separate else "Speaker", end=secs), key=lambda l: l[0])
     return lines, separate and bool(got["sys"]), separate, secs
+
+
+def rec_gaps(sid, n):
+    """Audio gaps the native recorder logged for segment n (recorder.json, or recorder.<n>.json once resumed)."""
+    for p in (os.path.join(sdir(sid), "recorder.json"), os.path.join(sdir(sid), f"recorder.{n}.json")):
+        j = core.read_json(p) or {}
+        if isinstance(j, dict) and (j.get("segment") or 1) == n and j.get("gaps"):
+            return j["gaps"]
+    return []
 
 
 def background(sid, m):
@@ -350,11 +376,11 @@ def process(sid, show=None):
         dur = total or max([l[1] for l in lines] + [0])
         notes = [f"[{core.clock(n['t'])}] {n['text']}" for n in read_notes(sid)]
         text = "\n\n".join(tr.line_md(s, who, t) for s, e, who, t in lines) or "(no speech found)"
-        plain = "\n".join(tr.plain_line(s, who, t) for s, e, who, t in lines if not (who or "").endswith(tr.PTT))
+        # The summary sees only what the call heard: no muted asides, no push-to-ask lines (it is shared with the hub).
+        plain = "\n".join(tr.plain_line(s, who, t) for s, e, who, t in lines if not tr.private(who))
         has_gaps = any(who == tr.GAP for s, e, who, t in lines)
-        spoken = [l for l in lines if l[2] != tr.GAP and not (l[2] or "").endswith(tr.PTT)]
+        spoken = [l for l in lines if l[2] not in (tr.GAP, tr.AUDIO_GAP) and not tr.private(l[2])]
         summary = tr.summarize(sid, plain, notes, me, m.get("label"), progress, project=m.get("project"),
-                               muted=any((who or "").endswith(tr.MUTED) for s, e, who, t in lines),
                                background=background(sid, m), gaps=has_gaps) if spoken else None
         via = f", via {m['app']}" if m.get("app") else ""
         participants_ = f"{me} (mic); Them (call audio{via})" if two else \
@@ -419,10 +445,15 @@ def file_call(sid):
     """Hand the finished call to its project's file hook (new record, or an update after a resume)."""
     m = meta(sid)
     i = integrations.by_name(m.get("integration")) or (_ for _ in ()).throw(RuntimeError(f"project {m.get('integration')!r} is not registered"))
-    payload = {k: m.get(k) for k in ("id", "key", "label", "project", "started", "duration", "participants", "source", "app", "event")}
-    payload.update(me=core.my_name(), transcript=os.path.join(sdir(sid), "transcript.md"), names=m.get("names") or [],
-                   ref=m.get("filed"), segments=len(core.segments(sid)))
-    res = i.file(payload["transcript"], os.path.join(sdir(sid), "meta.json"), payload)
+    d = sdir(sid)
+    hub_md, hub_meta = os.path.join(d, "hub.md"), os.path.join(d, "hub_meta.json")
+    with open(os.path.join(d, "transcript.md"), encoding="utf-8") as f:
+        local = f.read()
+    with open(hub_md, "w", encoding="utf-8") as f:
+        f.write(tr.hub_copy(local))
+    payload = dict(hub_payload(m), transcript=hub_md)
+    core.write_json(hub_meta, {k: v for k, v in payload.items() if k != "transcript"})
+    res = i.file(hub_md, hub_meta, payload)
     upd = {"filed": res["ref"], "refile": False, "file_error": None}
     if res.get("label"):
         upd["label"] = res["label"]
@@ -433,6 +464,28 @@ def file_call(sid):
     if s.get("id") == sid:
         state(last=dict(s, filed=res["ref"], label=m.get("label") or m.get("key")))
     return res["ref"]
+
+
+HUB_KEYS = ("id", "key", "label", "project", "started", "date", "duration", "participants", "attendees", "recorded_by", "me",
+            "source", "ref")
+
+
+def hub_payload(m):
+    """The only call metadata a project's file hook (the shared hub) receives: date, duration, participants (names and
+    emails), company key and label, project, who recorded it and the source; plus the call id (its start time) and
+    the hub ref for updates. Never the full meta.json (calendar description, app, candidates, errors...)."""
+    ev = m.get("event") or {}
+    att = [{"name": a.get("name"), "email": a.get("email")} for a in ev.get("attendees") or []
+           if not a.get("self") and (a.get("name") or a.get("email"))]
+    att += [{"name": n, "email": None} for n in m.get("names") or [] if n not in {a["name"] for a in att}]
+    started = m.get("started")
+    me = core.my_name()
+    p = {"id": m.get("id"), "key": m.get("key"), "label": m.get("label"), "project": m.get("project"), "started": started,
+         "date": datetime.fromtimestamp(started).astimezone().isoformat(timespec="minutes") if started else None,
+         "duration": m.get("duration"), "participants": m.get("participants"), "attendees": att, "recorded_by": me,
+         "me": me, "source": m.get("source", "recorded"), "ref": m.get("filed")}
+    assert set(p) <= set(HUB_KEYS)
+    return p
 
 
 def file_cmd(ref, target):
@@ -639,7 +692,7 @@ def add(target, src):
     os.makedirs(sdir(sid))
     meta(sid, started=when, key=key, label=label, integration=integ, source=f"imported from {os.path.basename(src)}", status="stopped")
     if ext in (".txt", ".srt"):
-        shutil.copy(src, os.path.join(sdir(sid), "import" + ext))
+        shutil.copyfile(src, os.path.join(sdir(sid), "import" + ext))     # new file, umask mode (0600), not the source's
     else:
         ff = shutil.which("ffmpeg") or sys.exit("callrec: ffmpeg missing (run install.sh)")
         r = subprocess.run([ff, "-nostdin", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "16000",
@@ -882,9 +935,28 @@ def migrate(old_cfg=OLD_CFG, old_audio=OLD_AUDIO, old_models=OLD_MODELS, new_aud
     if isinstance(s, dict) and "ending" in s:
         s.pop("ending")
         core.write_json(os.path.join(new_audio, "state.json"), s)
+    if os.path.isdir(new_audio) and private_tree(new_audio):
+        done.append(f"{new_audio}: folders 0700, files 0600")
     for line in done or ["nothing to migrate"]:
         print("migrate: " + line)
     return done
+
+
+def private_tree(root):
+    """chmod an existing call folder tree to 0700 folders / 0600 files (recordings made before the umask fix were
+    0755/0644). Symlinks are not followed. -> number of entries changed."""
+    n = 0
+    for dp, dns, fns in os.walk(root):
+        for p, d in [(dp, True)] + [(os.path.join(dp, f), False) for f in fns]:
+            try:
+                st = os.lstat(p)
+                mode = 0o700 if d else st.st_mode & 0o700 or 0o600      # files: drop group/other bits only
+                if not os.path.islink(p) and st.st_mode & 0o777 != mode:
+                    os.chmod(p, mode)
+                    n += 1
+            except OSError:
+                pass
+    return n
 
 
 # ---------------------------------------------------------------- main
@@ -897,6 +969,7 @@ def opt(a, name):
 
 
 def main(argv=None):
+    os.umask(0o077)       # recordings, transcripts and logs under ~/call-recorder are private: 0700 folders, 0600 files
     a = list(sys.argv[1:] if argv is None else argv) or ["status"]
     cmd = a.pop(0)
     if cmd == "prep":      # live assist: cue cards and vocab terms (docs/LIVE_ASSIST.md)
@@ -943,8 +1016,8 @@ def main(argv=None):
         print(json.dumps(s) if "--json" in flags else "\n".join(f"{x['label']}  [{x['key']}]" for x in s))
     elif cmd == "event":
         ev = google.current_event() if google.connected() else None
-        cands = integrations.match(ev, my_emails=core.cfg().get("my_emails") or [])
-        out = {"google": google.connected(), "event": ev, "candidates": cands, "auto": integrations.decide(cands)}
+        cands, pick = candidates(ev)
+        out = {"google": google.connected(), "event": ev, "candidates": cands, "auto": pick}
         print(json.dumps(out, indent=1))
     elif cmd == "open":
         print(open_library(a[0] if a else None))
