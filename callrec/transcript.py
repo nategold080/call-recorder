@@ -6,6 +6,7 @@ from datetime import datetime
 from . import core
 
 MUTED = " (muted)"  # suffix on our speaker label for mic lines spoken while the call app had us muted
+PTT = " (to assistant)"  # suffix on our speaker label for mic lines spoken to the assistant (push-to-ask)
 GAP = "gap"         # speaker value of the "reconnected after N min" marker line between segments
 
 
@@ -117,7 +118,15 @@ def load_mute(path):
         return []
 
 
-def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=(), max_sentences=2):
+def load_ptt(path):
+    """ptt[.N].json (`[{"start","end"}]`, track seconds, written by the assist engine) -> [(start_s, end_s)]."""
+    try:
+        return [(float(x["start"]), float(x["end"])) for x in json.load(open(path))]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=(), max_sentences=2, ptt=()):
     """Interleave our track and theirs into speaker-labelled lines.
 
     mic, sys_: [(start_s, end_s, text)]. A mic segment whose words mostly repeat what the system track said at the same
@@ -136,7 +145,8 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=
             same = sum(b.size for b in difflib.SequenceMatcher(None, w, theirs, autojunk=False).get_matching_blocks())
             if same / len(w) >= echo:
                 continue
-        out.append((s, e, me + MUTED if muted and is_muted(s, e, muted) else me, text.strip()))
+        who = me + PTT if ptt and is_muted(s, e, ptt) else me + MUTED if muted and is_muted(s, e, muted) else me
+        out.append((s, e, who, text.strip()))
     out += [(s, e, them, text.strip()) for s, e, text in sys_ if words(text)]
     out.sort(key=lambda x: (x[0], x[2]))
     lines = []
@@ -183,6 +193,8 @@ def line_md(s, who, t):
         return f"_{t}_"
     if who.endswith(MUTED):
         return f"[{core.clock(s)}] **{who[:-len(MUTED)]}** _(muted)_: {t}"
+    if who.endswith(PTT):
+        return f"[{core.clock(s)}] **{who[:-len(PTT)]}** _(to assistant)_: {t}"
     return f"[{core.clock(s)}] **{who}:** {t}"
 
 
@@ -303,6 +315,13 @@ def render(sid, transcript, summary, notes):
           "_No summary (Claude Code not installed or the summary step failed). The full transcript is below._", ""]
     if notes:
         L += ["## Notes (typed during the call)", ""] + [f"- {n}" for n in notes] + [""]
+    try:
+        from .assist import log as assist_log
+        assist = assist_log.render_md(core.sdir(sid))
+    except Exception:
+        assist = ""
+    if assist:
+        L += ["## Assist", "", assist, ""]
     L += ["## Transcript", "", transcript, ""]
     return "\n".join(L)
 

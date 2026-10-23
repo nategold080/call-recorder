@@ -24,7 +24,7 @@ class Integration:
 
     def run(self, which, payload, args=(), timeout=15):
         """Run one of the manifest's commands in the project dir; JSON payload on stdin. -> (code, stdout, stderr)."""
-        cmd = self.m.get(which) if which in ("file", "context", "suggest") else self.match.get(which)
+        cmd = self.m.get(which) if which in ("file", "context", "suggest", "prep") else self.match.get(which)
         if not cmd:
             return None, "", ""
         cmd = [cmd] if isinstance(cmd, str) else list(cmd)

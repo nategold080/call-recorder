@@ -70,6 +70,15 @@ def launch(d, segment=1):
     return p.pid, "ffmpeg (mic only)"
 
 
+def assist_hook(sid):
+    """Live assist for the new recording when `assist_default` is on (docs/LIVE_ASSIST.md)."""
+    if core.cfg().get("assist_default"):
+        try:
+            bg(["assist", "on", sid], os.path.join(sdir(sid), "assist.log"))
+        except OSError as e:
+            print(f"callrec: assist not started ({e})", file=sys.stderr)
+
+
 def rec_info(sid):
     return core.read_json(os.path.join(sdir(sid), "recorder.json")) or {}
 
@@ -121,6 +130,7 @@ def start(target=None, app=None, quiet=False, watch_end=True, now=None):
     info = rec_info(sid)
     state(recording={"id": sid, "pid": pid, "started": m["started"], "company": label or "", "sys": info.get("sys", mode), "segment": 1})
     meta(sid, mode=mode)
+    assist_hook(sid)
     if watch_end and mode == "app" and core.cfg().get("auto_stop"):
         bg(["watch", sid], os.path.join(d, "watch.log"))
     if not target:
@@ -243,6 +253,7 @@ def resume(ref=None, quiet=False):
     info = rec_info(sid)
     state(recording={"id": sid, "pid": pid, "started": m["started"], "company": m.get("label") or "",
                      "sys": info.get("sys", mode), "segment": n}, ended=None)
+    assist_hook(sid)
     if mode == "app" and core.cfg().get("auto_stop"):
         bg(["watch", sid], os.path.join(sdir(sid), "watch.log"))
     gap = t - (segs[-2].get("stopped") or t)
@@ -267,7 +278,7 @@ def segment_lines(sid, s, me, progress):
     m = meta(sid)
     separate = m.get("source") == "recorded" and (has("sys", ".wav") or has("sys", ".m4a"))
     lines = tr.merge(got["mic"], got["sys"], me=me if separate else "Speaker", them="Them",
-                     muted=tr.load_mute(f("mute", ".json")))
+                     muted=tr.load_mute(f("mute", ".json")), ptt=tr.load_ptt(f("ptt", ".json")))
     secs = s.get("seconds") or max([tr.wav_seconds(f(t, ".wav")) for t in ("mic", "sys")] + [l[1] for l in lines] + [0])
     return lines, separate and bool(got["sys"]), separate, secs
 
@@ -338,9 +349,9 @@ def process(sid, show=None):
         dur = total or max([l[1] for l in lines] + [0])
         notes = [f"[{core.clock(n['t'])}] {n['text']}" for n in read_notes(sid)]
         text = "\n\n".join(tr.line_md(s, who, t) for s, e, who, t in lines) or "(no speech found)"
-        plain = "\n".join(tr.plain_line(s, who, t) for s, e, who, t in lines)
+        plain = "\n".join(tr.plain_line(s, who, t) for s, e, who, t in lines if not (who or "").endswith(tr.PTT))
         has_gaps = any(who == tr.GAP for s, e, who, t in lines)
-        spoken = [l for l in lines if l[2] != tr.GAP]
+        spoken = [l for l in lines if l[2] != tr.GAP and not (l[2] or "").endswith(tr.PTT)]
         summary = tr.summarize(sid, plain, notes, me, m.get("label"), progress, project=m.get("project"),
                                muted=any((who or "").endswith(tr.MUTED) for s, e, who, t in lines),
                                background=background(sid, m), gaps=has_gaps) if spoken else None
@@ -885,6 +896,14 @@ def opt(a, name):
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv) or ["status"]
     cmd = a.pop(0)
+    if cmd == "prep":      # live assist: cue cards and vocab terms (docs/LIVE_ASSIST.md)
+        from .assist import prep
+        return prep.main(a)
+    if cmd == "install-mic":  # push-to-ask virtual mic; needs sudo, so the user runs it (docs/LIVE_ASSIST.md)
+        return subprocess.call(["bash", os.path.join(core.REPO, "native", "vmic", "install.sh"), *a])
+    if cmd == "assist":    # live assist engine: run | on | off | status
+        from .assist import engine
+        return engine.main(a)
     flags = {x for x in a if x in ("--detach", "--quiet", "--json", "--off")}
     a = [x for x in a if x not in flags]
     target, app = opt(a, "--company") or opt(a, "--target"), opt(a, "--app")

@@ -78,6 +78,23 @@ def test_resumed_call_gap_line_and_segment_audio(tmp_path):
     assert c["audio"] == ["mic.m4a", "sys.m4a", "mic.2.m4a", "sys.2.m4a"]
 
 
+def test_assist_section_and_ptt_line(tmp_path):
+    d = tmp_path / "c4"
+    d.mkdir()
+    (d / "transcript.md").write_text(
+        "# Call\n\n- company: Acme\n\n## Summary\n\n- x\n\n## Assist\n\n"
+        "- [01:05] CARD (prepared) Pricing: We charge $5: per seat (first 0.4 s, done 1.2 s)\n- [00:03] TERM SOC2\n\n"
+        "## Transcript\n\n[00:00:10] **Nate** _(to assistant)_: what is our price\n")
+    (d / "meta.json").write_text(json.dumps({"id": "c4", "started": 4, "key": "acme.com"}))
+    c = cl.parse_call(str(d))
+    assert c["assist"][0] == {"t": "01:05", "kind": "CARD", "source": "prepared", "title": "Pricing",
+                              "text": "We charge $5: per seat", "lat": "first 0.4 s, done 1.2 s"}
+    assert c["assist"][1]["kind"] == "TERM" and c["assist"][1]["text"] == "SOC2" and c["assist"][1]["source"] == ""
+    assert c["lines"] == [["00:00:10", "Nate (to assistant)", "what is our price"]]
+    html = open(cl.build(str(tmp_path))).read()
+    assert "callrec prep ui" in html and "badge" in html
+
+
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_library.py
     import pathlib, tempfile
     for name, fn in list(globals().items()):

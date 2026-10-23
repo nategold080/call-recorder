@@ -1,0 +1,205 @@
+# Live assist: interface spec
+
+Live assist shows one cue card at a time in a small floating panel during a call. Vocab terms and prepared cards
+appear automatically and need no LLM to show. Generated answers are off until you ask (↓) or turn on AUTO (↑).
+This file is the contract between the modules. Change it before you change an interface.
+
+## Modules (one owner each; no other module edits these files)
+
+| file | owns |
+|---|---|
+| `callrec/assist/prep.py` | Card/term store, scopes, import, `callrec prep ...` CLI, integration `prep` pull, definition generation, `whisper_prompt()` |
+| `callrec/assist/stt.py` | whisper-server lifecycle, tailing the growing WAVs, Silero VAD endpointing, partial and final utterances |
+| `callrec/assist/llm.py` | Warm `claude -p` stream-json sessions (`ClaudeSession`), recycling, the `FakeLLM` for tests |
+| `callrec/assist/route.py` | `Router` interface, `HaikuRouter`, `TermSpotter`, `is_question()`, `Fillers` |
+| `callrec/assist/engine.py` | The state machine (keys, AUTO/MANUAL, history, filler rule), the panel socket server, `callrec assist ...` CLI, starting the engine from `cli.start`/`cli.resume` |
+| `callrec/assist/log.py` | `assist.jsonl` writer and `render_md()` for the transcript's Assist section |
+| `callrec/assist/web.py` | `callrec prep ui`: local HTTP server for the library's Prep page |
+| `callrec/library.py`, `callrec/transcript.py` | Prep page in the library, Assist section in the transcript and library view |
+| `native/callrec.m`, `native/build.sh` | Panel, hotkeys, bare-arrow event tap, menu items, socket client, recorder flushes every 100 ms |
+| `native/vmic/*`, `native/vmic_forward.{h,m}` | "Call Recorder Mic" HAL plug-in, its installer, and the real-mic forwarder with zeroing (push-to-ask) |
+| fractional-ops `tools/call_hook.py`, `.callrecorder.json` | The `prep` integration command |
+
+Everything is stdlib Python (no numpy). Tests are plain scripts: `python3 tests/test_<x>.py` prints PASS lines and
+exits non-zero on failure. All imports are lazy so `callrec` without assist still starts fast.
+
+## Settings (`~/.config/call-recorder/config.json`, flat keys)
+
+| key | default | meaning |
+|---|---|---|
+| `assist_default` | `false` | Live assist on for every new recording |
+| `assist_bare_arrows` | `false` | Capture plain arrow keys while a call is recording and assist is on |
+| `assist_format` | `"sentences"` | `"sentences"` or `"bullets"` for generated answers |
+| `assist_filler` | `true` | Filler phrase in MANUAL (↓) mode only |
+| `assist_filler_delay` | `1.7` | Seconds after ↓ before the filler shows if the answer has not started |
+| `assist_stt_model` | `"small.en"` | `"small.en"` or `"large-v3-turbo"` (file `ggml-<name>.bin` in `~/.cache/call-recorder/models`) |
+| `assist_vad_silence` | `0.6` | Seconds of silence that end an utterance |
+| `assist_whisper_port` | `8178` | Local whisper-server port |
+| `assist_answer_model` | `"haiku"` | `"haiku"` or `"sonnet"` for generated answers |
+| `assist_router` | `"haiku"` | Router implementation (`"haiku"` now; `"embed"`, `"hybrid"` later) |
+| `assist_ptt_hotkey` | `"ctrl+opt+space"` | Hold to ask the assistant (push-to-ask) |
+| `assist_ask_hotkey` | `"ctrl+opt+a"` | Focus the type-to-ask box |
+| `assist_project` | `null` | Default project scope for `prep add`; else the only registered integration; else `"personal"` |
+
+The panel frame is saved by the native app (`NSWindow` frame autosave name `LiveAssistPanel`).
+
+## Prep store (`prep.py`)
+
+Item: `{"id", "kind": "card"|"term", "q", "a", "source", "aliases": [], "added"}`.
+`q` is the trigger question or the term. `a` is the answer or the definition (`""` until generated).
+`source` is `"prepared"` (you added it), `"our docs"` (an integration supplied it) or `"general knowledge"` (a
+definition the LLM generated). `id` is `c_`/`t_` plus the first 8 hex of sha1(kind + scope + q.lower()).
+
+Scopes and files, under `<audio_dir>/prep/`:
+- project `project/<name>.json` (the default scope; `name` is an integration name or `personal`),
+- company `company/<integration>/<slug(key)>.json`,
+- call `call/next.json` until a recording starts. It then moves to `<call dir>/prep.json`; `--call <id>` writes there.
+Each file is a JSON list of items.
+
+API:
+- `load_for_call(sid) -> {"cards": [...], "terms": [...]}`: merges the call, company and project scopes. Higher
+  scopes win on duplicate `q`, and the result is ordered call, company, project. It reads `meta.json` (`integration`,
+  `key`) for the company and project scopes. Before the call is identified it uses the default project.
+- `add(kind, q, a="", scope=None, source="prepared")`, `remove(id, scope=None)`, `items(scope)`, and
+  `import_file(path, scope=None)`. `.csv` takes columns `type,question|term,answer|definition` (type `card`/`term`);
+  `.md` takes `## Q` headings with the answer below for cards, and `- term: definition` lines (definition optional) before the first heading or under a `## Terms`, `## Vocabulary` or `## Glossary` heading
+  for terms.
+- `define_missing(items, model="haiku") -> items`: one lean `claude -p` call that fills empty term definitions with
+  one sentence each and sets `source` to `"general knowledge"`. Use the flags from `transcript.summarize`; the
+  runner can be injected for tests.
+- `pull(sid_or_target)`: runs each matching integration's `prep` command. stdin
+  `{"key","label","emails","names","title"}`, stdout `{"cards":[{"q","a"}],"terms":[{"term","definition"?}]}`. The
+  results are stored at company scope (project scope when there is no key) with source `"our docs"`, replacing the
+  previous `"our docs"` items in that scope.
+- `whisper_prompt(terms, max_tokens=224) -> (prompt, overflow)`: comma-joined terms in the given priority order.
+  It estimates tokens as `ceil(len(text)/3.5)` and stops before the budget. `overflow` lists the terms left out.
+- CLI: `callrec prep add-card "Q" "A" [--project N|--company I:K|--call ID|next]`,
+  `add-term "T" ["def"] [scope]`, `import <file> [scope]`, `list [scope] [--json]`, `rm <id>`, `define [scope]`,
+  `pull [target]`, `ui`. `add`/`import` run `define_missing` unless `--no-define` is given.
+
+## STT (`stt.py`)
+
+`LiveSTT(call_dir, segment=1, on_event=cb, model="small.en", prompt="", port=8178)` with `.start()`, `.stop()`,
+`.set_prompt(p)` and `.partial("sys") -> str`. `partial` decodes the in-progress utterance now, or returns `""`.
+It tails `sys[.N].wav` and `mic[.N].wav` while they grow: 16 kHz mono s16. The 44-byte header is rewritten every
+second, so read from byte 44 by file size. VAD endpointing: a cheap energy gate finds speech and candidate silence
+of `assist_vad_silence` or more. `whisper-vad-speech-segments` with the Silero model confirms the end. Then
+`/inference` on a persistent `whisper-server` (Metal, `--prompt` replaced via `set_prompt`). The sys track has
+priority; mic utterances queue behind it. Events (`wall` = `time.time()`, `t` = seconds on the track):
+- `{"type":"speech_start","track","t","wall"}`
+- `{"type":"partial","track":"sys","text","t0","wall"}`: about every 1.0 s while the other side speaks
+- `{"type":"utterance","track","text","t0","t1","wall","end_wall"}`: `end_wall` is when speech ended (the latency
+  origin).
+
+## LLM (`llm.py`)
+
+`ClaudeSession(model="haiku", system="", context="")` uses
+`claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` plus the lean
+flags from `transcript.summarize`. It is warmed at start, and `context` is the first turn.
+`.ask(prompt, on_delta=None, cancel=None) -> str` streams text deltas to `on_delta(text_so_far)`. `cancel` is a
+`threading.Event`. It recycles itself (respawn plus context) after 30 turns or about 40K context tokens. `.close()`
+shuts it down.
+`FakeLLM(script: dict|callable, ttft=0.0, tps=0.0)` has the same interface and is used by every unit test and the
+mocked E2E.
+
+## Routing (`route.py`)
+
+- `class Router: route(utterance: str) -> list[str]`: card ids, `[]` means NONE.
+- `HaikuRouter(cards, session)` keeps a warm haiku session preloaded with the numbered cards and answers with ids or
+  `NONE`. It has a lexical fast path: a high word-overlap match returns without the LLM.
+- `TermSpotter(terms).spot(text) -> list[term_id]`: free. Case-insensitive whole-word match on `q` and `aliases`,
+  tolerant of plurals and hyphen/space.
+- `is_question(text) -> bool`: a heuristic (`?`, wh-word or auxiliary-verb opening, "tell me", "can you"...). It works
+  on partials.
+- `Fillers(phrases=None).pick(context=None) -> str`: rotates for now. `context` is the hook for a router to pick later.
+
+## Engine (`engine.py`)
+
+`Engine(sid, stt=None, llm=None, router=None, clock=time.time, sink=None, log=None)` is a pure state machine with
+`.on_stt(ev)`, `.on_cmd(cmd)` and `.tick()`. The real run (`callrec assist run <sid>`) wires up LiveSTT, the
+sessions, the router and the socket server.
+- Term spotted in a `sys` partial or utterance: a TERM card (no repeat of the same term within 60 s). When a router
+  and cards exist, a term from a final utterance (or from a question partial) waits for routing, at most 1.5 s, because
+  a CARD beats a TERM from the same utterance.
+- Final `sys` utterance: it is routed only if `is_question` or the router's lexical match is strong (>= 0.8). At most
+  ONE card (the first id) is shown per utterance (no repeat within 60 s).
+- `down`: answer the LATEST other-side utterance only: the in-progress partial (`stt.partial`) if they are speaking,
+  else their last finished utterance. Earlier transcript is context only (it is in the prompt, never blended into
+  the question). If MANUAL, `assist_filler` is on and no text has arrived `assist_filler_delay` s after the press, a
+  FILLER card shows. The answer replaces it in place, but if its first text arrives sooner than
+  `assist_filler_hold` (0.6 s) after the filler was shown, the answer is held until the filler has been visible 0.6 s
+  (simplest option: no stacked cards, no flash).
+- `up`: toggle AUTO. In AUTO a sys partial starts a speculative answer only when it looks like a finished question:
+  it ends with "?", or it is a question of at least 5 words that is identical across 2 consecutive partials. The
+  speculative answer is generated but NOT displayed. The final utterance then either reveals it (the final is a
+  question and only extends the text by <= 3 words or is >= 85% similar) or cancels it and re-asks with the final
+  text. A non-question final discards it. Never a filler. One ANSWER card per utterance.
+- Answers never apologise or ask for clarification: the prompt says to answer the most likely intended question
+  briefly, and the engine drops any answer text matching "didn't catch / could you repeat / cut off..." as a safety net.
+- Card `title` for the redesigned panel: ANSWER and FILLER carry the question or comment being answered (exact text,
+  at most 160 chars), TERM the term, CARD the card question. Log fields are unchanged.
+- `left`/`right`: move through history. A new card jumps to the newest unless you are browsing (moved in the last
+  10 s).
+- `format`: toggle sentences/bullets (it saves `assist_format`). `ask` with `text`: answer the typed question
+  (MANUAL rules apply).
+- Answers start with a `[docs]` or `[general]` tag that the engine strips and maps to the source.
+
+Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
+the recording call, and `off` stops it. While it runs, `state.json` has
+`"assist": {"sid","pid","sock","mode","format"}`, removed on exit. `cli.start`/`cli.resume` spawn it when
+`assist_default` is true. It stops when the recording stops.
+
+## Panel protocol (Unix socket `~/.cache/call-recorder/assist.sock`, JSON lines)
+
+Engine to panel:
+- `{"type":"state","mode":"auto"|"manual","format":"sentences"|"bullets","pos":3,"total":7}`
+- `{"type":"card","id","kind":"TERM"|"CARD"|"ANSWER"|"FILLER","source":"prepared"|"our docs"|"general knowledge"|"",
+  "title","text","streaming":true|false,"pos","total"}`: it replaces the shown card in full (it is resent as text
+  streams in, at most every 50 ms). The panel shows ANSWER as "ANSWER · generated".
+- `{"type":"bye"}`
+
+Panel to engine: `{"cmd":"hello"}` (the reply is the state plus the current card), `{"cmd":"down"|"up"|"left"|"right"|"format"}`,
+`{"cmd":"ask","text":"..."}`, `{"cmd":"ptt_down"}`, `{"cmd":"ptt_up"}`.
+Engine to panel also sends `{"type":"warn","text"}` (shown briefly in the hud, fading after about 3 s; never a standing strip).
+
+## Hotkeys (native)
+
+The defaults are global: ⌃⌥↓ answer, ⌃⌥↑ AUTO, ⌃⌥←/⌃⌥→ history, ⌃⌥F format, ⌃⌥A focuses the ask box, hold ⌃⌥Space for push-to-ask (press and release are both used). They use
+Carbon `RegisterEventHotKey` and are registered only while assist is armed (recording, with assist on). With
+`assist_bare_arrows`, a CGEventTap (Accessibility) also swallows plain arrows while armed and sends them.
+
+## Log (`log.py`)
+
+`AssistLog(call_dir).card(rec)` appends to `<call dir>/assist.jsonl`, once per card when it finishes or is replaced:
+`{"id","kind","source","title","text","trigger":"term"|"route"|"down"|"auto"|"ask"|"filler","utterance",
+"call_t","t_trigger","t_first","t_done","lat_first","lat_done","mode","format"}`. `t_*` are wall times;
+`lat_*` = `t_* - t_trigger` in seconds. `.event(type, **kw)` logs mode changes, start/stop and the vocab overflow.
+`render_md(call_dir) -> str` returns the `## Assist` section body, one line per card:
+`- [mm:ss] CARD (prepared) title: text (first 0.4 s, done 1.2 s)`.
+
+## Push-to-ask
+
+While ⌃⌥Space is held, the call hears silence, but the call app does not show you as muted. The held speech
+becomes a question to the assistant.
+- **Virtual mic.** The "Call Recorder Mic" is an AudioServerPlugIn: a loopback input device, 48 kHz float stereo,
+  in `native/vmic/`. `callrec install-mic` runs `native/vmic/install.sh`, which builds it, copies it with sudo to
+  `/Library/Audio/Plug-Ins/HAL` and restarts coreaudiod. The user runs it; agents never run sudo. You select "Call
+  Recorder Mic" as the microphone in Meet or Zoom once.
+- **Forwarder.** `native/vmic_forward.{h,m}` runs in the menu-bar app and is compiled by `build.sh`. When the plug-in
+  is installed, it forwards the real default input into the plug-in at about 10 ms latency, and writes zeros while
+  push-to-ask is held. C API:
+  `void vmic_start(void); void vmic_stop(void); void vmic_set_zero(bool on); int vmic_status(void);`.
+  `vmic_status` returns 0 when the plug-in is not installed, 1 when it is installed but no process reads it, and 2
+  when a call app is reading it. The zeroing is a pure function `vmic_fill(float *dst, const float *src, n, bool zero)`
+  so it can be tested.
+- **Recorder.** `callrec record` always records the REAL mic. If the default input is the Call Recorder Mic, it
+  picks the built-in or another physical input.
+- **Flow.** Push-to-ask works only when `vmic_status() == 2` (a call app is reading Call Recorder Mic). On press,
+  the panel calls `vmic_set_zero(true)` and sends `ptt_down`. On release, it calls `vmic_set_zero(false)` and sends
+  `ptt_up`. Otherwise the press does nothing: no capture, no zeroing. It only shows a transient hud message, "Push-to-ask
+  is off. Select Call Recorder Mic in Meet.", which fades after about 3 s. Nothing is shown at any other time. The
+  engine maps the press and release wall times to mic-track seconds, appends `{"start","end"}` to
+  `<call dir>/ptt.json` (`ptt.N.json` for segment N) and calls `stt.decode_span("mic", t0, t1) -> str`. It then
+  answers that text through the ↓ path, with the filler rule and trigger `"ptt"`.
+- **Transcript.** Mic lines inside ptt spans render as `**Nate** _(to assistant)_: ...`. They are left out of the
+  summary input.

@@ -12,14 +12,27 @@
 //
 // System audio comes from a Core Audio process tap (macOS 14.2+): no audio driver, nothing joins the call.
 // The tap API is newer than some installed SDKs, so it is bound at runtime (dlsym / NSClassFromString).
-// WAV headers are rewritten every second, so a crash keeps everything recorded up to then.
+// WAV data is flushed every 100 ms (live assist tails it) and headers are rewritten every second, so a crash keeps
+// everything recorded up to then.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <AVFoundation/AVFoundation.h>
+#import <Carbon/Carbon.h>
 #import <CoreAudio/CoreAudio.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
+#import <sys/socket.h>
+#import <sys/un.h>
+
+// The Call Recorder Mic forwarder (native/vmic_forward.m, push-to-ask). Weak stubs ("not installed") stand in until
+// build.sh links vmic_forward.m, whose strong definitions win at link time.
+#if __has_include("vmic_forward.h")
+#include "vmic_forward.h"
+#endif
+__attribute__((weak)) void vmic_start(void) {}
+__attribute__((weak)) void vmic_set_zero(bool on) {}
+__attribute__((weak)) int vmic_status(void) { return 0; }
 
 // CATapDescription (macOS 14.2+), declared here so ARC applies init/ownership rules to the runtime-loaded class.
 @protocol TapDescription
@@ -48,6 +61,7 @@ static BOOL write_json(NSDictionary *d, NSString *path) {
 - (instancetype)initWithPath:(NSString *)p t0:(double)t0;
 - (void)feed:(AVAudioPCMBuffer *)buf at:(double)hostSec;
 - (void)sync;
+- (void)flush;
 - (double)seconds;
 @end
 
@@ -116,6 +130,7 @@ static BOOL write_json(NSDictionary *d, NSString *path) {
   [lock unlock];
 }
 - (void)sync { [lock lock]; [self header]; fflush(f); [lock unlock]; }
+- (void)flush { [lock lock]; fflush(f); [lock unlock]; }
 - (double)seconds { return frames / SR; }
 @end
 
@@ -465,6 +480,14 @@ static void save_info(void) {
 static NSString *start_mic(void) {
   engine = [AVAudioEngine new];
   AVAudioInputNode *in = engine.inputNode;
+  // Always record the REAL mic: if the default input is the push-to-ask "Call Recorder Mic" (silent while ⌃⌥Space is
+  // held), point the input node's AUHAL at a physical input instead, built-in preferred (docs/LIVE_ASSIST.md).
+  extern AudioObjectID vmic_physical_input(void);  // native/vmic_forward.m
+  AudioObjectID real = vmic_physical_input(), def = 0; UInt32 dsz = sizeof def;
+  AudioObjectPropertyAddress da = addr(kAudioHardwarePropertyDefaultInputDevice);
+  AudioObjectGetPropertyData(kAudioObjectSystemObject, &da, 0, NULL, &dsz, &def);
+  if (real && real != def && AudioUnitSetProperty(in.audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &real, sizeof real))
+    return @"could not switch the recorder to a physical microphone";
   AVAudioFormat *fmt = [in outputFormatForBus:0];
   if (fmt.sampleRate <= 0 || fmt.channelCount == 0) return @"no input device";
   Track *t = micT;
@@ -476,6 +499,7 @@ static NSString *start_mic(void) {
   AudioObjectPropertyAddress a = addr(kAudioHardwarePropertyDefaultInputDevice);
   AudioObjectID dev = 0; UInt32 sz = sizeof dev;
   AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &sz, &dev);
+  if (real) dev = real;
   info[@"mic_device"] = device_str(dev, kAudioObjectPropertyName) ?: @"?";
   return nil;
 }
@@ -592,6 +616,8 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
     dispatch_resume(src);
     [sources addObject:src];
   }
+  // Live assist tails the growing wavs, so samples reach disk every 100 ms (the header still follows once a second).
+  [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tm) { [micT flush]; [sysT flush]; }];
   [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *tm) {
     [micT sync]; [sysT sync];
     save_info();  // every second: the callrec watcher stops us within ~1 s of the call app letting go of the mic
@@ -634,6 +660,765 @@ static NSString *dur_str(id v) {
   return s <= 0 ? nil : s < 60 ? [NSString stringWithFormat:@"%d s", (int)round(s)] : [NSString stringWithFormat:@"%d min", (int)round(s / 60)];
 }
 
+// ---------------------------------------------------------------- live assist panel (docs/LIVE_ASSIST.md)
+// While a recording runs with `callrec assist` on (state.json "assist"), the panel is "armed": it talks to the engine
+// over its Unix socket (JSON lines), shows one card at a time, and owns the global hotkeys and, if asked, a bare-arrow
+// event tap. Disarmed, none of that exists: no socket, no hotkeys, no tap.
+
+// "ctrl+opt+space" -> Carbon key code + modifiers. NO if it can't be read.
+static BOOL parse_hotkey(NSString *spec, UInt32 *code, UInt32 *mods) {
+  static NSDictionary *keys;
+  if (!keys) {
+    NSMutableDictionary *k = [@{@"space": @(kVK_Space), @"return": @(kVK_Return), @"enter": @(kVK_Return), @"tab": @(kVK_Tab),
+                                @"esc": @(kVK_Escape), @"escape": @(kVK_Escape), @"delete": @(kVK_Delete), @"up": @(kVK_UpArrow),
+                                @"down": @(kVK_DownArrow), @"left": @(kVK_LeftArrow), @"right": @(kVK_RightArrow),
+                                @"↑": @(kVK_UpArrow), @"↓": @(kVK_DownArrow), @"←": @(kVK_LeftArrow), @"→": @(kVK_RightArrow),
+                                @"/": @(kVK_ANSI_Slash), @".": @(kVK_ANSI_Period), @",": @(kVK_ANSI_Comma), @";": @(kVK_ANSI_Semicolon),
+                                @"'": @(kVK_ANSI_Quote), @"-": @(kVK_ANSI_Minus), @"=": @(kVK_ANSI_Equal), @"`": @(kVK_ANSI_Grave)} mutableCopy];
+    const UInt32 letters[] = {kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G, kVK_ANSI_H, kVK_ANSI_I,
+                              kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R,
+                              kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z};
+    const UInt32 digits[] = {kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9};
+    const UInt32 fkeys[] = {kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12};
+    for (int i = 0; i < 26; i++) k[[NSString stringWithFormat:@"%c", 'a' + i]] = @(letters[i]);
+    for (int i = 0; i < 10; i++) k[[NSString stringWithFormat:@"%d", i]] = @(digits[i]);
+    for (int i = 0; i < 12; i++) k[[NSString stringWithFormat:@"f%d", i + 1]] = @(fkeys[i]);
+    keys = k;
+  }
+  NSDictionary *modNames = @{@"ctrl": @(controlKey), @"control": @(controlKey), @"⌃": @(controlKey), @"opt": @(optionKey),
+                             @"option": @(optionKey), @"alt": @(optionKey), @"⌥": @(optionKey), @"cmd": @(cmdKey), @"command": @(cmdKey),
+                             @"⌘": @(cmdKey), @"shift": @(shiftKey), @"⇧": @(shiftKey)};
+  *code = UINT32_MAX; *mods = 0;
+  for (NSString *raw in [spec.lowercaseString componentsSeparatedByString:@"+"]) {
+    NSString *p = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (modNames[p]) *mods |= [modNames[p] unsignedIntValue];
+    else if (keys[p] && *code == UINT32_MAX) *code = [keys[p] unsignedIntValue];
+    else return NO;
+  }
+  return *code != UINT32_MAX && *mods != 0;
+}
+
+// One socket connection. The reader thread owns the fd's lifetime; writes go through one serial queue.
+@interface AssistConn : NSObject {
+ @public
+  int fd;
+  BOOL closed;
+}
+@end
+@implementation AssistConn
+@end
+
+// The panel: it can become key (without activating the app) only while the ask box is in use.
+@interface AssistPanel : NSPanel
+@property BOOL allowKey;
+@end
+@implementation AssistPanel
+- (BOOL)canBecomeKeyWindow { return _allowKey; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+enum { HK_DOWN = 1, HK_UP, HK_LEFT, HK_RIGHT, HK_FORMAT, HK_ASK, HK_PTT };
+
+@interface Assist : NSObject <NSTextFieldDelegate>
+@property(readonly) BOOL armed;
+@property(readonly) NSString *format;
+- (void)updateArmed:(BOOL)armed sock:(NSString *)sock cfg:(NSDictionary *)cfg;
+- (void)hotkey:(UInt32)hid down:(BOOL)down;
+- (BOOL)askFocused;
+- (void)tapDisabled;
+- (void)send:(NSDictionary *)msg;
+- (void)wantFormat:(NSString *)fmt;
+@end
+
+static OSStatus hotkey_handler(EventHandlerCallRef next, EventRef ev, void *ud) {
+  EventHotKeyID hid = {0, 0};
+  if (GetEventParameter(ev, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid) || hid.signature != 'CRas')
+    return eventNotHandledErr;
+  [(__bridge Assist *)ud hotkey:hid.id down:GetEventKind(ev) == kEventHotKeyPressed];
+  return noErr;
+}
+
+// Bare arrows while armed: swallow unmodified arrow keys (never while you type in the ask box) and send the command.
+static CGEventRef arrow_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *ud) {
+  Assist *a = (__bridge Assist *)ud;
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { [a tapDisabled]; return e; }
+  if ((type != kCGEventKeyDown && type != kCGEventKeyUp) || !a.armed || a.askFocused) return e;
+  int64_t kc = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
+  NSString *cmd = kc == kVK_DownArrow ? @"down" : kc == kVK_UpArrow ? @"up" : kc == kVK_LeftArrow ? @"left" : kc == kVK_RightArrow ? @"right" : nil;
+  if (!cmd) return e;
+  if (CGEventGetFlags(e) & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) return e;
+  if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat)) [a send:@{@"cmd": cmd}];
+  return NULL;
+}
+
+// Panel colors: opaque in both appearances. Light values meet WCAG AA (most well past it) on their own
+// backgrounds; dark keeps the system tints.
+static NSColor *dyn_color(NSColor *light, NSColor *dark) {
+  return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+    return [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua] ? dark : light;
+  }];
+}
+static NSColor *rgba(int hex, CGFloat a) {
+  return [NSColor colorWithSRGBRed:((hex >> 16) & 255) / 255.0 green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:a];
+}
+#define PANEL_COLOR(name, light, dark) \
+  static NSColor *name(void) { static NSColor *c; static dispatch_once_t o; dispatch_once(&o, ^{ c = dyn_color(light, dark); }); return c; }
+PANEL_COLOR(panel_bg, rgba(0xFFFFFF, 1), rgba(0x1E1F22, 1))
+PANEL_COLOR(band_bg, rgba(0xEDF2FA, 1), rgba(0x272C35, 1))
+PANEL_COLOR(divider_color, rgba(0xD3DAE5, 1), rgba(0x3A404A, 1))
+PANEL_COLOR(question_color, rgba(0x111111, 1), rgba(0xA9C1E8, 1))        // light: near-black, 17:1 on the band
+PANEL_COLOR(answer_color, rgba(0x111111, 1), NSColor.labelColor)         // light: near-black, never the 85% grey
+PANEL_COLOR(warn_fg, rgba(0x8F3A00, 1), NSColor.systemOrangeColor)      // 7:1 on its light fill
+PANEL_COLOR(warn_bg, rgba(0xFFF0DD, 1), [NSColor.systemOrangeColor colorWithAlphaComponent:0.16])
+PANEL_COLOR(hint_fg, rgba(0x0A4FB8, 1), NSColor.systemBlueColor)        // 6.9:1 on its light fill
+PANEL_COLOR(hint_bg, rgba(0xE6F0FF, 1), [NSColor.systemBlueColor colorWithAlphaComponent:0.16])
+PANEL_COLOR(hud_fg, rgba(0xFFFFFF, 1), rgba(0x111114, 1))
+PANEL_COLOR(hud_bg, rgba(0x2A2B30, 0.92), rgba(0xE4E5E8, 0.94))
+
+// The panel body: a rounded near-opaque card, with the question on a tinted band above a hairline divider.
+@interface AssistBG : NSView
+@property CGFloat bandH;  // 0: no band
+@end
+@implementation AssistBG
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+- (void)viewDidChangeEffectiveAppearance { self.needsDisplay = YES; }
+- (void)drawRect:(NSRect)dirty {
+  NSRect b = self.bounds;
+  [[NSBezierPath bezierPathWithRoundedRect:b xRadius:12 yRadius:12] addClip];
+  [panel_bg() set];
+  NSRectFill(b);
+  if (_bandH > 0) {
+    [band_bg() set];
+    NSRectFill(NSMakeRect(0, NSHeight(b) - _bandH, NSWidth(b), _bandH));
+    [divider_color() set];
+    NSRectFill(NSMakeRect(0, NSHeight(b) - _bandH - 1, NSWidth(b), 1));
+  }
+}
+@end
+
+static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
+  NSTextField *t = [NSTextField labelWithString:@""];
+  t.font = [NSFont systemFontOfSize:size weight:w];
+  t.textColor = c;
+  return t;
+}
+
+static NSString *const PTT_OFF = @"Push-to-ask is off. Select Call Recorder Mic in Meet.";
+static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Settings › Privacy & Security)";
+
+@implementation Assist {
+  NSDictionary *cfg;
+  NSString *sockPath;
+  AssistConn *conn;
+  BOOL connecting;
+  double lastTry;
+  NSUInteger gen;  // bumps on every arm/disarm: replies from an older connection are dropped
+  dispatch_queue_t sockQ;
+  NSMutableArray *hotkeys;  // EventHotKeyRef in NSValue
+  NSString *hotSpec;
+  CFMachPortRef tap;
+  CFRunLoopSourceRef tapSrc;
+  BOOL pttHeld;
+  NSUInteger pttToken;
+  NSEventModifierFlags pttMods;  // the push-to-ask modifiers: once none is held, the key is surely up
+  NSString *tapWarn, *hint, *mode;
+  NSInteger pos, total;
+  NSDictionary *card;
+  NSString *cardId;
+  BOOL navBase;            // the engine's first state is the baseline: only later changes flash the hud
+  NSUInteger hudToken;
+  AssistPanel *panel;
+  AssistBG *bg;
+  NSTextField *question, *autoDot, *strip, *ask, *hud;
+  NSScrollView *scroll;
+  NSTextView *answer;
+  CGFloat bulletW;  // bullets: natural width of the longest line (0: not bullets), the block is centered on it
+  NSSize userSize;  // the size you dragged it to: its width is kept, its height is the most the panel grows to
+  BOOL fitting;     // a programmatic resize is in flight (its resize notifications must not re-fit)
+  CGFloat fitH;     // the height last fitted to (0: none yet)
+  NSString *fitId;  // the card that height was fitted for: a streaming card only grows, a new one may shrink
+}
+
+- (instancetype)init {
+  if (!(self = [super init])) return nil;
+  sockQ = dispatch_queue_create("assist.sock", DISPATCH_QUEUE_SERIAL);
+  hotkeys = [NSMutableArray array];
+  EventTypeSpec types[] = {{kEventClassKeyboard, kEventHotKeyPressed}, {kEventClassKeyboard, kEventHotKeyReleased}};
+  InstallEventHandler(GetApplicationEventTarget(), hotkey_handler, 2, types, (__bridge void *)self, NULL);
+  // Failsafe: a missed push-to-ask release must never leave the call hearing silence.
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(releasePtt) name:NSApplicationDidResignActiveNotification object:nil];
+  return self;
+}
+
+- (void)updateArmed:(BOOL)armed sock:(NSString *)sock cfg:(NSDictionary *)c {
+  cfg = c;
+  if (!armed || !sock) { if (_armed) [self disarm]; return; }
+  if (_armed && ![sock isEqual:sockPath]) [self disarm];
+  if (!_armed) [self armWith:sock];
+  [self syncHotkeys];
+  [self syncTap];
+  if (pttHeld && !(NSEvent.modifierFlags & pttMods)) [self pttUp];  // the release event was lost
+  if (!conn && !connecting && host_now() - lastTry > 1) [self connect];
+}
+
+- (void)armWith:(NSString *)sock {
+  _armed = YES;
+  gen++;
+  sockPath = sock;
+  card = nil; tapWarn = hint = nil;
+  mode = @"manual"; _format = [cfg[@"assist_format"] isEqual:@"bullets"] ? @"bullets" : @"sentences";
+  pos = total = 0;
+  [self buildPanel];
+  [self render];
+  [panel orderFrontRegardless];
+}
+
+- (void)disarm {
+  _armed = NO;
+  gen++;
+  if (pttHeld) { pttHeld = NO; vmic_set_zero(false); }
+  [self dropConn];
+  connecting = NO;
+  [self unregisterHotkeys];
+  [self removeTap];
+  if (panel.isKeyWindow) [panel makeFirstResponder:nil];
+  panel.allowKey = NO;
+  [panel orderOut:nil];  // kept, not released: a second window can't claim the "LiveAssistPanel" autosave name
+}
+
+- (void)releasePtt {
+  if (pttHeld) [self pttUp];
+}
+
+// ---- socket
+- (void)connect {
+  connecting = YES;
+  lastTry = host_now();
+  NSUInteger g = gen;
+  NSString *path = sockPath;
+  dispatch_async(sockQ, ^{
+    const char *p = path.fileSystemRepresentation;
+    struct sockaddr_un sa = {0};
+    sa.sun_family = AF_UNIX;
+    int fd = strlen(p) < sizeof sa.sun_path ? socket(AF_UNIX, SOCK_STREAM, 0) : -1;
+    BOOL ok = fd >= 0;
+    if (ok) {
+      strlcpy(sa.sun_path, p, sizeof sa.sun_path);
+      int one = 1;
+      setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+      struct timeval tv = {1, 0};  // a stuck engine never blocks the write queue for long
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+      ok = connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0;
+    }
+    if (!ok) {
+      if (fd >= 0) close(fd);
+      dispatch_async(dispatch_get_main_queue(), ^{ if (g == self->gen) self->connecting = NO; });
+      return;
+    }
+    AssistConn *c = [AssistConn new];
+    c->fd = fd;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (g != self->gen) { dispatch_async(self->sockQ, ^{ close(c->fd); c->closed = YES; }); return; }
+      self->connecting = NO;
+      self->conn = c;
+      self->navBase = NO;
+      [self send:@{@"cmd": @"hello"}];
+      [NSThread detachNewThreadWithBlock:^{ [self readLoop:c gen:g]; }];
+    });
+  });
+}
+
+- (void)readLoop:(AssistConn *)c gen:(NSUInteger)g {
+  NSMutableData *buf = [NSMutableData data];
+  char tmp[8192];
+  for (;;) {
+    ssize_t n = read(c->fd, tmp, sizeof tmp);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    @autoreleasepool {
+      [buf appendBytes:tmp length:(NSUInteger)n];
+      const char *b = buf.bytes;
+      NSUInteger start = 0;
+      for (NSUInteger i = 0; i < buf.length; i++) {
+        if (b[i] != '\n') continue;
+        NSDictionary *m = D([NSJSONSerialization JSONObjectWithData:[buf subdataWithRange:NSMakeRange(start, i - start)] options:0 error:nil]);
+        start = i + 1;
+        if (m) dispatch_async(dispatch_get_main_queue(), ^{ if (g == self->gen) [self handle:m]; });
+      }
+      [buf replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+      if (buf.length > (1 << 20)) buf.length = 0;  // no newline in 1 MB: not our protocol, drop it
+    }
+  }
+  dispatch_async(sockQ, ^{ @synchronized(c) { close(c->fd); c->closed = YES; } });
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (self->conn != c) return;
+    [self dropConn];  // socket lost: releases push-to-ask too
+    [self render];
+  });
+}
+
+- (void)dropConn {
+  AssistConn *c = conn;
+  conn = nil;
+  if (pttHeld) { pttHeld = NO; hint = nil; vmic_set_zero(false); }
+  if (c) @synchronized(c) { if (!c->closed) shutdown(c->fd, SHUT_RDWR); }  // the reader sees EOF and closes it
+}
+
+- (void)send:(NSDictionary *)msg {
+  AssistConn *c = conn;
+  if (!c) return;
+  NSMutableData *d = [[NSJSONSerialization dataWithJSONObject:msg options:0 error:nil] mutableCopy];
+  [d appendBytes:"\n" length:1];
+  dispatch_async(sockQ, ^{
+    if (c->closed) return;
+    const char *p = d.bytes;
+    size_t left = d.length;
+    while (left) {
+      ssize_t w = write(c->fd, p, left);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) break;
+      p += w; left -= (size_t)w;
+    }
+  });
+}
+
+static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector(integerValue)] ? [v integerValue] : d; }
+
+- (NSString *)navKey { return [NSString stringWithFormat:@"%ld/%ld %@ %@", (long)pos, (long)total, mode, _format]; }
+
+- (void)handle:(NSDictionary *)m {
+  NSString *type = S(m[@"type"]);
+  NSString *was = [self navKey];
+  NSInteger wasTotal = total;
+  if ([type isEqual:@"state"]) {
+    if (S(m[@"mode"])) mode = m[@"mode"];
+    if (S(m[@"format"])) _format = m[@"format"];
+    pos = num(m[@"pos"], pos); total = num(m[@"total"], total);
+  } else if ([type isEqual:@"card"]) {
+    card = m;
+    pos = num(m[@"pos"], pos); total = num(m[@"total"], total);
+  } else if ([type isEqual:@"warn"]) {
+    if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:3];  // passing, never a standing strip
+  } else if ([type isEqual:@"bye"]) {
+    [self dropConn];
+  }
+  BOOL arrived = [type isEqual:@"card"] && total > wasTotal && pos == total;  // a new card, not navigation
+  BOOL changed = ![[self navKey] isEqual:was];
+  [self render];
+  if (navBase && changed && !arrived) [self flashNav];
+  if ([type isEqual:@"state"]) navBase = YES;
+}
+
+- (void)wantFormat:(NSString *)fmt {
+  if (_armed && conn && ![fmt isEqual:_format]) [self send:@{@"cmd": @"format"}];
+}
+
+// ---- hotkeys
+- (void)syncHotkeys {
+  NSString *ptt = S(cfg[@"assist_ptt_hotkey"]) ?: @"ctrl+opt+space", *askKey = S(cfg[@"assist_ask_hotkey"]) ?: @"ctrl+opt+a";
+  NSString *spec = [NSString stringWithFormat:@"%@|%@", ptt, askKey];
+  if (hotSpec && [spec isEqual:hotSpec]) return;  // registered (or tried and reported) already
+  [self unregisterHotkeys];
+  hotSpec = spec;
+  UInt32 co = controlKey | optionKey, pc, pm, ac, am;
+  if (!parse_hotkey(ptt, &pc, &pm)) { emsg([@"bad assist_ptt_hotkey: " stringByAppendingString:ptt]); pc = kVK_Space; pm = co; }
+  if (!parse_hotkey(askKey, &ac, &am)) { emsg([@"bad assist_ask_hotkey: " stringByAppendingString:askKey]); ac = kVK_ANSI_A; am = co; }
+  pttMods = (pm & controlKey ? NSEventModifierFlagControl : 0) | (pm & optionKey ? NSEventModifierFlagOption : 0) |
+            (pm & cmdKey ? NSEventModifierFlagCommand : 0) | (pm & shiftKey ? NSEventModifierFlagShift : 0);
+  UInt32 list[][3] = {{HK_DOWN, kVK_DownArrow, co}, {HK_UP, kVK_UpArrow, co}, {HK_LEFT, kVK_LeftArrow, co}, {HK_RIGHT, kVK_RightArrow, co},
+                      {HK_FORMAT, kVK_ANSI_F, co}, {HK_ASK, ac, am}, {HK_PTT, pc, pm}};
+  for (int i = 0; i < 7; i++) {
+    EventHotKeyRef ref = NULL;
+    OSStatus st = RegisterEventHotKey(list[i][1], list[i][2], (EventHotKeyID){'CRas', list[i][0]}, GetApplicationEventTarget(), 0, &ref);
+    if (st == noErr && ref) [hotkeys addObject:[NSValue valueWithPointer:ref]];
+    else emsg([NSString stringWithFormat:@"live assist hotkey %u is taken (%d)", (unsigned)list[i][0], (int)st]);
+  }
+}
+
+- (void)unregisterHotkeys {
+  for (NSValue *v in hotkeys) UnregisterEventHotKey(v.pointerValue);
+  [hotkeys removeAllObjects];
+  hotSpec = nil;
+}
+
+- (void)hotkey:(UInt32)hid down:(BOOL)down {
+  if (!_armed) return;
+  if (hid == HK_PTT) { down ? [self pttDown] : [self pttUp]; return; }
+  if (!down) return;
+  if (hid == HK_ASK) { [self focusAsk]; return; }
+  NSString *cmd = hid == HK_DOWN ? @"down" : hid == HK_UP ? @"up" : hid == HK_LEFT ? @"left" : hid == HK_RIGHT ? @"right" : hid == HK_FORMAT ? @"format" : nil;
+  if (cmd) [self send:@{@"cmd": cmd}];
+}
+
+// Push-to-ask works only through Call Recorder Mic (it mutes your words to the call while you ask). Without it as the
+// call app's input the press does nothing but say so, briefly.
+- (void)pttDown {
+  if (pttHeld) return;
+  if (vmic_status() != 2) { [self flashText:PTT_OFF seconds:3]; return; }
+  pttHeld = YES;
+  pttToken++;
+  vmic_set_zero(true);
+  [self send:@{@"cmd": @"ptt_down"}];
+  hint = @"Listening to you, not the call";
+  [self render];
+}
+
+- (void)pttUp {
+  if (!pttHeld) return;
+  pttHeld = NO;
+  vmic_set_zero(false);
+  [self send:@{@"cmd": @"ptt_up"}];
+  hint = nil;
+  pttToken++;
+  [self render];
+}
+
+// ---- bare-arrow event tap (Accessibility)
+- (void)syncTap {
+  id v = cfg[@"assist_bare_arrows"];
+  BOOL want = _armed && [v respondsToSelector:@selector(boolValue)] && [v boolValue];
+  NSString *was = tapWarn;
+  if (!want) { [self removeTap]; tapWarn = nil; }
+  else if (!tap) {
+    if (ax_trusted())
+      tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                             CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), arrow_tap, (__bridge void *)self);
+    if (tap) {
+      tapSrc = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+      CFRunLoopAddSource(CFRunLoopGetMain(), tapSrc, kCFRunLoopCommonModes);
+      CGEventTapEnable(tap, true);
+    }
+    tapWarn = tap ? nil : AX_WARN;
+  }
+  if (was != tapWarn) [self render];
+}
+
+- (void)removeTap {
+  if (tap) CGEventTapEnable(tap, false);
+  if (tapSrc) { CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSrc, kCFRunLoopCommonModes); CFRelease(tapSrc); tapSrc = NULL; }
+  if (tap) { CFMachPortInvalidate(tap); CFRelease(tap); tap = NULL; }
+}
+
+- (void)tapDisabled { if (tap && _armed) CGEventTapEnable(tap, true); }
+
+// ---- ask box
+- (BOOL)askFocused { return panel.isKeyWindow; }
+
+- (void)focusAsk {
+  ask.hidden = NO;
+  [self layout];
+  panel.allowKey = YES;
+  [panel makeKeyAndOrderFront:nil];  // a non-activating panel: the call app stays the active app
+  [panel makeFirstResponder:ask];
+}
+
+- (void)endAsk {
+  [panel makeFirstResponder:nil];
+  panel.allowKey = NO;
+  ask.hidden = YES;
+  [self layout];
+  if (panel.isKeyWindow) { [panel orderOut:nil]; if (_armed) [panel orderFrontRegardless]; }  // hand the keyboard back
+  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (front && front.processIdentifier != getpid()) [front activateWithOptions:0];
+}
+
+- (BOOL)control:(NSControl *)c textView:(NSTextView *)tv doCommandBySelector:(SEL)sel {
+  if (sel == @selector(insertNewline:)) {
+    NSString *q = [ask.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (q.length) { [self send:@{@"cmd": @"ask", @"text": q}]; ask.stringValue = @""; }
+    [self endAsk];
+    return YES;
+  }
+  if (sel == @selector(cancelOperation:)) { [self endAsk]; return YES; }
+  return NO;
+}
+
+// ---- panel
+// Question on a tinted band, divider, then the answer (scrolls when long), all centered. No chrome: an AUTO dot
+// is the only marker; position, mode and format flash briefly when they change. A TERM card's term is a big heading.
+// The height follows the card (see fitTo:); the width is yours.
+- (void)buildPanel {
+  if (panel) return;
+  NSRect r = NSMakeRect(0, 0, 380, 170);
+  panel = [[AssistPanel alloc] initWithContentRect:r styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskResizable
+                                           backing:NSBackingStoreBuffered defer:NO];
+  panel.level = NSFloatingWindowLevel;
+  panel.floatingPanel = YES;
+  panel.hidesOnDeactivate = NO;
+  panel.releasedWhenClosed = NO;
+  panel.becomesKeyOnlyIfNeeded = YES;
+  panel.sharingType = NSWindowSharingNone;  // never in a screen share or recording
+  panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+  panel.movableByWindowBackground = YES;
+  panel.opaque = NO;
+  panel.backgroundColor = NSColor.clearColor;
+  panel.hasShadow = YES;
+  panel.minSize = NSMakeSize(300, 72);
+  bg = [[AssistBG alloc] initWithFrame:r];
+  panel.contentView = bg;
+
+  question = [NSTextField wrappingLabelWithString:@""];
+  question.selectable = NO;
+  question.font = [NSFont systemFontOfSize:16 weight:NSFontWeightBold];
+  question.textColor = question_color();
+  question.alignment = NSTextAlignmentCenter;
+  question.maximumNumberOfLines = 3;
+  question.cell.truncatesLastVisibleLine = YES;
+  autoDot = small_label(9, NSFontWeightRegular, NSColor.systemRedColor);
+  autoDot.stringValue = @"●";
+  autoDot.toolTip = @"AUTO is on";
+
+  answer = [[NSTextView alloc] initWithFrame:r];
+  answer.editable = NO;
+  answer.selectable = NO;
+  answer.drawsBackground = NO;
+  answer.textContainerInset = NSMakeSize(0, 2);
+  answer.textContainer.lineFragmentPadding = 0;
+  answer.textContainer.widthTracksTextView = YES;
+  answer.verticallyResizable = YES;
+  answer.horizontallyResizable = NO;
+  answer.autoresizingMask = NSViewWidthSizable;
+  answer.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+  scroll = [[NSScrollView alloc] initWithFrame:r];
+  scroll.drawsBackground = NO;
+  scroll.borderType = NSNoBorder;
+  scroll.hasVerticalScroller = YES;
+  scroll.autohidesScrollers = YES;
+  scroll.scrollerStyle = NSScrollerStyleOverlay;
+  scroll.documentView = answer;
+
+  strip = [NSTextField wrappingLabelWithString:@""];
+  strip.selectable = NO;
+  strip.drawsBackground = YES;
+  strip.wantsLayer = YES;
+  strip.layer.cornerRadius = 4;
+  strip.layer.masksToBounds = YES;
+  ask = [NSTextField textFieldWithString:@""];
+  ask.placeholderString = @"Ask… (Return sends, Esc goes back)";
+  ask.font = [NSFont systemFontOfSize:12];
+  ask.bezelStyle = NSTextFieldRoundedBezel;
+  ask.delegate = self;
+  ask.hidden = YES;
+  hud = small_label(11, NSFontWeightSemibold, hud_fg());
+  hud.alignment = NSTextAlignmentCenter;
+  hud.drawsBackground = YES;
+  hud.backgroundColor = hud_bg();
+  hud.wantsLayer = YES;
+  hud.layer.cornerRadius = 9;
+  hud.layer.masksToBounds = YES;
+  hud.lineBreakMode = NSLineBreakByTruncatingTail;
+  hud.hidden = YES;
+  for (NSView *x in @[question, autoDot, scroll, strip, ask, hud]) [bg addSubview:x];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(layout) name:NSWindowDidResizeNotification object:panel];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(panelResignedKey) name:NSWindowDidResignKeyNotification object:panel];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(userResized) name:NSWindowDidEndLiveResizeNotification object:panel];
+  // First run: top right, under the menu bar. Then wherever you left it (the autosaved frame), as wide as you made it,
+  // and only as tall as the card needs, up to the height you gave it (saved separately: the autosaved height is the
+  // fitted one). The width from before auto-height counts as yours.
+  NSRect s = NSScreen.mainScreen.visibleFrame;
+  BOOL restored = [panel setFrameUsingName:@"LiveAssistPanel"];
+  if (!restored) [panel setFrameTopLeftPoint:NSMakePoint(NSMaxX(s) - 380 - 16, NSMaxY(s) - 8)];
+  NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"LiveAssistPanelSize"];
+  userSize = saved ? NSSizeFromString(saved) : NSMakeSize(restored ? NSWidth(panel.frame) : 380, 300);
+  userSize.width = MAX(300, userSize.width);
+  userSize.height = MAX(120, userSize.height);
+  [panel setFrameAutosaveName:@"LiveAssistPanel"];
+}
+
+// You dragged an edge: that size is yours (the width stays, the height is the new ceiling), then the panel re-fits.
+- (void)userResized {
+  userSize = panel.frame.size;
+  [NSUserDefaults.standardUserDefaults setObject:NSStringFromSize(userSize) forKey:@"LiveAssistPanelSize"];
+  fitH = 0;
+  [self layout];
+}
+
+// Fits the panel's height to what it shows, between a one-line card and your height (then the answer scrolls). The
+// top edge stays put. Growing snaps, so streamed words land below a still question; shrinking eases. A streaming card
+// never shrinks the panel (no bounce as the "…" comes and goes); a new card or a finished one may.
+- (void)fitTo:(CGFloat)need {
+  if (fitting || panel.inLiveResize) return;
+  NSRect f = panel.frame;
+  NSScreen *sc = panel.screen ?: NSScreen.mainScreen;
+  CGFloat room = NSMaxY(f) - NSMinY(sc.visibleFrame);
+  CGFloat maxH = MAX(72, MIN(userSize.height, room > 120 ? room : userSize.height));
+  CGFloat h = ceil(MIN(maxH, MAX(72, need)));
+  BOOL streaming = [card[@"streaming"] respondsToSelector:@selector(boolValue)] && [card[@"streaming"] boolValue];
+  NSString *cid = S(card[@"id"]) ?: @"";
+  if (streaming && [cid isEqual:fitId ?: @""] && h < NSHeight(f)) h = NSHeight(f);
+  fitId = cid;
+  CGFloat w = userSize.width;
+  if (fabs(h - NSHeight(f)) < 0.5 && fabs(w - NSWidth(f)) < 0.5) { fitH = h; return; }
+  if (fabs(h - fitH) < 0.5 && fabs(w - NSWidth(f)) < 0.5 && h < NSHeight(f)) return;  // that shrink is already easing
+  fitH = h;
+  NSRect to = NSMakeRect(NSMinX(f), NSMaxY(f) - h, w, h);
+  fitting = YES;
+  if (h < NSHeight(f) && panel.visible) {
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+      ctx.duration = 0.16;
+      [self->panel.animator setFrame:to display:YES];
+    } completionHandler:nil];
+  } else {
+    [panel setFrame:to display:YES];
+  }
+  fitting = NO;
+  [self layout];
+}
+
+// Clicking back into the call app: the panel may not take the keyboard again until the next ⌃⌥A.
+- (void)panelResignedKey {
+  panel.allowKey = NO;
+  if (!ask.hidden) { ask.hidden = YES; [self layout]; }
+}
+
+- (void)layout {
+  if (!panel) return;
+  NSRect b = bg.bounds;
+  const CGFloat pad = 12, W = NSWidth(b), H = NSHeight(b);
+  CGFloat y = 8;
+  // The hud gets its own row under the answer (the card grows a little for it), so it never covers a short answer.
+  if (!hud.hidden) {
+    [hud sizeToFit];
+    CGFloat hw = MIN(W - 2 * pad, NSWidth(hud.frame) + 16);
+    hud.frame = NSMakeRect(floor((W - hw) / 2), y, hw, 18);
+    y += 18 + 4;
+  }
+  if (!ask.hidden) {
+    ask.frame = NSMakeRect(pad, y, W - 2 * pad, 22);
+    y += 22 + 6;
+  }
+  if (!strip.hidden) {
+    CGFloat sh = ceil([strip sizeThatFits:NSMakeSize(W - 2 * pad, CGFLOAT_MAX)].height) + 2;
+    strip.frame = NSMakeRect(pad, y, W - 2 * pad, sh);
+    y += sh + 6;
+  }
+  // The band: the question centered, the AUTO dot top right. The question keeps the same margin on both sides
+  // whether or not the dot shows, so it stays truly centered.
+  NSFont *qf = question.font;
+  const CGFloat bandPad = 10, line = ceil(qf.ascender - qf.descender + qf.leading);
+  [autoDot sizeToFit];
+  CGFloat dw = NSWidth(autoDot.frame);
+  autoDot.frame = NSMakeRect(W - pad - dw, H - bandPad - line / 2 - NSHeight(autoDot.frame) / 2, dw, NSHeight(autoDot.frame));
+  BOOL band = !question.hidden || !autoDot.hidden;
+  CGFloat bandH = 0;
+  if (band) {
+    CGFloat side = pad + dw + 6, qw = MAX(40, W - 2 * side), qh = line;
+    if (!question.hidden) {
+      NSInteger lines = MAX(1, question.maximumNumberOfLines);
+      qh = MIN(lines * line, MAX(line, ceil([question.cell cellSizeForBounds:NSMakeRect(0, 0, qw, CGFLOAT_MAX)].height)));
+      question.frame = NSMakeRect(side, H - bandPad - qh, qw, qh);
+      question.preferredMaxLayoutWidth = qw;
+    }
+    bandH = qh + 2 * bandPad;
+  }
+  if (bg.bandH != bandH) { bg.bandH = bandH; bg.needsDisplay = YES; }
+  CGFloat top = band ? H - bandH - 1 - 8 : H - 10;
+  scroll.frame = NSMakeRect(pad, y, W - 2 * pad, MAX(0, top - y));
+  // Bullets: a block as wide as its longest line (at most the panel), centered, bullets left-aligned inside it.
+  CGFloat aw = NSWidth(scroll.contentView.bounds);
+  answer.textContainerInset = NSMakeSize(bulletW > 0 ? floor(MAX(0, aw - ceil(bulletW)) / 2) : 0, 2);
+  answer.frame = NSMakeRect(0, 0, aw, NSHeight(answer.frame));
+  [answer sizeToFit];
+  [answer.layoutManager ensureLayoutForTextContainer:answer.textContainer];
+  CGFloat ah = ceil([answer.layoutManager usedRectForTextContainer:answer.textContainer].size.height) + 2 * answer.textContainerInset.height;
+  CGFloat need = y + ah + (band ? bandH + 1 + 8 : 10) + 2;
+  [panel invalidateShadow];
+  [self fitTo:need];
+}
+
+// Position, mode and format: shown for about a second when they change, then faded out.
+- (void)flashNav {
+  NSMutableArray *parts = [NSMutableArray array];
+  if (total > 0) [parts addObject:[NSString stringWithFormat:@"%ld/%ld", (long)pos, (long)total]];
+  [parts addObject:[mode isEqual:@"auto"] ? @"AUTO" : @"Manual"];
+  [parts addObject:[_format isEqual:@"bullets"] ? @"Bullets" : @"Sentences"];
+  [self flashText:[parts componentsJoinedByString:@"  ·  "] seconds:1.2];
+}
+
+// The hud: one short line over the bottom of the card, shown for a moment, then faded out.
+- (void)flashText:(NSString *)text seconds:(double)secs {
+  if (!panel) return;
+  hud.stringValue = text;
+  NSUInteger t = ++hudToken;
+  hud.hidden = NO;
+  hud.alphaValue = 1;
+  [self layout];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (t != self->hudToken) return;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+      ctx.duration = 0.35;
+      self->hud.animator.alphaValue = 0;
+    } completionHandler:^{ if (t == self->hudToken) { self->hud.hidden = YES; [self layout]; } }];
+  });
+}
+
+- (void)render {
+  if (!panel) return;
+  NSString *title = S(card[@"title"]), *body = S(card[@"text"]);
+  BOOL term = [S(card[@"kind"]) isEqual:@"TERM"];  // the term itself is the heading, bigger than any question
+  question.hidden = !title.length;
+  question.stringValue = title ?: @"";
+  question.font = [NSFont systemFontOfSize:term ? 22 : 16 weight:NSFontWeightBold];
+  question.maximumNumberOfLines = term ? 2 : 3;
+  autoDot.hidden = ![mode isEqual:@"auto"];
+
+  // Bullets: one per line ("a • b" and "- a - b" from the model both arrive inline sometimes).
+  BOOL bulleted = body && [body rangeOfString:@"^\\s*(•|- )|\\n\\s*- |\\s•\\s" options:NSRegularExpressionSearch].location != NSNotFound;
+  if (bulleted) {
+    body = [body stringByReplacingOccurrencesOfString:@"\\s*•\\s*" withString:@"\n• " options:NSRegularExpressionSearch range:NSMakeRange(0, body.length)];
+    body = [body stringByReplacingOccurrencesOfString:@"(^|\\n)\\s*- " withString:@"$1• " options:NSRegularExpressionSearch range:NSMakeRange(0, body.length)];
+    body = [body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  }
+  BOOL streaming = [card[@"streaming"] respondsToSelector:@selector(boolValue)] && [card[@"streaming"] boolValue];
+  // The answer is the thing to read at a glance: bigger than the question, regular weight, near-black in light mode.
+  NSFont *af = [NSFont systemFontOfSize:bulleted ? 18 : 19];
+  NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+  ps.lineSpacing = 2;
+  ps.paragraphSpacing = bulleted ? 3 : 0;
+  ps.alignment = bulleted ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+  bulletW = 0;
+  if (bulleted) {
+    NSDictionary *fa = @{NSFontAttributeName: af};
+    ps.headIndent = ceil([@"• " sizeWithAttributes:fa].width);
+    for (NSString *l in [body componentsSeparatedByString:@"\n"]) bulletW = MAX(bulletW, [l sizeWithAttributes:fa].width + 1);
+    if (streaming) bulletW += [@" …" sizeWithAttributes:fa].width;
+  }
+  NSMutableAttributedString *s = [NSMutableAttributedString new];
+  if (!card) {
+    [s appendAttributedString:[[NSAttributedString alloc] initWithString:
+      (conn ? @"Listening. ⌃⌥↓ answers the last question, ⌃⌥↑ turns AUTO on, hold ⌃⌥Space to ask out loud."
+            : @"Connecting to live assist…") attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13], NSForegroundColorAttributeName: NSColor.secondaryLabelColor, NSParagraphStyleAttributeName: ps}]];
+  } else {
+    if (body) [s appendAttributedString:[[NSAttributedString alloc] initWithString:body attributes:@{NSFontAttributeName: af, NSForegroundColorAttributeName: answer_color(), NSParagraphStyleAttributeName: ps}]];
+    if (streaming) [s appendAttributedString:[[NSAttributedString alloc] initWithString:body ? @" …" : @"…"
+                                                                           attributes:@{NSFontAttributeName: af, NSForegroundColorAttributeName: NSColor.tertiaryLabelColor, NSParagraphStyleAttributeName: ps}]];
+  }
+  [answer.textStorage setAttributedString:s];
+
+  // The strip, kept small: the push-to-ask hint (blue) while you hold the key, or a setup warning (orange).
+  NSMutableArray *warns = [NSMutableArray array];
+  if (tapWarn.length) [warns addObject:tapWarn];
+  NSMutableAttributedString *st = [NSMutableAttributedString new];
+  NSFont *sf = [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold];
+  if (hint) [st appendAttributedString:[[NSAttributedString alloc] initWithString:hint attributes:@{NSFontAttributeName: sf, NSForegroundColorAttributeName: hint_fg()}]];
+  if (warns.count) {
+    NSString *w = [warns componentsJoinedByString:@" · "];
+    if (hint) w = [@"\n" stringByAppendingString:w];
+    [st appendAttributedString:[[NSAttributedString alloc] initWithString:w attributes:@{NSFontAttributeName: sf, NSForegroundColorAttributeName: warn_fg()}]];
+  }
+  strip.hidden = !st.length;
+  strip.attributedStringValue = st;
+  strip.backgroundColor = warns.count ? warn_bg() : hint_bg();
+  [self layout];
+
+  // A new card starts at the top; a streaming one follows its newest words.
+  NSString *cid = S(card[@"id"]) ?: @"";
+  if (streaming) [answer scrollRangeToVisible:NSMakeRange(answer.string.length, 0)];
+  else if (![cid isEqual:cardId ?: @""]) [answer scrollPoint:NSZeroPoint];
+  cardId = cid;
+}
+@end
+
 @implementation Bar {
   NSStatusItem *item;
   NSDictionary *cfg, *state;
@@ -651,6 +1436,8 @@ static NSString *dur_str(id v) {
   NSString *offerApp;       // the call app a "Record this call?" / "Same call?" card is about
   NSString *resumeSid;      // the call the "Same call?" card would resume
   NSString *asking;         // call app whose `resumable` check is in flight
+  double assistBusy;        // host_now() when a `callrec assist on/off` started, 0 when none runs
+  Assist *assist;           // the live assist panel, hotkeys and socket (armed only while it runs for this recording)
 }
 
 - (NSString *)cfgPath {
@@ -706,6 +1493,8 @@ static NSString *dur_str(id v) {
   [self loadCfg];
   [self loadIcons];
   dismissed = [NSMutableSet set];
+  assist = [Assist new];
+  if (vmic_status() != 0) vmic_start();  // Call Recorder Mic installed: forward the real mic into it (push-to-ask)
   item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
   item.button.imagePosition = NSImageLeft;
   item.menu = [NSMenu new];
@@ -727,6 +1516,12 @@ static NSString *dur_str(id v) {
 - (NSDictionary *)rec {
   NSDictionary *r = D(state[@"recording"]);
   return (r && kill([r[@"pid"] intValue], 0) == 0) ? r : nil;
+}
+// state.assist while its engine runs, else nil.
+- (NSDictionary *)assistState {
+  NSDictionary *a = D(state[@"assist"]);
+  int pid = [a[@"pid"] respondsToSelector:@selector(intValue)] ? [a[@"pid"] intValue] : 0;
+  return (pid > 0 && kill(pid, 0) == 0) ? a : nil;
 }
 - (NSDictionary *)processing {
   NSDictionary *p = D(state[@"processing"]);
@@ -771,6 +1566,9 @@ static NSString *dur_str(id v) {
     item.button.title = @"";
     item.button.toolTip = APP_NAME;
   }
+  // Live assist is armed while a recording runs and its engine is up: panel, socket, hotkeys (all torn down otherwise).
+  NSDictionary *as = r ? self.assistState : nil;
+  [assist updateArmed:as != nil sock:[S(as[@"sock"]) stringByExpandingTildeInPath] cfg:cfg];
   // The call ended and callrec stopped the recording at once (state.ended is written in the same update that clears
   // state.recording). If nothing identified who it was with, ask, exactly as a manual stop does.
   NSDictionary *e = D(state[@"ended"]);
@@ -844,6 +1642,7 @@ static NSString *dur_str(id v) {
     if (S(r[@"sys"]) && ![r[@"sys"] isEqual:@"ok"]) info(@"Microphone Only (No Call Audio)");
     add(m, @"Stop Recording", @selector(stop), @"s");
     add(m, @"Add Note…", @selector(note), @"n");
+    add(m, @"Live Assist", @selector(toggleAssist), nil).state = self.assistState != nil;
   } else {
     if (self.processing) info([NSString stringWithFormat:@"Processing Last Call: %@", self.progressText]);
     add(m, @"Start Recording", @selector(start), @"r");
@@ -856,6 +1655,7 @@ static NSString *dur_str(id v) {
   [m addItem:NSMenuItem.separatorItem];
 
   add(m, @"Open Call Library", @selector(openLibrary), @"l");
+  add(m, @"Prep Cards & Terms…", @selector(prepUI), nil);
   NSMenu *recent = [NSMenu new];
   recent.autoenablesItems = NO;
   NSArray *ids = [self recentCalls:8];
@@ -880,6 +1680,12 @@ static NSString *dur_str(id v) {
   as.state = [self flag:@"auto_stop" default:YES];
   as.toolTip = @"Stops as soon as the call app lets go of the microphone (auto_stop in config.json).";
   add(set, @"Summarize Calls with Claude", @selector(toggleSummary), nil).state = [self flag:@"summary" default:YES];
+  [set addItem:NSMenuItem.separatorItem];
+  add(set, @"Live Assist by Default", @selector(toggleAssistDefault), nil).state = [self flag:@"assist_default" default:NO];
+  add(set, @"Bare Arrow Keys While Assist Is Armed", @selector(toggleBareArrows), nil).state = [self flag:@"assist_bare_arrows" default:NO];
+  add(set, @"Bullet-Point Answers", @selector(toggleBullets), nil).state = [cfg[@"assist_format"] isEqual:@"bullets"];
+  add(set, @"Filler Phrase When Answer Is Slow", @selector(toggleFiller), nil).state = [self flag:@"assist_filler" default:YES];
+  if (vmic_status() == 0) add(set, @"Install Call Recorder Mic…", @selector(installMic), nil);
   [set addItem:NSMenuItem.separatorItem];
   add(set, @"Show Recordings in Finder", @selector(openFolder), nil);
   [m addItemWithTitle:@"Settings" action:nil keyEquivalent:@""].submenu = set;
@@ -994,6 +1800,49 @@ static NSString *dur_str(id v) {
 - (void)toggleAuto { [self setCfg:@"auto_record" to:@(![self flag:@"auto_record" default:NO])]; }
 - (void)toggleSummary { [self setCfg:@"summary" to:@(![self flag:@"summary" default:YES])]; }
 - (void)toggleAutoStop { [self setCfg:@"auto_stop" to:@(![self flag:@"auto_stop" default:YES])]; }
+- (void)toggleAssistDefault { [self setCfg:@"assist_default" to:@(![self flag:@"assist_default" default:NO])]; }
+- (void)toggleFiller { [self setCfg:@"assist_filler" to:@(![self flag:@"assist_filler" default:YES])]; }
+- (void)toggleBareArrows {
+  BOOL on = ![self flag:@"assist_bare_arrows" default:NO];
+  [self setCfg:@"assist_bare_arrows" to:@(on)];
+  if (on && !ax_trusted()) ax_prompt();
+  [self tick];
+}
+- (void)toggleBullets {
+  NSString *f = [cfg[@"assist_format"] isEqual:@"bullets"] ? @"sentences" : @"bullets";
+  [self setCfg:@"assist_format" to:f];
+  [assist wantFormat:f];  // a running engine switches too (it saves the same value)
+}
+- (void)toggleAssist {
+  if (assistBusy && host_now() - assistBusy < 15) return;  // one `callrec assist on/off` at a time: a double click must not undo itself
+  assistBusy = host_now();
+  [self readState];        // decide from state.json as it is now, not as of the last tick
+  NSString *sid = S(self.rec[@"id"]);
+  NSArray *args = self.assistState ? @[@"assist", @"off"] : sid ? @[@"assist", @"on", sid] : @[@"assist", @"on"];
+  [self call:args then:^(NSString *o, int code) {
+    self->assistBusy = 0;
+    if (code) [self alert:@"Live Assist" text:o];
+    [self tick];
+  }];
+}
+- (void)prepUI {
+  [self call:@[@"prep", @"ui"] then:^(NSString *o, int code) {
+    if (code) [self alert:@"Could Not Open Prep" text:o];
+  }];
+}
+// Opens Terminal on `callrec install-mic` (it asks for your password: the plug-in goes into /Library/Audio/Plug-Ins/HAL).
+- (void)installMic {
+  NSString *(^q)(NSString *) = ^(NSString *x) { return [NSString stringWithFormat:@"'%@'", [x stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]]; };
+  NSString *repo = S(cfg[@"repo"]) ? [cfg[@"repo"] stringByExpandingTildeInPath] : nil;
+  NSString *sh = [NSString stringWithFormat:@"#!/bin/zsh\nexport PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n%@%@ -m callrec install-mic\n",
+                  repo ? [NSString stringWithFormat:@"PYTHONPATH=%@ ", q(repo)] : @"", q(S(cfg[@"python"]) ?: @"/usr/bin/python3")];
+  NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"callrec-install-mic.command"];
+  NSURL *term = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.Terminal"];
+  if (![sh writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil] || !term) { [self alert:@"Could Not Open Terminal" text:nil]; return; }
+  [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:path error:nil];
+  [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:path]] withApplicationAtURL:term configuration:[NSWorkspaceOpenConfiguration configuration]
+                      completionHandler:nil];
+}
 - (void)about {
   [NSApp activateIgnoringOtherApps:YES];
   NSString *credits = @"Records your calls on this Mac: your microphone and the call audio, as separate tracks. Nothing joins the call. "

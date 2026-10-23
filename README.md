@@ -47,13 +47,11 @@ Meet link. Attendee emails are used to match the call to an integration, and rec
 (subjects and snippets only, capped) are given to the summary as background. Without Google, everything still works:
 you just pick who the call was with afterwards.
 
-One-time setup, with your own OAuth client:
-
-1. In the [Google Cloud Console](https://console.cloud.google.com/), create a project (or use one), and enable the
-   **Google Calendar API** and the **Gmail API**.
-2. Configure the OAuth consent screen (External is fine) and add your Google address as a **test user**.
-3. Create credentials: **OAuth client ID**, application type **Desktop app**. Download the JSON.
-4. Run `callrec google connect --credentials ~/path/to/client_secret.json` and approve in the browser.
+Run `callrec google connect` and approve in the browser. No Google Cloud setup is needed. callrec ships the team's
+published Desktop-app OAuth client (`callrec/google_client.json`, project "Example Desktop client"; a desktop client's
+secret is not confidential by Google's design). To use your own client instead, run
+`callrec google connect --credentials ~/path/to/client_secret.json`. The Calendar API and the Gmail API must be
+enabled on whichever project the client belongs to.
 
 Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is stored in
 `~/.config/call-recorder/google_token.json` (mode 600). `callrec google status` shows the connection;
@@ -121,9 +119,62 @@ callrec open [call] | library           open / rebuild the call library
 callrec suggest [--json] [--call ID]    picker candidates
 callrec event [--json]                  the calendar event and matches right now (debug)
 callrec projects add|remove|list [path]
-callrec google connect --credentials P | status | disconnect
+callrec google connect [--credentials P] | status | disconnect
+callrec prep add-card|add-term|import|list|rm|define|pull|ui   live-assist cue cards and vocab
+callrec assist on|off|status            live assist for the recording call
+callrec install-mic                     install the push-to-ask virtual mic (asks for your password)
 callrec selftest | menubar [--off] | config [--model M] | migrate
 ```
+
+## Live assist (optional)
+
+A small floating panel shows one cue card at a time during a call. It never steals focus from the call app, it is
+excluded from screen sharing, and you can drag it anywhere (it remembers where). Turn it on per call from the menu
+(**Live Assist** while recording) or for every call in Settings > **Live Assist by Default** (it is off by default).
+
+- **Before the call:** add cue cards (a trigger question plus your answer) and vocab terms (a term plus an optional
+  definition; missing definitions are generated before the call).
+  - Use the library's Prep page (menu > **Prep Cards & Terms…**, or `callrec prep ui`), or the CLI:
+    `callrec prep add-card "How much does it cost?" "Starts at ..."`, `callrec prep add-term EBITDA`,
+    `callrec prep import cards.md|cards.csv`, `callrec prep list`.
+  - Scope: per project (the default), `--company fractional-ops:acme.com`, or `--call next`.
+  - Integrations can supply cards through a `prep` command in `.callrecorder.json`.
+  - Every term is added to Whisper's prompt for the call. The prompt holds about 224 tokens: the call's own terms
+    come first, and any overflow is noted in the call's assist log.
+- **During the call, automatic and free:**
+  - When the other side says a vocab term, its definition card appears.
+  - When they ask one of your card questions in any phrasing, that card appears.
+  - Only the other side's audio triggers cards.
+- **Generated answers are off unless you ask:**
+
+  | key | does |
+  |---|---|
+  | ⌃⌥↓ | Answer the question they're asking or just asked. If the answer hasn't started after 1.7 s, a neutral filler phrase shows. |
+  | ⌃⌥↑ | AUTO on/off: every question they ask gets an answer, started as soon as the question is detected. No filler in AUTO. |
+  | ⌃⌥← / ⌃⌥→ | Previous / next card. |
+  | ⌃⌥F | Sentences ↔ bullet notes. |
+  | ⌃⌥A | Type a question to the assistant. |
+  | hold ⌃⌥Space | Push-to-ask: speak a question to the assistant; the call hears silence (see below). |
+
+  The hotkeys are global and active only while a call is recording with assist on. Settings > **Bare Arrow Keys
+  While Assist Is Armed** also captures plain arrows while armed (this needs Accessibility). Leave it off if you type
+  in the call's chat.
+- **Push-to-ask:**
+  - Run `callrec install-mic` once. It asks for your password to install the "Call Recorder Mic" audio device.
+  - Then pick **Call Recorder Mic** as the microphone in Meet or Zoom. The app forwards your real mic to it, and
+    while you hold ⌃⌥Space it sends silence instead, so you don't show as muted.
+  - What you said goes to the assistant and appears in the transcript as "_(to assistant)_". It is left out of the
+    summary.
+  - If the call app isn't using Call Recorder Mic, push-to-ask stays off: the key does nothing except briefly show
+    "Push-to-ask is off. Select Call Recorder Mic in Meet."
+- **Afterwards:** every card shown (its time, type, source and latency) is saved in the call folder as
+  `assist.jsonl`, and appears in the transcript and the library under **Assist**.
+- **Under the hood:**
+  - Speech is endpointed with Silero VAD and transcribed per utterance by a resident whisper-server: small.en, about
+    0.8 s after speech ends, or `assist_stt_model: large-v3-turbo`, about 1.1 s.
+  - Answers come from a warm Claude Haiku session through your Claude Code CLI (`assist_answer_model: sonnet` to
+    switch).
+  - Settings keys and the module contract are in [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md).
 
 ## Files and config
 

@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 NAME="Nate's Call Recorder"
 APP="${CALLREC_APP:-$HOME/Applications/$NAME.app}"
 BIN="$APP/Contents/MacOS/callrec"
-HASH=$(cat callrec.m build.sh icon/AppIcon.icns icon/menubar-template.png icon/menubar-template@2x.png | shasum -a 256 | cut -c1-16)
+HASH=$(cat callrec.m vmic_forward.m vmic_forward.h vmic/vmic_dsp.h build.sh icon/AppIcon.icns icon/menubar-template.png icon/menubar-template@2x.png | shasum -a 256 | cut -c1-16)
 
 if [ "${1:-}" != "--force" ] && [ -x "$BIN" ] && [ "$(cat "$APP/Contents/Resources/build-hash" 2>/dev/null)" = "$HASH" ]; then
   echo "$NAME.app is up to date"; exit 0
@@ -16,8 +16,8 @@ fi
 xcode-select -p >/dev/null 2>&1 || { echo "Apple command line tools missing: run 'xcode-select --install', then re-run"; exit 1; }
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-clang -fobjc-arc -fmodules -O2 -mmacosx-version-min=13.0 -framework AppKit -framework AVFoundation -framework CoreAudio -framework ApplicationServices \
-  callrec.m -o "$BIN.new"
+clang -fobjc-arc -fmodules -O2 -mmacosx-version-min=13.0 -framework AppKit -framework AVFoundation -framework CoreAudio -framework ApplicationServices -framework Carbon \
+  callrec.m vmic_forward.m -o "$BIN.new"
 mv "$BIN.new" "$BIN"
 cp icon/AppIcon.icns icon/menubar-template.png icon/menubar-template@2x.png "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<EOF

@@ -16,7 +16,11 @@ from urllib.parse import quote
 DEFAULT_DIR = os.path.expanduser("~/call-recorder")
 CONFIG = os.environ.get("CALLREC_CONFIG") or os.path.expanduser("~/.config/call-recorder/config.json")
 # "[00:00:07] **Nate:** text", or spoken while muted in the call app: "[00:00:11] **Nate** _(muted)_: text"
-LINE = re.compile(r"^\[(\d+:\d{2}:\d{2}|\d+:\d{2})\]\s*\*\*(.+?)(?::\*\*|\*\*\s*_\((muted)\)_:)\s*(.*)$")
+# or to the assistant (push-to-ask): "[00:00:11] **Nate** _(to assistant)_: text"
+LINE = re.compile(r"^\[(\d+:\d{2}:\d{2}|\d+:\d{2})\]\s*\*\*(.+?)(?::\*\*|\*\*\s*_\((muted|to assistant)\)_:)\s*(.*)$")
+# "- [01:05] CARD (prepared) title: text (first 0.4 s, done 1.2 s)"
+ASSIST = re.compile(r"^- \[(\d+:\d{2})\]\s+(TERM|CARD|ANSWER|FILLER)(?:\s+\(([^)]*)\))?\s*(.*)$")
+LAT = re.compile(r"\s+\(((?:first|done) [\d.]+ s(?:, (?:first|done) [\d.]+ s)?)\)\s*$")
 
 
 def audio_dir():
@@ -74,11 +78,23 @@ def parse_call(d):
     for ln in secs.get("transcript", []):
         m = LINE.match(ln.strip())
         if m:
-            lines.append([m.group(1), m.group(2) + (" (muted)" if m.group(3) else ""), m.group(4)])
+            lines.append([m.group(1), m.group(2) + (f" ({m.group(3)})" if m.group(3) else ""), m.group(4)])
         elif ln.startswith("_— ") and ln.rstrip().endswith("—_"):   # "_— reconnected after 2 min —_" (resumed call)
             lines.append(["", "—", ln.strip().strip("_")])
         elif ln.strip() and lines:
             lines[-1][2] += " " + ln.strip()
+    assist = []
+    for ln in secs.get("assist", []):
+        m = ASSIST.match(ln.strip())
+        if m:
+            rest, lat = m.group(4), ""
+            ml = LAT.search(rest)
+            if ml:
+                rest, lat = rest[:ml.start()], ml.group(1)
+            title, _, text = rest.partition(": ")
+            if not _:
+                title, text = "", rest
+            assist.append({"t": m.group(1), "kind": m.group(2), "source": m.group(3) or "", "title": title, "text": text, "lat": lat})
     # meta.json is current (a call can be filed after its transcript was written); the transcript header is the fallback.
     company = head.get("company", "")
     key = meta.get("key")
@@ -93,7 +109,7 @@ def parse_call(d):
         "id": cid, "company": company, "date": head.get("date", ""),
         "started": meta.get("started") or 0, "duration": head.get("duration", ""),
         "participants": head.get("participants", ""), "me": head.get("recorded by", "") or "Me",
-        "summary": summary, "actions": actions, "lines": lines,
+        "summary": summary, "actions": actions, "assist": assist, "lines": lines,
         "audio": sorted((f for f in os.listdir(d) if re.match(r"^(mic|sys)(\.\d+)?\.m4a$", f)),
                         key=lambda f: (int((f.split(".")[1:-1] or ["1"])[0]), f)),
         "path": d,
@@ -197,10 +213,21 @@ h2{margin:0;font-size:24px}h3{margin:24px 0 8px;font-size:13px;text-transform:up
 button{font:inherit;padding:6px 12px;border:1px solid var(--line);background:var(--btn);color:var(--fg);border-radius:8px;cursor:pointer}
 .btns{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
 code{background:var(--btn);padding:2px 6px;border-radius:5px;word-break:break-all}
+.as{display:flex;gap:8px;align-items:baseline;margin:3px 0;font-size:13px}
+.as .ts{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums;width:44px;flex:none}
+.badge{font-size:10px;font-weight:700;letter-spacing:.04em;padding:1px 6px;border-radius:6px;background:var(--btn);color:var(--mute);flex:none}
+.badge.TERM{background:#e3f4e8;color:#1b6b34}.badge.CARD{background:var(--mebg);color:var(--me)}.badge.ANSWER{background:#fff0d6;color:#8a5a00}.badge.FILLER{background:var(--btn);color:var(--mute)}
+@media(prefers-color-scheme:dark){.badge.TERM{background:#1d3a28;color:#7fd39a}.badge.ANSWER{background:#4a3a1a;color:#f0c674}}
+.as small,.pi small{color:var(--mute)}
+.bub.ptt{background:transparent;border:1px dashed var(--me)}
+.pi{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}.pi .body{flex:1;min-width:0}
+.pi .a{color:var(--mute);white-space:pre-wrap}
+.form{display:grid;gap:6px;margin:8px 0}.form input,.form textarea,.form select,.btns select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
+.nav{display:flex;gap:6px;margin-top:8px}.nav button.on{background:var(--sel)}
 .empty{color:var(--mute);padding:40px;text-align:center}
 @media(max-width:700px){body{flex-direction:column;height:auto}#side{width:auto;max-height:45vh;border-right:0;border-bottom:1px solid var(--line)}#main{padding:16px}.line .ts{width:48px}}
 </style></head><body>
-<aside id="side"><header><h1>Call Library</h1><input id="q" type="search" placeholder="Search company, summary, transcript"></header><div id="list"></div></aside>
+<aside id="side"><header><h1>Call Library</h1><div class="nav" style="margin:0 0 8px"><button id="bcalls">Calls</button><button id="bprep">Prep</button></div><input id="q" type="search" placeholder="Search company, summary, transcript"></header><div id="list"></div></aside>
 <main id="main"><div class="wrap" id="view"></div></main>
 <script>
 const CALLS=__DATA__;
@@ -209,7 +236,7 @@ const $=s=>document.querySelector(s);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
 const hay=CALLS.map(c=>(c.company+" "+c.participants+" "+c.summary.join(" ")+" "+c.lines.map(l=>l[2]).join(" ")).toLowerCase());
 const first=c=>(c.summary.find(s=>/^[-*] /.test(s))||c.summary[0]||"").replace(/^[-*] /,"");
-const when=c=>c.started?new Date(c.started*1000).toLocaleString([],{dateStyle:"medium",timeStyle:"short"}):c.date;
+const when=c=>c.started>1e9?new Date(c.started*1000).toLocaleString([],{dateStyle:"medium",timeStyle:"short"}):(c.date||"unknown date");
 let cur=decodeURIComponent(location.hash.slice(1));
 function renderList(){
   const q=$("#q").value.trim().toLowerCase(),L=$("#list");L.textContent="";
@@ -243,6 +270,16 @@ function renderCall(){
     c.actions.forEach(t=>{const r=el("label","act"),i=el("input");i.type="checkbox";r.append(i,el("span",0,t));a.append(r)});
     V.append(a);
   }
+  if(c.assist&&c.assist.length){
+    V.append(el("h3",0,"Assist"));const a=el("div","card");
+    c.assist.forEach(x=>{const r=el("div","as"),b=el("span","badge "+x.kind,x.kind),t=el("span");
+      if(x.title)t.append(el("b",0,x.title+(x.text?": ":"")));
+      t.append(document.createTextNode(x.text));
+      if(x.source)t.append(el("small",0," ("+x.source+")"));
+      if(x.lat)t.append(el("small",0," \u00b7 "+x.lat));
+      r.append(el("span","ts",x.t),b,t);a.append(r)});
+    V.append(a);
+  }
   if(c.audio.length){
     V.append(el("h3",0,"Audio"));const a=el("div","audio");
     c.audio.forEach(f=>{const w=el("div");w.append(el("label",0,f.startsWith("mic")?"Mic (you)":"System (them)"));
@@ -257,16 +294,61 @@ function renderCall(){
   b.append(rv,cp);V.append(b,pa);
   V.append(el("h3",0,"Transcript"));
   c.lines.forEach(l=>{
-    const r=el("div","line "+(isMe(c,l[1])?"me":"them")),bb=el("div","bub");
+    const r=el("div","line "+(isMe(c,l[1])?"me":"them")),bb=el("div","bub"+(/\(to assistant\)$/.test(l[1])?" ptt":""));
     bb.append(el("b",0,l[1]),document.createTextNode(l[2]));
     r.append(el("div","ts",l[0]),bb);V.append(r);
   });
   if(!c.lines.length)V.append(el("div","empty","No transcript."));
 }
+const HTTP=location.protocol==="http:";
+let SCOPE="";
+async function api(path,opt){
+  opt=opt||{};opt.headers=Object.assign({"X-Callrec":"1"},opt.headers||{});
+  const r=await fetch(path,opt),j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||r.status);return j}
+async function renderPrep(){
+  const V=$("#view");V.textContent="";V.append(el("h2",0,"Prep"));
+  if(!HTTP){const c=el("div","card");c.append(el("p",0,"Open this page with "),el("code",0,"callrec prep ui"),el("p",0,"to view and edit prep cards and terms. A file:// page cannot save them."));V.append(c);return}
+  let sc;try{sc=(await api("/api/scopes")).scopes||[]}catch(e){V.append(el("div","empty","Prep unavailable: "+e.message));return}
+  if(!SCOPE||!sc.includes(SCOPE))SCOPE=sc[0]||"";
+  const sel=el("select");sc.forEach(s=>{const o=el("option",0,s);o.value=s;sel.append(o)});sel.value=SCOPE;
+  sel.onchange=()=>{SCOPE=sel.value;renderPrep()};
+  const row=el("div","btns");row.append(el("span","meta","Scope"),sel);V.append(row);
+  const err=el("div","meta");V.append(err);
+  const guard=fn=>async(...a)=>{try{err.textContent="";await fn(...a);renderPrep()}catch(e){err.textContent="Error: "+e.message}};
+  let items=[];try{items=(await api("/api/prep?scope="+encodeURIComponent(SCOPE))).items||[]}catch(e){err.textContent="Error: "+e.message}
+  [["card","Cards"],["term","Terms"]].forEach(([k,h])=>{
+    V.append(el("h3",0,h));const box=el("div","card");const L=items.filter(i=>i.kind===k);
+    if(!L.length)box.append(el("p",0,"None."));
+    L.forEach(i=>{const r=el("div","pi"),b=el("div","body");
+      b.append(el("b",0,i.q),el("div","a",i.a||(k==="term"?"(no definition yet)":"")));
+      if(i.source)b.append(el("small",0,i.source));
+      const ed=el("button",0,"Edit"),de=el("button",0,"Delete");
+      ed.onclick=()=>fill(i);
+      de.onclick=guard(async()=>{if(confirm("Delete \""+i.q+"\"?"))await api("/api/prep/"+encodeURIComponent(i.id)+"?scope="+encodeURIComponent(SCOPE),{method:"DELETE"})});
+      r.append(b,ed,de);box.append(r)});
+    V.append(box)});
+  V.append(el("h3",0,"Add or edit"));
+  const f=el("div","form"),kind=el("select"),q=el("input"),a=el("textarea");
+  [["card","Card (question and answer)"],["term","Term (and definition)"]].forEach(([v,t])=>{const o=el("option",0,t);o.value=v;kind.append(o)});
+  q.placeholder="Question or term";a.rows=3;a.placeholder="Answer or definition (optional for a term)";
+  let editing=null;const save=el("button",0,"Add");
+  function fill(i){editing=i;kind.value=i.kind;q.value=i.q;a.value=i.a||"";save.textContent="Save changes";q.focus()}
+  save.onclick=guard(async()=>{if(!q.value.trim())throw new Error("Enter a question or term");
+    await api("/api/prep",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind:kind.value,q:q.value.trim(),a:a.value.trim(),scope:SCOPE,replace:editing?editing.id:null})})});
+  f.append(kind,q,a,save);V.append(f);
+  V.append(el("h3",0,"Import (.md or .csv)"));
+  const fi=el("input");fi.type="file";fi.accept=".md,.csv,.txt";
+  fi.onchange=guard(async()=>{const x=fi.files[0];if(!x)return;
+    await api("/api/prep/import",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:x.name,text:await x.text(),scope:SCOPE})})});
+  V.append(fi);
+}
 function route(){
+  if(location.hash==="#prep"){renderList();renderPrep();return}
   if(START&&!location.hash&&CALLS.some(c=>c.id===START))history.replaceState(null,"","#"+encodeURIComponent(START));
   START="";
   cur=decodeURIComponent(location.hash.slice(1));if(!cur&&CALLS.length&&innerWidth>700)cur=CALLS[0].id;renderList();renderCall();$("#main").scrollTop=0}
+$("#bprep").onclick=()=>{location.hash="prep"};$("#bcalls").onclick=()=>{location.hash=""};
 $("#q").oninput=renderList;addEventListener("hashchange",route);route();
 </script></body></html>
 """

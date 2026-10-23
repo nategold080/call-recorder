@@ -3,8 +3,9 @@
   callrec google connect [--credentials ~/Downloads/client_secret_XXX.json]   # one-time browser login
   callrec google status | disconnect
 
-The OAuth client (a Desktop-app client id/secret) comes from a file you download from your own Google Cloud project;
-its path is saved in the config as "google_credentials". Scopes are read-only: calendar.readonly and gmail.readonly.
+The OAuth client is built in: callrec/google_client.json, the team's published Desktop-app client ("Example Desktop client").
+A desktop client's secret is not confidential by Google's design. Override it with --credentials <client_secret.json>
+from your own Google Cloud project; that path is then saved in the config as "google_credentials". Scopes are read-only: calendar.readonly and gmail.readonly.
 The refresh token is saved next to the config as google_token.json (mode 0600) and never leaves this Mac.
 
 Every read function degrades quietly: when Google isn't connected, CALLREC_NO_GOOGLE is set, or any request fails, it
@@ -17,6 +18,7 @@ SCOPES = ("https://www.googleapis.com/auth/calendar.readonly", "https://www.goog
 CAL = "https://www.googleapis.com/calendar/v3/"
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/"
 TIMEOUT = 6
+DEFAULT_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "google_client.json")  # built-in client
 
 
 # ---------------------------------------------------------------- config (read-modify-write; no other callrec imports)
@@ -119,16 +121,14 @@ def _client(path):
 
 def connect(credentials_path=None):
     """Installed-app loopback OAuth with PKCE. Saves the refresh token and records my_emails in the config."""
-    path = credentials_path or _cfg().get("google_credentials")
-    if not path:
-        sys.exit("callrec google connect --credentials <client_secret.json>: download a Desktop-app OAuth client from "
-                 "Google Cloud Console (APIs & Services > Credentials); see README, Google")
+    path = credentials_path or _cfg().get("google_credentials") or DEFAULT_CLIENT
     path = os.path.abspath(os.path.expanduser(path))
     try:
         c = _client(path)
     except (OSError, ValueError) as e:
         sys.exit(f"callrec: can't read Google credentials {path}: {e}")
-    _set_cfg(google_credentials=path)
+    if path != DEFAULT_CLIENT:
+        _set_cfg(google_credentials=path)
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state = secrets.token_urlsafe(16)

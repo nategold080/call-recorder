@@ -72,6 +72,7 @@ CUR=$("$PY" -c "import json,os; p=os.environ.get('CALLREC_CONFIG') or os.path.ex
 MODEL=${MODEL:-${CUR:-large-v3-turbo}}
 fetch ggerganov/whisper.cpp "ggml-$MODEL.bin"
 fetch ggml-org/whisper-vad ggml-silero-v5.1.2.bin
+[ "$MODEL" = small.en ] || fetch ggerganov/whisper.cpp ggml-small.en.bin   # live assist's fast per-utterance model
 
 step "$NAME.app"
 if pgrep -f "MacOS/callrec record" >/dev/null; then
@@ -113,6 +114,6 @@ fi
 cat <<EOF
 
 Done. Next (optional):
-  callrec google connect --credentials ~/path/to/client_secret.json   # calendar + Gmail context (see README)
+  callrec google connect                                             # calendar + Gmail context (see README)
   callrec projects add ~/path/to/project                             # a repo with a .callrecorder.json
 EOF
