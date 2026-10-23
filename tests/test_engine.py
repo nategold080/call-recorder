@@ -22,7 +22,7 @@ class Clock:
 
 class FakeLLM:
     """ask() waits for gate.set() (if gated), then streams `reply` in two deltas."""
-    def __init__(self, reply="[docs] We ship in two weeks. Really.", gated=False):
+    def __init__(self, reply="[docs] We ship it fast. Really.", gated=False):
         self.reply, self.gate, self.prompts = reply, threading.Event(), []
         if not gated:
             self.gate.set()
@@ -126,7 +126,7 @@ def test_down_answer_strips_tag_and_logs():
     assert eng.join()
     last = cards(out)[-1]
     assert last["kind"] == "ANSWER" and last["source"] == "our docs" and not last["streaming"]
-    assert last["text"] == "We ship in two weeks. Really." and "[docs]" not in last["text"]
+    assert last["text"] == "We ship it fast. Really." and "[docs]" not in last["text"]
     assert "1-3 short sentences" in eng.prompt("x")
     assert "Them: When do you ship?" in eng.llm.prompts[0] and "and the price" in eng.llm.prompts[0]
     rec = eng.log.cards[-1]
@@ -794,7 +794,7 @@ def test_033329_down_mid_sentence_binds_to_full_question():
     assert [m["title"] for m in out if m["type"] == "ack"][-1] in (full, "synthetic test line")
     assert cards(out)[-1]["title"] == "synthetic test line"
     # no final within the wait: answer what was heard
-    eng2, clk2, out2 = mk_live(llm=FakeLLM("[general] Two weeks."), config={"assist_bind_wait": 0.2})
+    eng2, clk2, out2 = mk_live(llm=FakeLLM("[general] Quite fast."), config={"assist_bind_wait": 0.2})
     eng2.on_stt({"type": "speech_start", "track": "sys", "t": 0, "wall": clk2()})
     partial(eng2, clk2, "How long would the")
     eng2.stt.p = "How long would the integration"
@@ -851,6 +851,41 @@ def test_033329_assist_on_by_default():
             os.environ.pop("CALLREC_CONFIG")
         else:
             os.environ["CALLREC_CONFIG"] = old
+
+
+def test_figure_guard_unit():
+    k = "Pilots start at $2,000 a month; we quote per customer."
+    assert E.guard_figures("Pilots start at $2,000 a month.", k)[1] == []
+    assert E.guard_figures("Pricing is $2k per month.", k)[1] == []                   # same number, other spelling
+    b, bad = E.guard_figures("It costs $5k a month. Setup is quick.", k, "what does it cost?")
+    assert b == "Setup is quick." and bad == ["$5k"]
+    assert E.guard_figures("We charge $3k.", k, "how much?")[0] == E.SAFE_PRICE
+    assert E.guard_figures("Rollouts take six to eight weeks.", k, "how long?")[0] == E.SAFE_FIGURE
+    assert E.guard_figures("Typical savings are 40%.", k, "what do we save?")[0] == E.SAFE_FIGURE
+    assert E.guard_figures("Zapier works for 3 systems.", k)[1] == []                 # a bare count is not a figure
+    assert E.guard_figures("Line one.\n- It is $9 per seat\n- Easy to set up", k)[0] == "Line one.\n- Easy to set up"
+    assert E.guard_figures("We are $4", k, final=False)[0] == ""                     # unfinished: held back
+
+
+def test_answer_never_states_an_invented_price():
+    eng, clk, out = mk(llm=FakeLLM("[general] Our plans start at $4,500 a month. We tailor it to your volume."))
+    utt(eng, clk, "What would something like this cost us?")
+    eng.on_cmd({"cmd": "down"})
+    assert eng.join()
+    shown = [m["text"] for m in cards(out) if m["kind"] == "ANSWER"]
+    assert shown and all("4,500" not in t for t in shown), shown
+    assert shown[-1] == "We tailor it to your volume."
+    eng2, clk2, out2 = mk(llm=FakeLLM("[general] About $4,500 a month."))
+    utt(eng2, clk2, "How much is it?")
+    eng2.on_cmd({"cmd": "down"})
+    assert eng2.join()
+    assert [m["text"] for m in cards(out2) if m["kind"] == "ANSWER"][-1] == E.SAFE_PRICE
+    # a figure the other side said (in the transcript) may be repeated
+    eng3, clk3, out3 = mk(llm=FakeLLM("[general] With 40 users, we'd start small."))
+    utt(eng3, clk3, "We have 40 users, where do we start?")
+    eng3.on_cmd({"cmd": "down"})
+    assert eng3.join()
+    assert cards(out3)[-1]["text"] == "With 40 users, we'd start small."
 
 
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py
