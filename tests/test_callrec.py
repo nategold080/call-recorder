@@ -99,7 +99,15 @@ check("to-assistant line renders and stays out of the summary text",
       tr.line_md(281.3, "Nate" + tr.PTT, "q") == "[00:04:41] **Nate** _(to assistant)_: q")
 p0, p1 = tr.summary_prompt("Nate"), tr.summary_prompt("Nate", "Acme", "audit", muted=True, gaps=True)
 check("summary prompt is meeting-neutral", not any(w in (p0 + p1 + tr.SUMMARY_SYSTEM).lower() for w in ("sales", "prospect", "objection", "team's"))
-      and "### Summary" in p0 and "ction items" not in p0.replace("no action items", "") and "who was there" in p0)
+      and "### Summary" in p0 and "ction items" not in p0 and all(f"**{x}:**" in p0 for x in ("Who", "They need", "We said", "Concerns", "Next step"))
+      and "never invent" in p0.lower())
+pd = tr.summary_prompt("Nate", started=1792692000)   # Thu 2026-10-22 14:00 EDT
+check("summary prompt: call date and a lookup calendar for relative dates only when the date is known",
+      "Thursday 2026-10-22" in pd and "Fri Oct 23" in pd and "Thu Oct 22 (the call)" in pd and "calendar" not in p0)
+check("unsupported figures: digits not in the transcript are caught, bracketed dates skipped",
+      tr.unsupported_numbers("- **Numbers:** $900 a month; 7%; 1,140 units; due this Friday [Fri Oct 23]",
+                             "Them: it was 900 a month and 7 percent, about 1140 units") == []
+      and tr.unsupported_numbers("- **Numbers:** $950 a month; 12 sites", "Them: 900 a month") == ["12", "950"])
 check("summary prompt: company/project/mute/gap notes only when relevant",
       "Acme" in p1 and "(muted)" in p1 and "reconnected" in p1 and "filed under" not in p0 and "(muted)" not in p0 and "reconnected" not in p0)
 srt = "1\n00:00:01,000 --> 00:00:03,500\nHello, is this Acme?\n\n2\n00:01:02,250 --> 00:01:04,000\nYes,\nspeaking.\n"
@@ -184,6 +192,13 @@ elif cmd == "file":
                             "names": [a["name"] for a in p.get("attendees") or [] if not a.get("email")], "me": p["me"],
                             "keys": sorted(p), "transcript": transcript, "meta_keys": sorted(json.load(open(meta_path)))}) + "\n")
     print(json.dumps({"ref": ref, "label": KNOWN.get(p["key"]), "project": "audit" if p["key"] == "acme.com" else None}))
+elif cmd == "followup":
+    os.makedirs("drafts", exist_ok=True)
+    path = os.path.abspath(f"drafts/{p['key']}-{p['id']}.txt")
+    open(path, "w").write(p["summary"])
+    with open("followup.log", "a") as f:
+        f.write(json.dumps({"keys": sorted(p), "argv": sys.argv[2:], "summary": p["summary"]}) + "\n")
+    print(json.dumps({"draft": path, "to": "jo@acme.com"}))
 ''')
 json.dump({"name": "demo", "match": {"domains": ["globex.com"], "title_keywords": ["demo sync"],
                                      "lookup": ["python3", "hook.py", "lookup"]},
@@ -591,6 +606,8 @@ echo '{{"type":"result","is_error":false,"result":"Sure.\\\\n### Summary\\\\n- T
 """)
 os.chmod(os.path.join(fake, "claude"), 0o755)
 senv = {"PATH": fake + os.pathsep + os.environ["PATH"], "CALLREC_NO_SUMMARY": ""}
+man = json.load(open(os.path.join(PROJ, ".callrecorder.json")))
+json.dump(dict(man, followup=["python3", "hook.py", "followup"]), open(os.path.join(PROJ, ".callrecorder.json"), "w"))
 d4 = fake_call("2026-10-23-090000", [(1, 3, "Testing the summary.")], [], integration="demo", key="acme.com",
                label="Acme Storage", event=ev("jo@acme.com", title="Acme audit kickoff"))
 run("process", "2026-10-23-090000", extra_env=senv)
@@ -603,6 +620,18 @@ check("summary: .result parsed into the transcript, usage logged", "They tested 
       and use.get("input_tokens") == 900 and use.get("total_cost_usd") == 0.0123 and use.get("model") == "claude-sonnet-x")
 check("summary context: calendar event and the project's context command", "Calendar event: Acme audit kickoff" in stdin
       and "Acme Storage: stage CALL_BOOKED" in stdin and "Background" in stdin)
+fl = [json.loads(l) for l in open(os.path.join(PROJ, "followup.log"))] if os.path.exists(os.path.join(PROJ, "followup.log")) else []
+m4 = json.load(open(os.path.join(d4, "meta.json")))
+check("followup: after filing, the project drafts from the summary (whitelisted payload + summary), recorded in meta",
+      len(fl) == 1 and "They tested the recorder." in fl[0]["summary"] and "Action items" not in fl[0]["summary"]
+      and set(fl[0]["keys"]) <= set(cli.HUB_KEYS) | {"summary", "transcript"} and fl[0]["argv"][0].endswith("hub.md")
+      and (m4.get("followup") or {}).get("draft", "").endswith(".txt") and (m4.get("followup") or {}).get("to") == "jo@acme.com")
+run("process", "2026-10-23-090000", extra_env=senv)
+check("followup: re-processing does not draft a second time",
+      len(open(os.path.join(PROJ, "followup.log")).read().splitlines()) == 1)
+r = run("followup", "2026-10-23-090000")
+check("callrec followup: drafts again on request and says it is not sent", r.returncode == 0 and "(not sent)" in r.stdout
+      and len(open(os.path.join(PROJ, "followup.log")).read().splitlines()) == 2)
 fake_google(ev("jo@acme.com"))
 bg = cli.background("x", {"event": ev("jo@acme.com", title="T"), "integration": "demo", "key": "acme.com", "label": "Acme Storage"})
 check("summary context: Gmail threads with the attendees when Google is connected", "Audit quote: numbers attached" in bg)

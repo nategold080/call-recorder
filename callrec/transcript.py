@@ -1,7 +1,7 @@
 """Transcription (local Whisper), the two-track merge, mute markers, the summary (Claude Code, lean run) and the
 transcript.md record."""
 import array, difflib, json, math, os, re, shutil, subprocess, sys, threading, wave
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import core
 
@@ -446,27 +446,71 @@ def plain_line(s, who, t):
 
 # ---------------------------------------------------------------- summary (Claude Code, optional)
 SUMMARY_PROMPT = """Summarise this recorded call or meeting. {me} recorded it: \
-lines labelled {me} are {me}'s microphone and lines labelled "Them" are everyone else on the call (the call audio). \
-{context}Notes {me} typed during the call are included; treat them as {me}'s own observations.{muted}{gaps}
+lines labelled {me} are {me}'s microphone and lines labelled "Them" are everyone else on the call (the call audio; it \
+can be more than one person). {when}{context}Notes {me} typed during the call are included; treat them as {me}'s own \
+observations.{muted}{gaps}
 
 Reply in Markdown with exactly this one section and nothing else:
 
 ### Summary
-3 to 7 bullets covering what the transcript actually contains: who was there, the purpose of the call, the key points, \
-decisions made, any numbers, prices or dates, and the next steps. Use only what is in the transcript; do not guess. \
-Do not label what kind of call it is unless that is useful to know, and do not list topics that did not come up. Bullets only, no action items or checkboxes.
+- **Gist:** one sentence: who the call was with and what it was about.
+- **Who:** the people who spoke or were named as present, with their role or company only where it was said.
+- **They need:** what the other side wants or the problem they described, in their terms.
+- **We said:** what {me} explained, offered, answered or committed to.
+- **Concerns:** worries, pushback or open questions they raised, each as "concern: how it was answered" (or "not \
+answered").
+- **Decisions:** only what both sides explicitly agreed. A suggestion or an idea still open is not a decision.
+- **Numbers:** the figures that matter (prices, budgets, volumes, percentages, deadlines), each with what it refers to.
+- **Next step:** one bullet per agreed next step: who does what, by when.
+
+Rules:
+- Use only what the transcript and the notes say. Never invent or infer a name, role, company, number, price, date or \
+commitment. A name or company you cannot find in the transcript or the notes is left out; say "they" or "the other \
+side" instead. The background below (if any) only helps you read the transcript: do not take facts from it.
+- Keep the bullets in the order above. Leave out any bullet with nothing behind it (no figures were said: no \
+**Numbers**), except **Next step**: if none was agreed, write "- **Next step:** none agreed."
+- Short: each bullet one or two plain sentences, at most about 35 words; several items of one kind share a bullet, \
+separated by semicolons. The whole summary stays under about 250 words. Write figures as they were said; do not round, \
+convert, total or estimate.
+- Dates: keep a relative date as said ("this Friday"){date_rule}
+- A line can be mislabelled (the two tracks are separated by microphone, not by voice): if a line plainly belongs to \
+the other speaker, read it that way, and never attribute a claim on the strength of one doubtful line.
+- No preamble, no other headings, no checkboxes.
 
 """
-SUMMARY_SYSTEM = "You summarise recorded calls and meetings. Follow the requested format exactly."
+SUMMARY_SYSTEM = "You summarise recorded calls and meetings accurately and briefly. Follow the requested format exactly."
 
 
-def summary_prompt(me, company=None, project=None, muted=False, gaps=False):
+def summary_prompt(me, company=None, project=None, muted=False, gaps=False, started=None):
+    """The summary instructions. `started` (epoch seconds) gives the call's date, so "this Friday" can be pinned down."""
     ctx = " and ".join(x for x in (f"the contact or organization {company}" if company else "", f"the project {project}" if project else "") if x)
+    day = datetime.fromtimestamp(started).astimezone() if started else None
     return SUMMARY_PROMPT.format(
         me=me, context=f"For context, this call is filed under {ctx}. " if ctx else "",
+        when=f"The call took place on {day.strftime('%A %Y-%m-%d')}. " if day else "",
+        date_rule=(", then its date in square brackets, looked up in this calendar (never computed), and only when the "
+                   "transcript makes the day unambiguous: " + "; ".join(
+                       (day + timedelta(days=k)).strftime("%a %b ") + str((day + timedelta(days=k)).day)
+                       + (" (the call)" if k == 0 else "") for k in range(-7, 29)) + ".") if day else ".",
         muted=f" Lines marked (muted) were spoken while {me} was muted in the call app, so the others did not hear them."
         if muted else "",
         gaps=" A line like \"— reconnected after 2 min —\" marks where the call dropped and was rejoined; it is one call." if gaps else "")
+
+
+NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def unsupported_numbers(summary, source):
+    """Numbers in the summary found nowhere in `source` (the transcript, the notes and the prompt with its call date): a
+    cheap guard against an invented figure. Bracketed calendar dates ("[Fri Oct 30]") are skipped: they are worked out
+    from the call date on purpose. -> sorted list of the numbers as written."""
+    have = {n.replace(",", "") for n in NUM.findall(source or "")}
+    out = set()
+    for n in NUM.findall(re.sub(r"\[[^\]]*\]", " ", summary or "")):
+        v = n.replace(",", "")
+        if v not in have and (v.lstrip("0") or "0") not in have:
+            out.add(n)
+    return sorted(out)
 
 
 def background_block(parts):
@@ -605,65 +649,69 @@ def _result(rc, stdout):
     return j, (j.get("result") or "").strip(), bool(rc or j.get("is_error"))
 
 
-def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False,
-              runner=None):
-    """runner(cmd, body) -> (returncode, stdout); default runs claude (tests inject one). A transcript longer than
-    SUMMARY_CHUNK_CHARS is summarised map-reduce: bullet notes per part, then the normal summary over the notes."""
+def claude_lean(body, system, model, cwd=None, timeout=900):
+    """One lean Claude Code run: a pinned model, no tools, no MCP servers, no settings/CLAUDE.md and a one-line system
+    prompt, so it costs the input and not the whole Claude Code prompt (about 600 tokens of overhead instead of ~3K).
+    -> (result text, the CLI's JSON) or (None, reason)."""
+    exe = shutil.which("claude")
+    if not exe:
+        return None, "claude not installed"
+    cmd = [exe, "-p", "--output-format", "json", "--model", model, "--tools", "",
+           "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
+           "--system-prompt", system]
+    try:
+        r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    try:
+        j = json.loads(r.stdout)
+    except ValueError:
+        j = {}
+    if not isinstance(j, dict) or r.returncode or j.get("is_error"):
+        if r.returncode:
+            from . import doctor
+            problem = doctor.claude_problem()
+            if problem:   # the transcript is saved; explain why there is no summary
+                core.notify("No summary for this call", problem)
+        return None, f"claude exit {r.returncode}"
+    return (j.get("result") or "").strip(), j
+
+
+def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False, started=None):
     p = os.path.join(core.sdir(sid), "summary.md")
     if os.path.exists(p):
         return open(p).read()
-    exe = shutil.which("claude")
-    if runner is None:
-        if not exe or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY"):
-            return None
-
-        def runner(cmd, body):
-            r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=900, cwd=core.sdir(sid))
-            return r.returncode, r.stdout
-    exe = exe or "claude"
+    if not shutil.which("claude") or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY"):
+        return None
     show("summarising")
-    usage, calls, chunks = {}, [], 1
-
-    def call(cmd, body):
-        if len(body) > SUMMARY_CHUNK_CHARS:
-            raise SummaryInputError("summary input exceeds the character budget")
-        rc, out = runner(cmd, body)
-        j, text, bad = _result(rc, out)
-        calls.append(j)
-        return rc, j, text, bad
-
-    def summarize_notes(body):
-        rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), body)
-        if bad or not text:
-            raise SummaryInputError(f"summary part/reduction failed (claude exit {rc}); no partial summary saved")
-        return text
-
-    head = summary_prompt(me, company, project, muted, gaps) + (background or "")
-    if notes:
-        head += "Notes typed during the call:\n" + "\n".join(notes) + "\n\n"
-    try:
-        body, chunks = summary_body(transcript, head, me, summarize_notes, show)
-        rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), body)
-    except (OSError, subprocess.TimeoutExpired, SummaryInputError) as e:
-        print(f"callrec: summary skipped ({e})", file=sys.stderr)
+    prompt = summary_prompt(me, company, project, muted, gaps, started)
+    body = prompt + (background or "")
+    noted = "Notes typed during the call:\n" + "\n".join(notes) + "\n\n" if notes else ""
+    body += noted + "Transcript:\n" + transcript
+    model = core.cfg().get("summary_model") or "sonnet"
+    text, j = claude_lean(body, SUMMARY_SYSTEM, model, cwd=core.sdir(sid))
+    if not text or "### Summary" not in text:
+        print(f"callrec: summary skipped ({j if isinstance(j, str) else 'no ### Summary in the reply'})", file=sys.stderr)
         return None
-    if bad or "### Summary" not in text:
-        print(f"callrec: summary skipped (claude exit {rc})", file=sys.stderr)
-        if rc:
-            from . import doctor
-            problem = doctor.claude_problem()
-            if problem:   # the transcript is saved; say why there is no summary instead of skipping it quietly
-                core.notify("No summary for this call", problem)
-        return None
-    for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
-        vals = [(c.get("usage") or {}).get(k) for c in calls]
-        usage[k] = sum(v or 0 for v in vals) if any(v is not None for v in vals) else None
-    costs = [c.get("total_cost_usd") for c in calls if c.get("total_cost_usd") is not None]
-    core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
-        "model": ", ".join(j.get("modelUsage") or {}) or core.cfg().get("summary_model"),
-        "total_cost_usd": round(sum(costs), 6) if costs else None, **usage,
-        **({"chunks": chunks} if chunks > 1 else {})})
+    usage = [j]
     text = text[text.index("### Summary"):]
+    bad = unsupported_numbers(text, noted + transcript)
+    if bad:   # a figure the call never mentioned: one more pass to check each against the transcript
+        show("checking the summary")
+        fix = (body + "\n\nYour summary was:\n\n" + text + "\n\nThese figures in it are not written that way anywhere in "
+               "the transcript or the notes: " + ", ".join(bad) + ". Check each against the transcript. Keep a figure "
+               "only if the transcript says it (in words or digits) and remove it otherwise. Reply with the corrected "
+               "summary in the same format and nothing else.")
+        t2, j2 = claude_lean(fix, SUMMARY_SYSTEM, model, cwd=core.sdir(sid))
+        if t2 and "### Summary" in t2:
+            text, usage = t2[t2.index("### Summary"):], usage + [j2]
+    us = [x.get("usage") or {} for x in usage]
+    core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
+        "model": ", ".join(j.get("modelUsage") or {}) or model,
+        "total_cost_usd": round(sum(x.get("total_cost_usd") or 0 for x in usage), 6) if any(x.get("total_cost_usd") for x in usage) else None,
+        **{k: sum(u.get(k) or 0 for u in us) if any(u.get(k) is not None for u in us) else None
+           for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")},
+        **({"checked_figures": bad} if bad else {})})
     open(p, "w").write(text + "\n")
     return text
 

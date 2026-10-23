@@ -7,6 +7,7 @@ Botless: audio is captured on this Mac and nothing joins the call.
   callrec resume [call]                   continue a call that dropped (new audio segment, same call record)
   callrec status | list                   what's recording now / recent calls
   callrec file <call> <target>            file a saved call (or "personal")
+  callrec followup [call]                 have the call's project draft a follow-up email (never sent)
   callrec add <target> <file|latest>      import a recording (wav/m4a/mp3...) or a transcript (.txt/.srt)
   callrec open [call] | library           the call library (in the app window; --browser for a web browser)
   callrec open [call] --no-browser        rebuild the library and print its absolute HTML path
@@ -476,7 +477,7 @@ def _process(sid, show):
         has_gaps = any(who == tr.GAP for s, e, who, t in lines)
         spoken = [l for l in lines if l[2] not in (tr.GAP, tr.AUDIO_GAP) and not tr.private(l[2])]
         summary = tr.summarize(sid, plain, notes, me, m.get("label"), progress, project=m.get("project"),
-                               background=background(sid, m), gaps=has_gaps) if spoken else None
+                               background=background(sid, m), gaps=has_gaps, started=t0 or None) if spoken else None
         via = f", via {m['app']}" if m.get("app") else ""
         participants_ = f"{me} (mic); Them (call audio{via})" if two else \
             f"{me} (mic); two tracks, no remote audio detected{' from ' + m['app'] if m.get('app') else ''}" if separate else \
@@ -499,6 +500,13 @@ def _process(sid, show):
                     print(f"callrec: not filed ({e}); later: callrec file {sid} {m['integration']}:{m['key']}", file=sys.stderr)
                     meta(sid, file_error=str(e)[:300])
         m = meta(sid)
+        if m.get("filed") and not m.get("followup") and core.cfg().get("followup", True):
+            try:
+                followup_call(sid)
+            except RuntimeError as e:      # optional: never fails the call
+                print(f"callrec: no follow-up draft ({e}); later: callrec followup {sid}", file=sys.stderr)
+                meta(sid, followup_error=str(e)[:300])
+            m = meta(sid)
         refresh_library()
         if not core.menubar_running():  # the menu-bar app shows its own "Transcript ready" card
             core.notify("Transcript ready", (m.get("label") or "Saved on this Mac") + ". Open it: callrec open")
@@ -556,14 +564,7 @@ def file_call(sid):
     """Hand the finished call to its project's file hook (new record, or an update after a resume)."""
     m = meta(sid)
     i = integrations.by_name(m.get("integration")) or (_ for _ in ()).throw(RuntimeError(f"project {m.get('integration')!r} is not registered"))
-    d = sdir(sid)
-    hub_md, hub_meta = os.path.join(d, "hub.md"), os.path.join(d, "hub_meta.json")
-    with open(os.path.join(d, "transcript.md"), encoding="utf-8") as f:
-        local = f.read()
-    with open(hub_md, "w", encoding="utf-8") as f:
-        f.write(tr.hub_copy(local))
-    payload = dict(hub_payload(m), transcript=hub_md)
-    core.write_json(hub_meta, {k: v for k, v in payload.items() if k != "transcript"})
+    hub_md, hub_meta, payload = write_hub_copy(sid, m)
     res = i.file(hub_md, hub_meta, payload)
     upd = {"filed": res["ref"], "refile": False, "file_error": None}
     if res.get("label"):
@@ -575,6 +576,42 @@ def file_call(sid):
     if s.get("id") == sid:
         state(last=dict(s, filed=res["ref"], label=m.get("label") or m.get("key")))
     return res["ref"]
+
+
+def write_hub_copy(sid, m):
+    """hub.md (the shareable copy of transcript.md) and hub_meta.json (the whitelisted fields) in the call folder.
+    -> (hub.md path, hub_meta.json path, payload)."""
+    d = sdir(sid)
+    hub_md, hub_meta = os.path.join(d, "hub.md"), os.path.join(d, "hub_meta.json")
+    with open(os.path.join(d, "transcript.md"), encoding="utf-8") as f:
+        local = f.read()
+    with open(hub_md, "w", encoding="utf-8") as f:
+        f.write(tr.hub_copy(local))
+    payload = dict(hub_payload(m), transcript=hub_md)
+    core.write_json(hub_meta, {k: v for k, v in payload.items() if k != "transcript"})
+    return hub_md, hub_meta, payload
+
+
+def followup_call(sid):
+    """Ask the call's project to draft a follow-up email from the summary (the project's optional `followup` command).
+    The project only writes a draft; nothing is ever sent from here. A personal call never gets one. -> the hook's
+    result ({"draft", ...}) or None when the project has no followup command."""
+    m = meta(sid)
+    if not m.get("integration") or m.get("key") in (None, "personal"):
+        raise RuntimeError("personal call: no follow-up (file it to a project first)")
+    i = integrations.by_name(m["integration"]) or (_ for _ in ()).throw(RuntimeError(f"project {m['integration']!r} is not registered"))
+    if not i.m.get("followup"):
+        return None
+    p = os.path.join(sdir(sid), "summary.md")
+    summary = tr.strip_actions(open(p, encoding="utf-8").read()) if os.path.exists(p) else ""
+    if not summary.strip():
+        raise RuntimeError("no summary to draft from")
+    hub_md, hub_meta, payload = write_hub_copy(sid, m)
+    res = i.followup(hub_md, hub_meta, dict(payload, summary=summary))
+    if res:
+        meta(sid, followup={k: res[k] for k in ("draft", "to", "subject") if res.get(k)} | {"at": time.time()},
+             followup_error=None)
+    return res
 
 
 HUB_KEYS = ("id", "key", "label", "project", "started", "date", "duration", "participants", "attendees", "recorded_by", "me",
@@ -1137,6 +1174,14 @@ def main(argv=None):
     elif cmd == "file":
         len(a) == 2 or sys.exit("usage: callrec file <call|latest> <target|personal>")
         file_cmd(a[0], a[1])
+    elif cmd == "followup":
+        sid = core.find(a[0] if a else None)
+        try:
+            res = followup_call(sid)
+        except RuntimeError as e:
+            sys.exit(f"callrec: no follow-up draft: {e}")
+        print(f"follow-up draft (not sent): {res['draft']}" if res else
+              f"{meta(sid).get('integration')} has no followup command in its .callrecorder.json")
     elif cmd == "add":
         len(a) == 2 or sys.exit("usage: callrec add <target|personal> <file|latest>")
         add(a[0], a[1])

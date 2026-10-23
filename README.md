@@ -159,6 +159,7 @@ Every command runs in the project folder with JSON on stdin:
 | `suggest` | `{}` | JSON list `[{"key", "label"}]`, recent first, for the picker |
 | `context` | `{"key", "label", "emails", "names", "title"}` | plain text added to the summary prompt (capped at 2000 chars) |
 | `file` | payload (a fixed whitelist): `id`, `key`, `label`, `project`, `started`, `date`, `duration`, `participants`, `attendees` (`[{"name", "email"}]`), `recorded_by`, `me`, `source`, `ref`, `transcript` (the shareable copy's path); argv gets `<hub.md> <hub_meta.json>` (the shareable copy and the same whitelisted metadata, never the full `meta.json`) | `{"ref", "label"?, "project"?}`; non-zero exit = not filed |
+| `followup` (optional) | the `file` payload plus `summary` (the summary Markdown); argv gets `<hub.md> <hub_meta.json>` | `{"draft", "to"?, "subject"?}`: the path of a follow-up email draft the project wrote. It must never send. Runs once after a call is filed (`followup: false` in the config turns that off); `callrec followup [call]` drafts again |
 
 `ref` is set when a resumed call is re-filed: the hook should update that record instead of creating a new one.
 A target in the CLI is `personal`, `<integration>:<key>` (e.g. `my-project:example.com`), or free text that the
@@ -187,6 +188,7 @@ callrec status [--json] | list          what's recording / recent calls
 callrec file <call|latest> <target>     file a saved call (or "personal")
 callrec add <target> <file|latest>      import audio (wav/m4a/mp3...) or a transcript (.txt/.srt)
 callrec open [call] | library           open / rebuild the call library
+callrec followup [call]                 have the call's project draft a follow-up email (never sent)
 callrec suggest [--json] [--call ID]    picker candidates
 callrec event [--json]                  the calendar event and matches right now (debug)
 callrec projects add|remove|list [path]
@@ -286,6 +288,7 @@ Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_
 | `mic_echo_cancel` | `true` | Cancel the speakers' echo of the other side from your recorded mic track (menu: Cancel Speaker Echo in My Track; see [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md#echo-cancellation)) |
 | `summary_model` | `sonnet` | Claude model for the summary |
 | `assist_default` | `false` | Turn Live Assist on automatically for every recording, including personal and unmatched calls |
+| `followup` | `true` | After filing, ask the project's `followup` command (if it has one) for a follow-up email draft; never sent |
 | `assist_format` | `sentences` | Answer format: `sentences` or `bullets` (menu: Bullet-Point Answers) |
 | `ptt_sounds` | `true` | Soft Tink on push-to-ask press and Pop on release (local output only, never in the call) |
 | `ptt_show_level` | `true` | Live mic level meter on the red "Listening to you" card while you hold the key |
