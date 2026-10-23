@@ -329,21 +329,30 @@ def pull(sid_or_target=None):
 
 
 # ---------------------------------------------------------------- whisper
-GLOSSARY = "Glossary: "
+PROMPT_LEAD = "We talked about "
+
+
+def _sentence(ks):
+    if not ks:
+        return ""
+    return PROMPT_LEAD + (ks[0] if len(ks) == 1 else ", ".join(ks[:-1]) + " and " + ks[-1]) + "."
 
 
 def whisper_prompt(terms, max_tokens=224):
-    """'Glossary: A, B, C.' with terms in priority order, stopping before the token budget. -> (prompt, overflow).
-    The framing matters: small.en heard a bare 'EBITDA' prompt's word as 'IWITDA' / 'NIBDA' at the start of an
-    utterance (call 2026-01-01-120000); 'Glossary: EBITDA.' decodes it right."""
+    """'We talked about A, B and C.' with terms in priority order, stopping before the token budget.
+    -> (prompt, overflow).
+    synthetic example
+    synthetic example
+    of similar-sounding speech: "synthetic test line" came out "EBITDA had auto on" (call 2026-01-01-120001). On the
+    synthetic example
+    synthetic example"""
     names = [(x.get("q") if isinstance(x, dict) else str(x)) for x in terms]
-    fmt = lambda ks: GLOSSARY + ", ".join(ks) + "." if ks else ""
     kept = []
     for n, t in enumerate(names):
-        if math.ceil(len(fmt(kept + [t])) / 3.5) > max_tokens:
-            return fmt(kept), list(terms[n:])
+        if math.ceil(len(_sentence(kept + [t])) / 3.5) > max_tokens:
+            return _sentence(kept), list(terms[n:])
         kept.append(t)
-    return fmt(kept), []
+    return _sentence(kept), []
 
 
 # ---------------------------------------------------------------- CLI

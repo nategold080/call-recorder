@@ -71,9 +71,14 @@ API:
   `{"key","label","emails","names","title"}`, stdout `{"cards":[{"q","a"}],"terms":[{"term","definition"?}]}`. The
   results are stored at company scope (project scope when there is no key) with source `"our docs"`, replacing the
   previous `"our docs"` items in that scope.
-- `whisper_prompt(terms, max_tokens=224) -> (prompt, overflow)`: `"Glossary: A, B, C."` with the terms in the given
-  priority order. The framing matters: with a bare `EBITDA` prompt, small.en heard "IWITDA" / "NIBDA" at the start of
-  an utterance (first live test, call 2026-01-01-120000); `Glossary: EBITDA.` decodes it right.
+- `whisper_prompt(terms, max_tokens=224) -> (prompt, overflow)`: a natural sentence, `"We talked about A, B and C."`,
+  synthetic example
+  synthetic example
+  fixed that but made whisper write the term over similar-sounding speech ("synthetic test line" became "EBITDA had
+  synthetic example
+  synthetic example
+  synthetic example
+  only the prompt read back. Terms fire only on a whole-word match in a final utterance.
   It estimates tokens as `ceil(len(text)/3.5)` and stops before the budget. `overflow` lists the terms left out.
 - CLI: `callrec prep add-card "Q" "A" [--project N|--company I:K|--call ID|next]`,
   `add-term "T" ["def"] [scope]`, `import <file> [scope]`, `list [scope] [--json]`, `rm <id>`, `define [scope]`,
@@ -220,4 +225,10 @@ becomes a question to the assistant.
   `<call dir>/ptt.json` (`ptt.N.json` for segment N) and calls `stt.decode_span("mic", t0, t1) -> str`. It then
   answers that text through the ↓ path, with the filler rule and trigger `"ptt"`.
 - **Transcript.** Mic lines inside ptt spans render as `**Nate** _(to assistant)_: ...`. They are left out of the
-  summary input.
+  summary input. ptt.json, mute.json and the tracks share one clock (seconds since the recording started); the offset
+  seen in call 2026-01-01-120001 (question at 00:04:37, ptt 282.6-289.2 s) was whisper starting the segment early,
+  across the silence before it (277.2-285.0 s). `transcript.speech_start` moves a segment's start to
+  `end - (0.45 s x words + 1 s)` when it runs more than 2 s longer than that, before the mute and ptt overlap tests.
+- **Mute markers.** Meet's mic button reads "Turn off microphone" while live and "Turn on microphone" while muted
+  (`mute_from_label` in native/callrec.m; tests/test_mute_ax.py replays a fake AX sequence). In call
+  synthetic example

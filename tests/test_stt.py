@@ -123,6 +123,49 @@ def test_hallucination_filter(tmp_path):
     assert f("[BLANK_AUDIO] hello there", 2000) == "hello there"
 
 
+def test_prompt_echo_dropped(tmp_path):
+    f, p = stt.clean_text, "We talked about EBITDA and ARR."
+    assert f("We talked about EBITDA and ARR.", 3000, p) == "" and f("talked about EBITDA", 3000, p) == ""
+    assert f("EBITDA?", 3000, p) == "EBITDA?"  # a lone spoken term still passes
+    assert f("synthetic test line", 3000, p) == "synthetic test line"
+
+
+def test_term_whole_word_on_final_text(tmp_path):
+    from callrec.assist import route
+    s = route.TermSpotter([{"id": "t1", "q": "EBITDA"}])
+    # synthetic test line
+    assert s.spot("synthetic test line") == []
+    assert s.spot("synthetic test line.") == [] and s.spot("EBITDAR margins") == [] and s.spot("preEBITDA") == []
+    assert s.spot("synthetic test line") == ["t1"]
+    assert s.spot("synthetic test line") == ["t1"] and s.spot("synthetic test line") == ["t1"]
+
+
+# synthetic test line
+# synthetic test line
+CALLS = os.path.expanduser("~/call-recorder")
+PROMPT_CASES = [("2026-01-01-120001", 117.0, 127.3, False), ("2026-01-01-120001", 120.3, 127.3, False),
+                ("2026-01-01-120001", 109.0, 128.0, False), ("2026-01-01-120000", 296.2, 298.0, True),
+                ("2026-01-01-120000", 312.0, 317.0, True), ("2026-01-01-120000", 301.5, 307.0, True)]
+
+
+def test_whisper_prompt_on_live_audio(tmp_path):
+    import re
+    import pytest
+    from callrec.assist import prep
+    model = os.path.expanduser("~/.cache/call-recorder/models/ggml-small.en.bin")
+    if not (shutil.which("whisper-cli") and shutil.which("ffmpeg") and os.path.exists(model)
+            and all(os.path.exists(os.path.join(CALLS, c[0], "sys.m4a")) for c in PROMPT_CASES)):
+        pytest.skip("synthetic test line")
+    prompt = prep.whisper_prompt([{"q": "EBITDA"}])[0]
+    for sid, a, b, said in PROMPT_CASES:
+        wav = str(tmp_path / f"{sid}-{a}.wav")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", os.path.join(CALLS, sid, "sys.m4a"), "-ss", str(a),
+                        "-to", str(b), "-ar", "16000", "-ac", "1", wav], check=True)
+        out = subprocess.run(["whisper-cli", "-m", model, "-l", "en", "-nt", "-np", "--prompt", prompt, "-f", wav],
+                             capture_output=True, text=True).stdout
+        assert bool(re.search(r"\bEBITDA\b", out)) == said, (sid, a, b, out)
+
+
 def test_vad_parse(tmp_path):
     out = ("Detected 2 speech segments:\nSpeech segment 0: start = 0.00, end = 323.00\n"
            "Speech segment 1: start = 400.50, end = 512.00\n")

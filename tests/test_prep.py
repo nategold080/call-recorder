@@ -107,17 +107,19 @@ check("pull target and project scope", list(prep.pull("fake")) == ["project:fake
 
 # whisper_prompt
 p, o = prep.whisper_prompt(["b", "a", "c"])
-check("whisper order", p == "Glossary: b, a, c." and o == [])
+check("whisper order", p == "We talked about b, a and c." and o == [])
 terms = [f"term{i:03d}" for i in range(200)]
 p, o = prep.whisper_prompt(terms)
 import math
-kept = p[len("Glossary: "):-1].split(", ")
-check("whisper budget + overflow", math.ceil(len(p) / 3.5) <= 224 and p.startswith("Glossary: term000, term001")
+kept = p[len("We talked about "):-1].replace(" and ", ", ").split(", ")
+check("whisper budget + overflow", math.ceil(len(p) / 3.5) <= 224 and p.endswith(".") and p.startswith("We talked about term000, term001")
       and o and o[0] == terms[len(terms) - len(o)] and len(kept) + len(o) == 200
       and math.ceil(len(p + ", " + o[0]) / 3.5) > 224)
-check("whisper accepts items", prep.whisper_prompt([{"q": "X"}, {"q": "Y"}])[0] == "Glossary: X, Y.")
+check("whisper accepts items", prep.whisper_prompt([{"q": "X"}, {"q": "Y"}])[0] == "We talked about X and Y.")
 check("whisper empty", prep.whisper_prompt([]) == ("", []))
-check("whisper EBITDA framed (live test 2026-10-23)", prep.whisper_prompt([{"q": "EBITDA"}])[0] == "Glossary: EBITDA.")
+# synthetic example
+check("synthetic example", prep.whisper_prompt([{"q": "EBITDA"}])[0] == "We talked about EBITDA."
+      and "Glossary" not in prep.whisper_prompt(["EBITDA", "ARR"])[0])
 
 # next.json
 prep.add("card", "Prepared early", "yes", "next")

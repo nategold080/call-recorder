@@ -103,6 +103,15 @@ def sentences(t):
     return len([p for p in re.split(r"[.!?]+(?:\s+|$)", t) if p.strip()])
 
 
+def speech_start(s, e, text, per_word=0.45, slack=1.0, margin=2.0):
+    """synthetic example
+    synthetic example
+    synthetic example
+    plausibly began: `e - (per_word * words + slack)`. Other segments are unchanged."""
+    need = per_word * max(1, len(words(text))) + slack
+    return e - need if e - s > need + margin else s
+
+
 def is_muted(s, e, spans):
     """True if most of [s, e] falls inside the muted spans [(start, end)]."""
     dur = max(e - s, 0.01)
@@ -131,9 +140,12 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=
 
     mic, sys_: [(start_s, end_s, text)]. A mic segment whose words mostly repeat what the system track said at the same
     moment is their voice leaking from the speakers into our mic, so it is dropped. Mic segments spoken mostly inside a
-    `muted` span [(start_s, end_s)] are labelled me + MUTED. Consecutive segments from the same speaker (and mute state)
+    `muted` span [(start_s, end_s)] are labelled me + MUTED, and inside a push-to-ask `ptt` span me + PTT. Segment starts
+    are first moved to where the speech plausibly began (speech_start), since whisper's starts run early after silence. Consecutive segments from the same speaker (and mute state)
     less than `gap` seconds apart are joined, but only while the joined line stays at `max_sentences` sentences or fewer,
     so a long monologue still reads as several timestamped lines. Returns [(start_s, end_s, speaker, text)]."""
+    mic = [(speech_start(s, e, t), e, t) for s, e, t in mic]
+    sys_ = [(speech_start(s, e, t), e, t) for s, e, t in sys_]
     out = []
     for s, e, text in mic:
         w = words(text)

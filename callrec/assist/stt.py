@@ -178,8 +178,14 @@ _HALLU = {"thank you", "thanks", "thank you very much", "thanks for watching", "
 QUIET_RMS = 500.0  # speech below this (about -36 dBFS) and a stock phrase = whisper hallucinating on near-silence
 
 
-def clean_text(text, level=None):
-    """Strip whisper noise markers; return "" for hallucinations on silence. level = RMS of the decoded audio."""
+def _norm(x):
+    return re.sub(r"[^a-z0-9]+", " ", (x or "").lower()).strip()
+
+
+def clean_text(text, level=None, prompt=None):
+    """Strip whisper noise markers; return "" for hallucinations on silence. level = RMS of the decoded audio.
+    prompt = the decode's initial prompt: output that is only 3+ words of the prompt read back (whisper does that on
+    near-silence) is dropped, so a prompt term never fires from the prompt itself; a lone spoken term still passes."""
     t = _BRACKET.sub(" ", text or "")
     t = re.sub(r"\s+", " ", t).strip()
     if not re.search(r"[A-Za-z0-9]", t):
@@ -189,6 +195,8 @@ def clean_text(text, level=None):
     if len(words) >= 6 and len(set(words)) <= max(1, len(words) // 6):  # "the the the the ..."
         return ""
     if level is not None and norm in _HALLU and level < QUIET_RMS:
+        return ""
+    if prompt and len(_norm(t).split()) >= 3 and f" {_norm(t)} " in f" {_norm(prompt)} ":
         return ""
     return t
 
@@ -389,7 +397,7 @@ class LiveSTT:
         if len(s) < SR:  # whisper wants about 1 s
             s = s + array.array("h", [0] * (SR - len(s)))
         try:
-            return clean_text(self.server.post(make_wav(s), self.prompt or None), level)
+            return clean_text(self.server.post(make_wav(s), self.prompt or None), level, self.prompt)
         except Exception:
             return ""
 

@@ -79,6 +79,23 @@ check("muted mic lines labelled, the other side never marked",
       [w for s, e, w, t in lm if t.startswith("I'm now speaking")] == ["Nate" + tr.MUTED]
       and [w for s, e, w, t in lm if t.startswith("Hello")] == ["Nate"] and all(not w.startswith("Them (") for s, e, w, t in lm))
 check("muted line renders as **Nate** _(muted)_:", tr.line_md(11, "Nate" + tr.MUTED, "hi") == "[00:00:11] **Nate** _(muted)_: hi")
+# synthetic test line
+# (277.23 s; ptt.json held 282.6-289.2 s), so a plain overlap test missed it; the reaction after it is not to-assistant.
+mic23 = [(263.23, 266.06, "synthetic test line"), (271.7, 274.27, "Hello."),
+         (277.23, 285.02, "How should I explain our pricing?"), (288.12, 293.05, "Oh, that's cool."),
+         (69.18, 103.96, "Hey, how's your week going?")]
+l23 = tr.merge(mic23, [], me="Nate", muted=[(101.2, 269.1)], ptt=[(282.643, 289.175)])
+who23 = {t: w for s, e, w, t in l23}
+check("synthetic test line",
+      who23["How should I explain our pricing?"] == "Nate" + tr.PTT and who23["Oh, that's cool."] == "Nate"
+      and who23["Hello."] == "Nate")
+check("speech start: a long segment starts where its words plausibly began, short ones unchanged",
+      [round(s, 1) for s, e, w, t in l23 if t.startswith("How should")] == [281.3] and tr.speech_start(271.7, 274.27, "Hello.") == 271.7)
+check("mute: Meet's span (101.2-269.1) marks lines inside it, not after the unmute",
+      who23["synthetic test line"] == "Nate" + tr.MUTED
+      and who23["Hey, how's your week going?"] == "Nate" + tr.MUTED)
+check("to-assistant line renders and stays out of the summary text",
+      tr.line_md(281.3, "Nate" + tr.PTT, "q") == "[00:04:41] **Nate** _(to assistant)_: q")
 p0, p1 = tr.summary_prompt("Nate"), tr.summary_prompt("Nate", "Acme", "audit", muted=True, gaps=True)
 check("summary prompt is meeting-neutral", not any(w in (p0 + p1 + tr.SUMMARY_SYSTEM).lower() for w in ("sales", "prospect", "objection", "team's"))
       and "### Summary" in p0 and "ction items" not in p0.replace("no action items", "") and "who was there" in p0)
