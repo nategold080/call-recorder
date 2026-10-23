@@ -8,7 +8,11 @@ import tempfile
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 FLAGS = ["-fobjc-arc", "-fmodules", "-mmacosx-version-min=13.0", "-framework", "AppKit", "-framework", "AVFoundation",
-         "-framework", "CoreAudio", "-framework", "ApplicationServices", "-framework", "Carbon"]
+         "-framework", "CoreAudio", "-framework", "ApplicationServices", "-framework", "Carbon",
+         "-DHAVE_CONFIG_H", "-Wno-ambiguous-macro", "-I" + os.path.join(ROOT, "native", "speexdsp")]
+SPEEX = [os.path.join(ROOT, "native", f) for f in (
+    "mic_aec.c", "speexdsp/mdf.c", "speexdsp/preprocess.c", "speexdsp/fftwrap.c", "speexdsp/smallft.c",
+    "speexdsp/filterbank.c")]
 
 
 def build_and_run():
@@ -18,7 +22,7 @@ def build_and_run():
         return None
     out = os.path.join(tempfile.mkdtemp(prefix="test_mute_ax-"), "test_mute_ax")
     b = subprocess.run([clang, *FLAGS, os.path.join(ROOT, "tests", "test_mute_ax.m"),
-                        os.path.join(ROOT, "native", "vmic_forward.m"), "-o", out], capture_output=True, text=True)
+                        os.path.join(ROOT, "native", "vmic_forward.m"), *SPEEX, "-o", out], capture_output=True, text=True)
     if b.returncode:
         return b.returncode, "build failed:\n" + b.stderr
     r = subprocess.run([out], capture_output=True, text=True, timeout=60)
