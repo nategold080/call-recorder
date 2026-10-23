@@ -144,6 +144,16 @@ def test_preload():
     assert "2: Q: How do you handle data security and privacy?" in t and "->" not in t.split("\n")[-1]
 
 
+def test_small_talk_rule_from_live_call():
+    from callrec.assist.route import is_small_talk
+    for t in ("Hey, how's your week going?", "How's your week going?", "How's your week?", "How are you doing today?",
+              "Can you hear me?"):
+        assert is_small_talk(t), t
+    for t in ("What got you into this line of work?", "How should I explain our pricing?", "What's the meaning of life?",
+              "How's the project going to scale?", "What's 10 times 10?"):
+        assert not is_small_talk(t), t
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

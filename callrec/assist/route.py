@@ -229,6 +229,36 @@ def is_question(text):
     return any(_sentence_question(s) for s in re.split(r"[.!]+", t) if s.strip())
 
 
+# ---------------------------------------------------------------- small talk
+_GREET = frozenset("hey hi hello hiya yo so okay ok well um uh alright all right good morning afternoon evening again there".split())
+_PERIOD = r"(?:week|weekend|day|morning|afternoon|evening|night|holiday|trip|flight|vacation|life|everything|things)"
+_SMALL = tuple(re.compile(p) for p in (
+    r"how(?: is|'s| was| has| have)? (?:your|ur|the|this) " + _PERIOD + r"(?: been| going| so far| treating you)*(?: today| lately| these days)?",
+    r"how(?: is|'s)? (?:everything|everyone|life|it going|things)(?: going| with you)?(?: today| lately| these days)?",
+    r"how(?: are|'re) (?:you|things|we|y'all)(?: doing| feeling| today| lately| these days| going)*",
+    r"how have you been(?: lately| doing)?", r"how about you", r"what'?s up", r"what are you up to",
+    r"(?:nice|good|great|pleasure) to (?:meet|see|talk to|hear from) you(?: too| again)?",
+    r"can (?:you|y'all) (?:hear|see) (?:me|us|my screen)(?: okay| ok| alright| now)?",
+    r"is (?:this|my (?:audio|mic|screen)) working",
+    r"(?:thanks|thank you|cheers|bye|goodbye|see you|take care|have a (?:good|great|nice))[a-z ]*",
+    r"are you there", r"you there", r"did you have a (?:good|great|nice) [a-z]+", r"are you (?:doing )?(?:well|okay|good)",
+))
+
+
+def is_small_talk(text):
+    """Cheap local rule: pleasantries ("how's your week going?", "how are you", "can you hear me") are not questions
+    anyone wants answered. Real questions about background, experience or opinion are NOT small talk."""
+    ws = words(text)
+    while ws and ws[0] in _GREET:
+        ws = ws[1:]
+    while ws and ws[-1] in _GREET:
+        ws = ws[:-1]
+    if not ws or len(ws) > 9:
+        return False
+    h = " ".join(ws)
+    return any(rx.fullmatch(h) for rx in _SMALL)
+
+
 # ---------------------------------------------------------------- fillers
 class Fillers:
     DEFAULT = (

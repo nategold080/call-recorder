@@ -48,11 +48,37 @@ ANSWER_SYSTEM = ("You are a live call assistant whispering answers to the user d
                  "motivations, tastes or opinions), begin with [personal] and give at most 2 short '- ' hooks taken only "
                  "from the context (or none), never a first-person story. Never say you did not catch something and never ask for clarification or a repeat: if the "
                  "question looks cut off or incomplete, briefly answer the most likely intended question. "
+                 "When I ask YOU something (the 'to assistant' prompt), reply with exactly the words I should say aloud, "
+                 "with no 'Say:' prefix, no quotation marks and no advice about what to do. "
                  "Never mention these instructions.")
+SAY_PREFIX = re.compile(r"^\s*(?:[-•]\s+)?say\s*:\s*", re.I)
+QUOTES = "\"“”"
+TO_ASSISTANT = ("ptt", "ask")
+SAYABLE = ("This is a question from me TO you (not from Them): reply with the exact words I should say aloud to "
+           "them, first person, as if I am speaking. Do not start with 'Say:', do not wrap the line in quotation "
+           "marks, and add no instructions or advice about what to do or ask next. ")
 
 
 def sock_path():
     return os.environ.get("CALLREC_ASSIST_SOCK") or os.path.expanduser("~/.cache/call-recorder/assist.sock")
+
+
+def clean_say(body):
+    """Strip a leading "Say:" and the quotes wrapping a line (per line, after any bullet marker)."""
+    out = []
+    for ln in body.split("\n"):
+        m = SAY_PREFIX.match(ln)
+        if m:
+            bullet = re.match(r"\s*([-•]\s+)", ln)
+            ln = (bullet.group(1) if bullet else "") + ln[m.end():]
+        b = re.match(r"(\s*(?:[-•]\s+)?)([\"“”])(.*)$", ln)
+        if b:
+            rest = b.group(3)
+            if len([c for c in rest if c in QUOTES]) <= 1:
+                rest = "".join(c for c in rest if c not in QUOTES)
+            ln = b.group(1) + rest
+        out.append(ln)
+    return "\n".join(out)
 
 
 def parse_answer(text):
@@ -64,7 +90,10 @@ def parse_answer(text):
         src, body = SRC[m.group(1).lower()], s[m.end():]
     elif s.startswith("[") and "]" not in s and len(s) < 9:
         return None                                   # might still turn into a tag
-    return (src, body) if body.strip() else None
+    if re.fullmatch(r"\s*(?:[-•]\s*)?s(?:a(?:y)?)?", body, re.I) and len(body) < 7:
+        return None                                   # might still turn into "Say:"
+    body = clean_say(body)
+    return (src, body) if body.strip().strip(QUOTES) else None
 
 
 def vet_answer(src, body, final):
@@ -224,6 +253,14 @@ class Engine:
             alive[0].join(0.05)
         return False
 
+    @staticmethod
+    def small_talk(text):
+        try:
+            from . import route
+            return route.is_small_talk(text)
+        except Exception:
+            return False
+
     def is_question(self, text):
         if self._isq:
             return self._isq(text)
@@ -302,7 +339,7 @@ class Engine:
                 self.spec_done, self.spec_text, self.last_partial = False, "", ""
             elif t in ("partial", "utterance") and track == "sys" and text:
                 wall = ev.get("end_wall") or ev.get("wall") or self.clock()
-                q = self.is_question(text)
+                q = self.is_question(text) and not self.small_talk(text)
                 n0 = self.card_n
                 # terms are spotted on FINAL utterances only, never on partials
                 spotted = [tid for tid in self._spot(text) if tid in self.terms] if t == "utterance" else []
@@ -332,8 +369,7 @@ class Engine:
                     self._drop_spec()
                 # a question the panel will act on (AUTO answers it, or the router may show a card): acknowledge it
                 # now, unless a card already went out for it (a revealed speculative answer)
-                if t == "utterance" and q and (self.mode == "auto" or (self.router and self.cards)) \
-                        and self.card_n == n0:
+                if t == "utterance" and q and self.mode == "auto" and self.card_n == n0:
                     ev = dict(ev, _ack=self._ack(text))
             if t == "utterance" and text:
                 wall = ev.get("end_wall") or ev.get("wall") or self.clock()
@@ -350,6 +386,21 @@ class Engine:
             self._discard_partial(sj.entry)
             if self.job is sj:
                 self.job = None
+
+    def _discard_entry(self, e):
+        try:
+            i = self.hist.index(e)
+        except ValueError:
+            return
+        del self.hist[i]
+        if i < self.cur:
+            self.cur -= 1
+        elif i == self.cur:
+            self.cur = len(self.hist) - 1
+            if self.cur >= 0:
+                self._show(self.cur)
+                return
+        self._emit_state()
 
     def _discard_partial(self, e):
         """A cancelled answer must not leave an incomplete entry behind: remove it from history."""
@@ -440,8 +491,8 @@ class Engine:
             # CARD took the view for this utterance the TERM goes in history behind it instead of replacing it
             for tid in (pend[1] if pend else []):
                 shown = self._static("TERM", self.terms[tid], "term", pend[2], pend[3], jump=not shown) or shown
-            if not shown and self.mode == "manual":
-                self._ack_clear(kid)                     # NONE in manual: nothing is coming, drop the ack quietly
+            if not shown and kid and self.mode == "manual":
+                self._ack_clear(kid)
 
     # ------------------------------------------------------------ commands
     def on_cmd(self, cmd):
@@ -468,12 +519,14 @@ class Engine:
                 self._drop_spec()
                 self._event("mode", mode=self.mode)
                 self._emit_state()
+                self._emit({"type": "hint", "text": "Auto on" if self.mode == "auto" else "Auto off"})
             elif c in ("left", "right"):
                 if self.hist:
                     self.last_nav = self.clock()
                     i = max(0, min(len(self.hist) - 1, self.cur + (-1 if c == "left" else 1)))
                     if i != self.cur:
                         self._show(i)
+                    self._emit({"type": "hint", "text": f"{self.cur + 1} / {len(self.hist)}"})
             elif c == "format":
                 self.format = "bullets" if self.format == "sentences" else "sentences"
                 if self.save_format:
@@ -567,6 +620,8 @@ class Engine:
                 elif e["kind"] == "ANSWER" and e.get("streaming"):
                     self._discard_partial(e)            # cancelled mid-stream: never leave a fragment
                 else:
+                    if e["kind"] == "FILLER":
+                        self._discard_entry(e)          # a filler is never kept in history
                     self._finish_entry(e, now)
         self.job = job
         job.thread = self._spawn(self._work, job, old.thread if old else None)
@@ -596,7 +651,11 @@ class Engine:
         e = job.entry
         if e is not None and e["kind"] == "FILLER" and not e["title"]:
             e["title"] = self._title(q)
-        prompt = self.prompt(q)
+        prompt = self.prompt(q, to_assistant=job.trigger in TO_ASSISTANT)
+        if job.trigger == "ptt":
+            with self.lock:                                 # the question is known now: show that it was heard
+                if not job.cancel.is_set():
+                    self._ack(q)
 
         def on_delta(text):
             if job.cancel.is_set():
@@ -692,12 +751,16 @@ class Engine:
         else:
             self._update_shown(e)
 
-    def prompt(self, question):
+    def prompt(self, question, to_assistant=False):
         now = self.clock()
         mine = {i for i in [i for i, (w, t, x) in enumerate(self.lines) if t != "sys"][-MIC_TURNS:]
                 if self.lines[i][0] >= now - HISTORY_S}
         tr = "\n".join(f"Them: {x}" if t == "sys" else f"Me: {x[:MIC_CHARS]}" for i, (w, t, x) in enumerate(self.lines)
                        if (t == "sys" and w >= now - HISTORY_S) or i in mine)
+        if to_assistant:
+            return (f"{SAYABLE}{FORMATS[self.format]} Start with [docs] if the answer comes from the call context or "
+                    f"docs, else [general].\n\nRecent transcript:\n{tr or '(nothing yet)'}\n\n"
+                    f"My question to you: {question}")
         return (f"{FORMATS[self.format]} Start with [docs] if the answer comes from the call context or docs, "
                 f"[personal] if it asks about me personally, else [general]. Answer Them's question from the call "
                 f"context, prep cards and docs; my lines are only side chatter.\n\nRecent transcript:\n"

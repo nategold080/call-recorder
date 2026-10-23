@@ -525,15 +525,13 @@ def test_ack_on_question_and_down():
     utt(eng, clk, "okay sounds good")                        # small talk: no ack
     eng.join()
     assert not [m for m in out if m["type"] == "ack"]
-    utt(eng, clk, "Can you send the deck?")                  # manual, router NONE: ack, then cleared, no card
+    utt(eng, clk, "Can you send the deck?")                  # manual, router NONE: no ack at all
     eng.join()
-    acks = [m for m in out if m["type"] in ("ack", "ack_clear")]
-    assert [m["type"] for m in acks] == ["ack", "ack_clear"] and acks[0]["title"] == "Can you send the deck?"
-    assert not cards(out)
+    assert not [m for m in out if m["type"] in ("ack", "ack_clear")] and not cards(out)
     out.clear()
-    utt(eng, clk, "What is the price?")                      # router CARD replaces the ack
+    utt(eng, clk, "What is the price?")                      # manual router CARD: the card just appears, no ack
     eng.join()
-    assert [m["type"] for m in out if m["type"] in ("ack", "ack_clear", "card")] == ["ack", "card"] and eng.ack is None
+    assert [m["type"] for m in out if m["type"] in ("ack", "ack_clear", "card")] == ["card"] and eng.ack is None
     out.clear()
     eng.on_cmd({"cmd": "down"})                              # down: ack at once, filler at 1.7 s replaces it
     assert out[0]["type"] == "ack" and out[0]["title"] == "What is the price?"
@@ -586,6 +584,77 @@ def test_prompt_weights_them_side():
     assert p.count("Me: ") == E.MIC_TURNS and "number 0" not in p and "number 4" in p
     assert max(len(l) for l in p.splitlines() if l.startswith("Me: ")) <= E.MIC_CHARS + 4
     assert "Them: synthetic test line" in p and "side chatter" in p
+
+
+def test_transcript_small_talk_auto_no_ack_no_answer():
+    llm = FakeLLM()
+    eng, clk, out = mk(llm=llm)
+    eng.on_cmd({"cmd": "up"})
+    for t in ("Hey, how's your week going?", "How's your week going?", "How's your week?"):
+        utt(eng, clk, t)
+        eng.join()
+    assert not llm.prompts and not cards(out) and not [m for m in out if m["type"].startswith("ack")]
+    utt(eng, clk, "What got you into this line of work?")     # a real personal question still gets the prompt
+    eng.join()
+    assert len(llm.prompts) == 1 and [m for m in out if m["type"] == "ack"]
+
+
+def test_manual_route_no_ack_ptt_ack():
+    eng, clk, out = mk()
+    utt(eng, clk, "Hey, how's your week going?")
+    utt(eng, clk, "What is the price?")
+    eng.join()
+    assert not [m for m in out if m["type"].startswith("ack")]
+    out.clear()
+    eng.on_cmd({"cmd": "ptt_down"}); clk.adv(1.0); eng.on_cmd({"cmd": "ptt_up"})
+    eng.join()
+    assert [m["title"] for m in out if m["type"] == "ack"] == ["what is our pricing?"]
+
+
+def test_push_to_ask_answer_is_sayable():
+    q = "How should I explain our pricing?"
+    raw = '[docs] Say: "synthetic test line"'
+    llm = FakeLLM(reply=raw)
+    eng, clk, out = mk(llm=llm)
+    eng.on_cmd({"cmd": "ask", "text": q})
+    eng.join()
+    assert llm.prompts[-1].startswith(E.SAYABLE) and "TO you" in llm.prompts[-1] and q in llm.prompts[-1]
+    streamed = [c["text"] for c in cards(out) if c["kind"] == "ANSWER"]
+    assert streamed[-1] == "synthetic test line"
+    assert all(not t.lower().startswith("say") and '"' not in t for t in streamed)
+    assert E.parse_answer('[docs] - Say: "Per customer."\n- "Ask their needs."')[1] == "- Per customer.\n- Ask their needs."
+    assert E.parse_answer("[docs] Sa") is None
+    assert "TO you" not in eng.prompt("When do you ship?")     # questions from Them keep the normal prompt
+
+
+def test_history_keeps_everything_and_nav_hints():
+    llm = FakeLLM()
+    eng, clk, out = mk(llm=llm)
+    for i in range(8):
+        eng.on_cmd({"cmd": "ask", "text": f"Question number {i}?"}); eng.join(); clk.adv(1)
+        if i == 3:
+            eng.on_cmd({"cmd": "up"}); eng.on_cmd({"cmd": "up"})     # mode changes never reset history
+    assert [h["title"] for h in eng.hist] == [f"Question number {i}?" for i in range(8)]
+    assert all(h["kind"] != "FILLER" for h in eng.hist)
+    out.clear()
+    eng.on_cmd({"cmd": "left"}); eng.on_cmd({"cmd": "left"}); eng.on_cmd({"cmd": "right"})
+    assert [m["text"] for m in out if m["type"] == "hint"] == ["7 / 8", "6 / 8", "7 / 8"]
+    assert cards(out)[0]["pos"] == 7 and cards(out)[0]["total"] == 8
+    out.clear()
+    eng.on_cmd({"cmd": "up"}); eng.on_cmd({"cmd": "up"})
+    assert [m["text"] for m in out if m["type"] == "hint"] == ["Auto on", "Auto off"]
+
+
+def test_filler_not_left_in_history_when_superseded():
+    eng, clk, out = mk(llm=FakeLLM(gated=True))
+    eng.on_cmd({"cmd": "down"}); clk.adv(1.8); eng.tick()
+    assert eng.hist[-1]["kind"] == "FILLER"
+    eng.on_cmd({"cmd": "up"})
+    eng.on_stt({"type": "partial", "track": "sys", "text": "What is the plan for next quarter?", "wall": clk()})
+    eng.on_stt({"type": "partial", "track": "sys", "text": "What is the plan for next quarter?", "wall": clk()})
+    utt(eng, clk, "What is the plan for next quarter?")
+    eng.llm.gate.set(); eng.join()
+    assert all(h["kind"] != "FILLER" for h in eng.hist)
 
 
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py
