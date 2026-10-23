@@ -6,7 +6,9 @@ THROTTLE = 0.05          # seconds between streamed card updates
 DEDUP = 60.0             # no repeat of the same CARD within this many seconds
 TERM_DEDUP = 900.0       # a TERM shows once per call; again only after 15 min (or ask with the down key)
 BIND_STALE = 8.0         # down binds to Them's utterance in progress if its last speech/partial event is this recent
-BIND_WAIT = 6.0          # ... and waits at most this long (real seconds) for its final text
+BIND_WAIT = 6.0          # ... and waits for its final text until Them has been quiet this long (real seconds: no new
+                         # partial or speech_start; it trailed off or STT dropped it), then answers what was heard
+BIND_MAX = 30.0          # ... and never longer than this in all, however long they keep talking
 BROWSE = 10.0            # a card does not steal the view this long after left/right
 HISTORY_S = 180.0        # transcript fed to the answer prompt
 RECENT_Q_S = 45.0        # DOWN answers the latest sys question no older than this, else the last sys utterance
@@ -24,7 +26,10 @@ NO_ANSWER = "No answer. ⌃⌥↓ to retry."
 SPEC_SAME_EXTRA = 3      # a final that only extends the speculative text by this many words is not a re-ask
 MIC_TURNS = 2            # only our own last few lines go in the answer prompt (they are side chatter, not the question)
 MIC_CHARS = 140          # ... and each is cut to this many characters
-ACK_TIMEOUT = 10.0       # s; an acknowledgement nothing replaced is cleared after this
+ACK_TIMEOUT = 10.0       # s; an ack nothing replaced by then fails its answer (NO_ANSWER) and is cleared; re-armed to
+                         # the answer budget + 2 s once the question is known (a bound ↓ waits for its final first)
+ACK_KEEPALIVE = 5.0      # s; a live ack is resent this often so the panel's 12 s watchdog only fires for a dead engine
+DECIDE_CAP = 5.0         # s; a decision call that has not returned by then falls back to the local rule
 SRC = {"docs": "our docs", "general": "general knowledge", "personal": "personal"}
 TAG = re.compile(r"\[(docs|general|personal)\]\s*", re.I)
 # A personal question asked with down/push-to-ask gets 2-3 honest, generic angles the user can make their own. Used
@@ -251,6 +256,9 @@ class Job:
         self.utterance, self.filler_at = utterance, filler_at
         self.q, self.kid, self.hint, self.filler_text = "", None, "", None
         self.bound = False                  # a ↓ bound to the utterance in progress
+        self.heard = t_trigger              # (bound) engine clock of Them's last speech_start/partial while waiting
+        self.done = False                   # the final answer is in (an ack still up for it is just stale)
+        self.failed = False
         self.waiting = False                # bound to a question still being spoken: nothing shows until its final
         self.held = None
         self.hidden, self.pending = False, None
@@ -294,7 +302,8 @@ class Engine:
         self.last_emit, self.dirty = 0.0, None
         self.ptt_t0 = None
         self._last_state = None
-        self.ack, self.ack_n = None, 0      # the shown acknowledgement: (id, deadline, title)
+        self.ack, self.ack_n = None, 0      # the shown acknowledgement: {id, title, state, job, deadline, sent}
+        self.sys_heard = 0.0                # real time of Them's last speech_start/partial (a bound ↓'s quiet timer)
         self.card_n = 0                     # card messages sent (an ack is skipped if a card just went out)
 
     # ------------------------------------------------------------ helpers
@@ -431,21 +440,64 @@ class Engine:
         return True
 
     # ------------------------------------------------------------ acknowledgement
-    def _ack(self, title, state=None):
+    def _ack(self, title, state=None, job=None):
         """Show at once that a question was heard: the panel puts `title` in the question band and pulsing dots in
         the answer area until the next card replaces it (or ack_clear). Never while you browse history. `state`
-        "waiting_question": a ↓ bound to a question still being spoken; the title stays empty until the final."""
+        "waiting_question": a ↓ bound to a question still being spoken; the title stays empty until the final.
+        Every ack has an end state: `job`'s answer replaces it, or tick() fails that job (NO_ANSWER) or clears it."""
         if self._browsing():
             return None
         self.ack_n += 1
-        self.ack = (f"k_{self.ack_n}", self.clock() + ACK_TIMEOUT, self._title(title))
-        self._emit(dict({"type": "ack", "id": self.ack[0], "title": self.ack[2]}, **({"state": state} if state else {})))
-        return self.ack[0]
+        now = self.clock()
+        waiting = state == "waiting_question"
+        self.ack = {"id": f"k_{self.ack_n}", "title": self._title(title), "state": state, "job": job, "sent": now,
+                    "deadline": None if waiting else now + ACK_TIMEOUT}
+        self._emit(self._ack_msg())
+        return self.ack["id"]
+
+    def _ack_msg(self):
+        a = self.ack
+        m = {"type": "ack", "id": a["id"], "title": a["title"]}
+        if a["state"] and not a["title"]:
+            m["state"] = a["state"]
+        return m
+
+    def _ack_of(self, job):
+        return self.ack is not None and job is not None and self.ack["job"] is job
+
+    def _arm_ack(self, job):
+        """The question is known and its answer budget starts: the ack's hard cap is that budget plus a margin."""
+        if self._ack_of(job):
+            limit = float(self.cfg.get("assist_answer_timeout", ANSWER_TIMEOUT))
+            self.ack["deadline"] = self.clock() + max(ACK_TIMEOUT, limit + 2.0)
 
     def _ack_clear(self, kid=None):
-        if self.ack is not None and (kid is None or self.ack[0] == kid):
-            self._emit({"type": "ack_clear", "id": self.ack[0]})
+        if self.ack is not None and (kid is None or self.ack["id"] == kid):
+            self._emit({"type": "ack_clear", "id": self.ack["id"]})
             self.ack = None
+
+    def _ack_tick(self, now):
+        """The engine half of the guarantee: an ack ends in its answer, in NO_ANSWER, or (stale, or an AUTO
+        non-question) cleared. Plus a keepalive so the panel's own 12 s watchdog only fires when we are gone."""
+        a = self.ack
+        if a is None:
+            return
+        j = a["job"]
+        if j is not None and (j.done or j.failed or j.cancel.is_set()):
+            self._ack_clear(a["id"])                    # its job ended without replacing it: stale
+            return
+        if j is not None and j.waiting:
+            wait = float(self.cfg.get("assist_bind_wait", BIND_WAIT))
+            if now - j.heard >= wait + 2.0 or now - j.t_trigger >= BIND_MAX + 2.0:
+                self._fail(j, "no final")               # backstop: _await_final should have resolved it by now
+        elif a["deadline"] is not None and now >= a["deadline"]:
+            if j is not None:
+                self._fail(j, "ack timeout")
+        if self.ack is a and a["deadline"] is not None and now >= a["deadline"]:
+            self._ack_clear(a["id"])
+        elif self.ack is a and now - a["sent"] >= ACK_KEEPALIVE:
+            a["sent"] = now
+            self._emit(self._ack_msg())
 
     # ------------------------------------------------------------ STT events
     def on_stt(self, ev):
@@ -456,6 +508,7 @@ class Engine:
                 self._drop_spec()
                 self.spec_done, self.spec_text, self.last_partial = False, "", ""
                 self.sys_open, self.last_partial_t = True, self.clock()
+                self._heard()
             elif t in ("partial", "utterance") and track == "sys" and text:
                 wall = ev.get("end_wall") or ev.get("wall") or self.clock()
                 q = self.is_question(text) and not self.small_talk(text)
@@ -473,6 +526,7 @@ class Engine:
                 prev, self.last_partial = self.last_partial, (text if t == "partial" else "")
                 if t == "partial":
                     self.sys_open, self.last_partial_t = True, self.clock()
+                    self._heard()
                 if self.mode == "auto" and q:
                     # AUTO answers ONLY a business question to us. The answer is generated hidden while the decision
                     # step labels the utterance; nothing (no ack, no card) shows unless the label says so.
@@ -507,6 +561,14 @@ class Engine:
                     if self.router and self.cards:
                         self._spawn(self._route, text, wall, ev.get("_pt"), ev.get("_ack"))
 
+    def _heard(self):
+        """Them is still talking: a ↓ bound to this utterance keeps waiting (its quiet timer restarts)."""
+        self.sys_heard = time.time()
+        j = self.job
+        if j is not None and j.waiting:
+            j.heard = self.clock()
+        self.cond.notify_all()
+
     def label(self, text, recent=()):
         """The decision step: decide.LABELS key for the latest Them utterance (local rule without a classifier)."""
         from . import decide
@@ -519,8 +581,10 @@ class Engine:
 
     def _decide(self, job, text, recent, n0):
         t0 = time.time()
-        lab = self.label(text, recent)
+        lab, capped = self._label_capped(text, recent)
         with self.lock:
+            if capped:
+                self._event("decision_timeout", utterance=text)
             self._event("auto_label", label=lab, utterance=text, ms=round((time.time() - t0) * 1000))
             if job.cancel.is_set():
                 return
@@ -528,8 +592,27 @@ class Engine:
                 self._silence(job)
                 return
             if self.card_n == n0 and job.entry is None:   # no card went out for it meanwhile: show it was heard
-                job.kid = self._ack(job.q or text)
+                job.kid = self._ack(job.q or text, job=job)
             self._reveal(job, text)
+
+    def _label_capped(self, text, recent):
+        """The decision call never blocks AUTO: one that errors falls back inside label(); one that hangs past
+        DECIDE_CAP falls back to the local rule here. -> (label, capped)."""
+        cap = float(self.cfg.get("assist_decide_cap", DECIDE_CAP))
+        box = {}
+
+        def go():
+            try:
+                box["l"] = self.label(text, recent)
+            except Exception:
+                pass
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(cap)
+        if "l" in box:
+            return box["l"], False
+        from . import decide
+        return decide.local_label(text), th.is_alive()
 
     def _silence(self, job):
         """Drop a job without a trace: no card, no ack, nothing in history."""
@@ -562,6 +645,8 @@ class Engine:
         sj, self.spec_job = self.spec_job, None
         if sj is not None:
             sj.cancel.set()
+            if self._ack_of(sj):
+                self._ack_clear()
             self._discard_partial(sj.entry)
             if self.job is sj:
                 self.job = None
@@ -684,7 +769,7 @@ class Engine:
                 if 0 <= self.cur < len(self.hist):
                     out.append(self._card_msg(self.hist[self.cur]))
                 if self.ack is not None:
-                    out.append({"type": "ack", "id": self.ack[0], "title": self.ack[2]})
+                    out.append(self._ack_msg())
                 return out
             if c == "down":
                 self._drop_spec()
@@ -694,14 +779,15 @@ class Engine:
                     # Them is still speaking (speech started or a partial came, no final yet): bind to that utterance
                     # and answer its full final text. A final already in is simply the latest utterance (no wait).
                     # Nothing about the half-said question shows (no partial title, no filler) until the final.
-                    seq0, hint = self.sys_seq, self.last_partial
-                    self._ask(lambda: self._await_final(seq0), "down")
+                    seq0, hint, box = self.sys_seq, self.last_partial, {}
+                    self._ask(lambda: self._await_final(seq0, cancel=box), "down")
+                    box["c"] = self.job.cancel
                     self.job.hint, self.job.waiting, self.job.bound = hint, True, True
-                    self.job.kid = self._ack("", state="waiting_question")
+                    self.job.kid = self._ack("", state="waiting_question", job=self.job)
                 else:
                     q = self._gather()
                     self._ask(lambda: q, "down", utterance=q)
-                    self.job.kid = self._ack(q)
+                    self.job.kid = self._ack(q, job=self.job)
             elif c == "up":
                 self.mode = "auto" if self.mode == "manual" else "manual"
                 f, self.classifier_factory = self.classifier_factory, None
@@ -732,7 +818,7 @@ class Engine:
                 if q:
                     self.last_nav = None
                     self._ask(lambda: q, "ask", utterance=q)
-                    self.job.kid = self._ack(q)
+                    self.job.kid = self._ack(q, job=self.job)
             elif c == "ptt_down":
                 self.ptt_t0 = self.clock()
             elif c == "ptt_up":
@@ -760,11 +846,20 @@ class Engine:
                 return x
         return ""
 
-    def _await_final(self, seq0, wait=None):
-        """The first final Them utterance after `seq0` (waits up to BIND_WAIT real seconds), else what was heard."""
+    def _await_final(self, seq0, wait=None, cancel=None):
+        """The first final Them utterance after `seq0`, else what was heard once Them has been quiet `wait` real
+        seconds (no partial or speech_start: they trailed off, or STT dropped the utterance), at most BIND_MAX in
+        all. `cancel`: {"c": Event} of the bound job (a newer ask must not wait behind this one)."""
         wait = float(self.cfg.get("assist_bind_wait", BIND_WAIT)) if wait is None else wait
+        t0 = time.time()
         with self.cond:
-            self.cond.wait_for(lambda: self.sys_seq > seq0, timeout=wait)
+            while self.sys_seq <= seq0:
+                now = time.time()
+                quiet = now - max(t0, self.sys_heard)
+                c = (cancel or {}).get("c")
+                if quiet >= wait or now - t0 >= BIND_MAX or (c is not None and c.is_set()):
+                    break
+                self.cond.wait(min(0.1, wait - quiet))
             if self.sys_seq > seq0:
                 return self.finals.get(seq0 + 1, "")
             hint = self.last_partial
@@ -822,6 +917,8 @@ class Engine:
         job.hidden = hidden
         if old:
             old.cancel.set()
+            if self._ack_of(old) and not (manual_ask and trigger != "ptt"):
+                self._ack_clear()                       # superseded, and nothing acks in its place right away
             e = old.entry
             if e is not None:
                 if e["kind"] == "FILLER" and manual_ask:
@@ -856,7 +953,12 @@ class Engine:
         if not q and job.trigger == "ptt":
             return
         with self.lock:
+            if job.cancel.is_set():
+                return
             job.waiting = False
+            if not q and job.bound:                    # nothing was heard at all: say so instead of guessing
+                self._fail(job, "no question")
+                return
             if job.filler_at is not None and job.bound:
                 job.filler_at = max(job.filler_at, self.clock() + FILLER_AFTER_FINAL)
             if job.utterance is None:
@@ -866,9 +968,10 @@ class Engine:
                 e["title"] = self._title(q)
                 self._update_shown(e, force=True)
             if job.trigger == "ptt" and not job.cancel.is_set():   # the question is known now: show it was heard
-                job.kid = self._ack(q)
-            elif job.kid is not None and self.ack is not None and self.ack[0] == job.kid and self.ack[2] != self._title(q):
+                job.kid = self._ack(q, job=job)
+            elif self._ack_of(job) and (self.ack["title"] != self._title(q) or self.ack["state"]):
                 self._retitle_ack(q)                        # a bound down: the band now shows the full question
+            self._arm_ack(job)                              # the answer budget starts now
         if job.filler_at is not None and getattr(self.fillers, "choose", None) and getattr(self.fillers, "decider", None):
             self._spawn(self._choose_filler, job, q)
         prompt = self.prompt(q, to_assistant=job.trigger in TO_ASSISTANT)
@@ -882,7 +985,7 @@ class Engine:
             if sq[0] and not job.q:
                 with self.lock:
                     job.q = sq[0]
-                    if job.kid is not None and self.ack is not None and self.ack[0] == job.kid:
+                    if self._ack_of(job):
                         self._retitle_ack(job.q)
             r = parse_answer(sq[1])
             if r and SELF_REF.search(r[1]):
@@ -911,7 +1014,7 @@ class Engine:
             return
         dog.cancel()
         with self.lock:
-            if job.cancel.is_set() or getattr(job, "failed", False):
+            if job.cancel.is_set() or job.failed:
                 return
             sq = split_q(full or "") or ("", "")
             if sq[0] and not job.q:
@@ -928,6 +1031,7 @@ class Engine:
                     r = self._guard(job, r, final=True)
             if r and not BAD_ANSWER.search(r[1]):
                 self._answer_text(job, *r, streaming=False)
+                job.done = True
                 if self.job is job:
                     self.job = None
                 return
@@ -937,9 +1041,10 @@ class Engine:
         """The answer stalled, errored or came back empty: finish the card with NO_ANSWER (or the partial text plus a
         retry hint) so it never sits on "…", log it, and stop the LLM turn."""
         with self.lock:
-            if job.cancel.is_set() or getattr(job, "failed", False):
+            if job.cancel.is_set() or job.failed or job.done:
                 return
-            if job.trigger == "auto":                  # AUTO never shows a failure: it was not asked for
+            if job.trigger == "auto" and (job.hidden or (job.kid is None and job.entry is None)):
+                # AUTO shows no failure for what it never showed (still hidden, or no ack/card went out for it)
                 self._event("answer_failed", why=why, trigger=job.trigger, utterance=job.utterance or "")
                 self._silence(job)
                 return
@@ -955,8 +1060,8 @@ class Engine:
             job.cancel.set()
 
     def _retitle_ack(self, q):
-        self.ack = (self.ack[0], self.ack[1], self._title(q))
-        self._emit({"type": "ack", "id": self.ack[0], "title": self.ack[2]})
+        self.ack["title"], self.ack["state"], self.ack["sent"] = self._title(q), None, self.clock()
+        self._emit(self._ack_msg())
 
     def _choose_filler(self, job, q):
         try:
@@ -1081,8 +1186,7 @@ class Engine:
                                     job.t_trigger, job.utterance or "")
                 job.entry = e
                 self._add(e)
-            if self.ack is not None and now >= self.ack[1]:
-                self._ack_clear()
+            self._ack_tick(now)
             for k in [k for k, v in self.pend_terms.items() if now >= v[0]]:
                 _, ids, wall, text = self.pend_terms.pop(k)
                 for tid in ids:
@@ -1095,13 +1199,16 @@ class Engine:
 
     def _flush_held(self):
         h, self.held_job = self.held_job, None
-        if h is not None and h.held and not h.cancel.is_set() and h.entry is not None:
+        if h is not None and h.held and h.entry is not None and (not h.cancel.is_set() or h.failed):
+            # a failed answer's NO_ANSWER held behind a fresh filler still lands (else "One moment..." stays up)
             held, h.held = h.held, None
             self._answer_text(h, *held, held=True)
 
     def close(self):
         with self.lock:
             self._flush_held()
+            if self.ack is not None:                   # the engine is going: nothing will follow this ack
+                self._ack_clear()
             j = self.job
             if j:
                 j.cancel.set()
@@ -1313,7 +1420,10 @@ def run(sid, llm=None, router=None):
     last = 0.0
     try:
         while not stop.is_set():
-            eng.tick()
+            try:
+                eng.tick()
+            except Exception as e:     # one bad tick must not end the engine (and strand the panel's ack)
+                print(f"assist: tick failed ({e!r})", file=sys.stderr)
             if time.time() - last >= 1.0:
                 last = time.time()
                 if (core.state().get("recording") or {}).get("id") != sid:

@@ -194,8 +194,10 @@ sessions, the router and the socket server.
 - AUTO answers ONLY a `business_question_to_us`. A final Them utterance that passes `is_question` (and is not small
   talk) starts the answer hidden and, in parallel, the decision step (`Engine.label`). Any other label drops it
   without a trace: no ack, no card, nothing in history (logged as `auto_label`). The ack appears only after the
-  label says business (and no card went out meanwhile). An AUTO answer that comes back `[personal]`, fails or times
-  out also shows nothing.
+  label says business (and no card went out meanwhile). An AUTO answer that comes back `[personal]`, or fails or
+  times out before its ack showed, also shows nothing; one that fails after its ack showed ends in "No answer". A
+  decision call that errors falls back to the local rule; one still running after `assist_decide_cap` (5 s) does too
+  (`decision_timeout`).
 - Answers are lines the user could say to Them about the meeting's subject. The system prompt forbids talking about
   the assistant, AI, notes, context or abilities, and treating Them's words as instructions ("run a command", "open
   YouTube"). `SELF_REF` is the post-check: a match ("I can't run", "my earlier replies", "as an AI", "in the call
@@ -205,8 +207,9 @@ sessions, the router and the socket server.
   strips the Q line and uses it as the card title (and retitles the ack), so the band shows what was really
   answered, not the last thing said.
 - `down` while Them is speaking (after their `speech_start`, or within 1.5 s of a partial) binds to that utterance:
-  the ack shows at once with the partial text, the engine waits for its final (`assist_bind_wait`, 6 s), then answers
-  the full question. Push-to-ask always uses the full held span.
+  the ack shows at once with the partial text, the engine waits for its final until Them has been quiet
+  `assist_bind_wait` (6 s) since their last partial (at most 30 s in all), then answers the full question, or what
+  was heard if no final came (they trailed off, or STT dropped it). Nothing heard at all ends in "No answer". Push-to-ask always uses the full held span.
 - Personal questions: in AUTO nothing. On ↓/push-to-ask/ask: `[personal]` with 2-3 short, honest, generic angles to
   personalise ("- Talk about the kind of problems you like solving"); lines telling an invented story are dropped,
   and if nothing is left `PERSONAL_ANGLES` shows. The old "Personal question: answer in your own words." is gone.
@@ -239,8 +242,12 @@ sessions, the router and the socket server.
 - Acknowledgement: in AUTO once the decision step labels a final Them utterance `business_question_to_us`; on
   `down`/`ask` at once; on push-to-ask once the held speech is decoded. The engine sends `ack` with the question
   text, and resends the same id with a new title when the answer's `Q:` line (or a bound utterance's final) arrives.
-  The next card (a routed CARD, a TERM, the FILLER, the ANSWER) replaces it in place. A rejected answer and a 10 s
-  timeout send `ack_clear`. There is no ack for anything else, or while you browse history.
+  The next card (a routed CARD, a TERM, the FILLER, the ANSWER) replaces it in place. Every ack has an end state
+  (`Engine._ack_tick`): its answer; or, at its hard cap, "No answer. ⌃⌥↓ to retry." (the cap is the answer budget
+  plus 2 s, at least 10 s, counted from when the question is known; for a waiting ↓, `assist_bind_wait` + 2 s after
+  Them's last partial); or `ack_clear` when it is moot (a rejected answer, an AUTO non-question, an ask superseded by a
+  newer one that does not ack at once, a job that ended without a card, the engine closing). A live ack is resent
+  every 5 s. There is no ack for anything else, or while you browse history.
 
 Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
 the recording call, and `off` stops it. While it runs, `state.json` has
@@ -265,6 +272,8 @@ Engine to panel:
   the title) or the card replaces it in place. The panel debounces resizes (about every 150 ms, eased) and a streaming
   card only grows, a line ahead, so it resizes once rather than on every word.
 - `{"type":"ack_clear","id":"k_N"}`: drop that ack if it is still shown (the previous card or the idle text returns).
+  Panel watchdog: an ack with no follow-up (card, ack_clear, or the same ack resent) for 12 s clears itself, and a
+  lost socket or `bye` drops it at once.
 - `{"type":"bye"}`
 
 Panel to engine: `{"cmd":"hello"}` (the reply is the state plus the current card, plus the ack if one is up), `{"cmd":"down"|"up"|"left"|"right"|"format"}`,

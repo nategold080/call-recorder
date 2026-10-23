@@ -226,7 +226,8 @@ def test_auto_reasks_when_final_differs():
     partial(eng, clk, "What is?")
     utt(eng, clk, "What is the price of the enterprise plan with all of the add ons?")
     eng.join()
-    assert len(eng.llm.prompts) == 2 and "enterprise plan" in eng.llm.prompts[-1]
+    # the speculative ask may be dropped before it reaches the LLM (cancelled while its question resolved)
+    assert len(eng.llm.prompts) in (1, 2) and "enterprise plan" in eng.llm.prompts[-1]
     ans = [h for h in eng.hist if h["kind"] == "ANSWER"]
     assert len(ans) == 1 and ans[0]["title"].startswith("What is the price")   # one ANSWER card per utterance
 
@@ -567,8 +568,8 @@ def test_ack_auto_mode_kept_until_answer_and_times_out():
     eng2.on_cmd({"cmd": "up"})
     utt(eng2, clk2, "Can you send the deck?")
     assert until(lambda: eng2.ack is not None)
-    clk2.adv(E.ACK_TIMEOUT + 0.1); eng2.tick()
-    assert out2[-1]["type"] == "ack_clear"
+    clk2.adv(E.ACK_TIMEOUT + 0.1); eng2.tick()              # acked (a real question) but no answer: say so
+    assert cards(out2)[-1]["text"] == E.NO_ANSWER and eng2.ack is None
     eng2.llm.gate.set(); eng2.join()
 
 
