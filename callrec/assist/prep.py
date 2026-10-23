@@ -328,6 +328,49 @@ def pull(sid_or_target=None):
     return done
 
 
+# ---------------------------------------------------------------- call context (live assist session preload)
+NEUTRAL_CONTEXT = "A business call; help the user answer the other party's questions about the work."
+CONTEXT_CHARS = 5000        # ~1.4K tokens at 3.5 chars/token
+
+
+def call_context(m, cards=(), terms=(), max_chars=CONTEXT_CHARS, integration=None):
+    """What the meeting is about, for the answer and decision sessions. Priority: the calendar event (title,
+    description), the matched integration's `context` command (our team, offer, the company), the prep cards and
+    terms; otherwise NEUTRAL_CONTEXT. -> str of at most `max_chars`."""
+    m = m or {}
+    parts = []
+    ev = m.get("event") or {}
+    if ev.get("title"):
+        desc = (ev.get("description") or "").strip()
+        parts.append(f"Meeting: {ev['title']}" + (f"\nDescription: {desc[:1200]}" if desc else ""))
+    who = m.get("label") or (m.get("key") if m.get("key") not in core.PERSONAL else "")
+    if who:
+        parts.append(f"Other party: {who}")
+    i = integration
+    if i is None and m.get("integration"):
+        try:
+            i = integrations.by_name(m["integration"])
+        except Exception:
+            i = None
+    if i:
+        try:
+            txt = (i.context(_payload(m, m.get("key") if m.get("key") not in core.PERSONAL else None)) or "").strip()
+        except Exception:
+            txt = ""
+        if txt:
+            parts.append(f"Our side ({getattr(i, 'name', 'project')}):\n{txt[:1500]}")
+    qa = [f"Q: {c.get('q')}\nA: {c.get('a')}" for c in cards if c.get("a")]
+    if qa:
+        parts.append("Prepared cards:\n" + "\n".join(qa))
+    ts = [f"- {t.get('q')}: {t.get('a')}" if t.get("a") else f"- {t.get('q')}" for t in terms]
+    if ts:
+        parts.append("Terms:\n" + "\n".join(ts))
+    if not [p for p in parts if not p.startswith("Other party")]:
+        parts.insert(0, NEUTRAL_CONTEXT)
+    out = "\n\n".join(parts)
+    return out if len(out) <= max_chars else out[:max_chars - 1].rsplit("\n", 1)[0] + "\n…"
+
+
 # ---------------------------------------------------------------- whisper
 PROMPT_LEAD = "We talked about "
 

@@ -100,6 +100,15 @@ def utt(eng, clk, text, track="sys"):
     eng.on_stt({"type": "utterance", "track": track, "text": text, "t0": 0, "t1": 1, "wall": clk(), "end_wall": clk()})
 
 
+def until(fn, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.005)
+    return False
+
+
 def cards(out):
     return [m for m in out if m["type"] == "card"]
 
@@ -300,14 +309,14 @@ def test_history_positions_and_browsing():
     for i in range(3):
         eng.on_stt({"type": "utterance", "track": "sys", "text": "ARR" + " x" * i, "wall": clk(), "end_wall": clk()})
         eng.join()
-        clk.adv(61)                                     # past the de-dup window
+        clk.adv(E.TERM_DEDUP + 1)                                   # past the de-dup window
     assert [(c["pos"], c["total"]) for c in cards(out)] == [(1, 1), (2, 2), (3, 3)]
     eng.on_cmd({"cmd": "left"})
     assert (cards(out)[-1]["pos"], cards(out)[-1]["total"]) == (2, 3) and states(out)[-1]["pos"] == 2
     n = len(cards(out))
     eng.on_stt({"type": "utterance", "track": "sys", "text": "ARR again", "wall": clk(), "end_wall": clk()})
     eng.join()
-    clk.adv(61)
+    clk.adv(E.TERM_DEDUP + 1)
     assert len(cards(out)) == n and states(out)[-1]["total"] == 4 and states(out)[-1]["pos"] == 2   # no jump
     clk.adv(10)
     eng.on_stt({"type": "utterance", "track": "sys", "text": "ARR yet again", "wall": clk(), "end_wall": clk()})
@@ -335,11 +344,11 @@ def test_dedup_card_60s_card_beats_term():
     clk.adv(31)
     utt(eng, clk, "ARR and the price?")
     eng.join()
-    assert len(cards(out)) == 2 and len(eng.hist) == 4
+    assert len(cards(out)) == 2 and len(eng.hist) == 3              # the CARD again; the TERM only once per call
     r = eng.log.cards[0]
     assert r["trigger"] == "route" and r["t_trigger"] == 1000.0
-    clk.adv(61)
-    utt(eng, clk, "ARR is great")                                   # no card: the TERM shows
+    clk.adv(E.TERM_DEDUP)
+    utt(eng, clk, "ARR is great")                                   # 15 min later, no card: the TERM shows
     eng.join()
     assert cards(out)[-1]["kind"] == "TERM" and cards(out)[-1]["title"] == "ARR"
 
@@ -503,8 +512,12 @@ def test_ebitda_statement_shows_term():
     utt(eng, clk, "synthetic test line")              # within 60 s: no repeat
     eng.join(); clk.adv(2); eng.tick()
     assert len([c for c in cards(out) if c["kind"] == "TERM"]) == 1
-    clk.adv(61)
-    utt(eng, clk, "Don't see an EBITDA box.")               # after 60 s: shows again
+    clk.adv(300)
+    utt(eng, clk, "synthetic test line")   # call 033329: re-shown at 07:35, never again
+    eng.join(); clk.adv(2); eng.tick()
+    assert len([c for c in cards(out) if c["kind"] == "TERM"]) == 1
+    clk.adv(E.TERM_DEDUP)
+    utt(eng, clk, "Don't see an EBITDA box.")               # after 15 min: shows again
     eng.join(); clk.adv(2); eng.tick()
     assert len([c for c in cards(out) if c["kind"] == "TERM"]) == 2
 
@@ -545,6 +558,7 @@ def test_ack_auto_mode_kept_until_answer_and_times_out():
     eng, clk, out = mk(llm=llm)
     eng.on_cmd({"cmd": "up"})
     utt(eng, clk, "Can you send the deck?")                  # router NONE but AUTO answers: the ack stays
+    assert until(lambda: eng.ack is not None)               # after the decision step says business question
     clk.adv(0.5); eng.tick()
     assert [m["type"] for m in out if m["type"].startswith("ack")] == ["ack"] and eng.ack is not None
     llm.gate.set(); eng.join(); clk.adv(1); eng.tick()
@@ -552,6 +566,7 @@ def test_ack_auto_mode_kept_until_answer_and_times_out():
     eng2, clk2, out2 = mk(llm=FakeLLM(gated=True))
     eng2.on_cmd({"cmd": "up"})
     utt(eng2, clk2, "Can you send the deck?")
+    assert until(lambda: eng2.ack is not None)
     clk2.adv(E.ACK_TIMEOUT + 0.1); eng2.tick()
     assert out2[-1]["type"] == "ack_clear"
     eng2.llm.gate.set(); eng2.join()
@@ -561,15 +576,17 @@ def test_personal_question_never_invents_biography():
     story = ("[general] synthetic test line "
              "see what was inside.")
     eng, clk, out = mk(llm=FakeLLM(story))
-    eng.on_cmd({"cmd": "up"})
     utt(eng, clk, "synthetic test line")
+    eng.on_cmd({"cmd": "down"})                                # asked for: generic angles, never the invented story
     eng.join(); clk.adv(1); eng.tick()
     shown = [c["text"] for c in cards(out) if c["kind"] == "ANSWER"]
-    assert shown and all("kid who" not in t for t in shown) and shown[-1] == E.PERSONAL
+    assert shown and all("kid who" not in t for t in shown) and shown[-1] == E.PERSONAL_ANGLES
+    assert "Personal question" not in " ".join(shown)
     assert "Never invent biography" in E.ANSWER_SYSTEM and "[personal]" in E.ANSWER_SYSTEM
     tagged = "[personal]\n- synthetic test line\n- synthetic test line\n- Ask what drew them in\n- x"
     assert E.vet_answer(*E.parse_answer(tagged), final=True) == (
-        "personal", E.PERSONAL + "\n- synthetic test line\n- Ask what drew them in")
+        "personal", "- synthetic test line\n- Ask what drew them in\n- x")
+    assert E.vet_answer("personal", "- synthetic test line", True) == ("personal", E.PERSONAL_ANGLES)
     assert E.vet_answer("our docs", "synthetic test line", True)[1].startswith("We quote")
     assert E.vet_answer("general knowledge", "It depends on scope; I'd want to see the brief first.", True)[0] == "general knowledge"
     assert E.vet_answer("general knowledge", "I was", False) is None      # held until it can be checked
@@ -594,9 +611,12 @@ def test_transcript_small_talk_auto_no_ack_no_answer():
         utt(eng, clk, t)
         eng.join()
     assert not llm.prompts and not cards(out) and not [m for m in out if m["type"].startswith("ack")]
-    utt(eng, clk, "What got you into this line of work?")     # a real personal question still gets the prompt
+    utt(eng, clk, "What got you into this line of work?")     # personal: AUTO shows nothing (no ack, no card)
     eng.join()
-    assert len(llm.prompts) == 1 and [m for m in out if m["type"] == "ack"]
+    assert not cards(out) and not [m for m in out if m["type"].startswith("ack")]
+    utt(eng, clk, "How long would the integration take?")     # a business question to us: ack, then the answer
+    eng.join()
+    assert [m for m in out if m["type"] == "ack"] and cards(out)[-1]["kind"] == "ANSWER"
 
 
 def test_manual_route_no_ack_ptt_ack():
@@ -655,6 +675,182 @@ def test_filler_not_left_in_history_when_superseded():
     utt(eng, clk, "What is the plan for next quarter?")
     eng.llm.gate.set(); eng.join()
     assert all(h["kind"] != "FILLER" for h in eng.hist)
+
+
+# ---------------------------------------------------------------- call 2026-01-01-120002 (third live test)
+class Labels:
+    """A fake decision step: utterance -> label (default: the local rule)."""
+    def __init__(self, table=None):
+        self.table, self.calls = table or {}, []
+
+    def label(self, text, recent=()):
+        from callrec.assist import decide
+        self.calls.append(text)
+        return self.table.get(text) or decide.local_label(text)
+
+
+def mk_live(llm=None, classifier=None, **kw):
+    """Engine with the real question rule (as in the live call)."""
+    eng, clk, out = mk(llm=llm, classifier=classifier, **kw)
+    eng._isq = None
+    return eng, clk, out
+
+
+def shown(out):
+    return [m for m in out if m["type"] in ("card", "ack")]
+
+
+def test_033329_auto_ignores_statements_meta_and_commands():
+    llm = FakeLLM("Q: What?\n[general] synthetic test line")
+    eng, clk, out = mk_live(llm=llm)
+    eng.on_cmd({"cmd": "up"}); out.clear()
+    for t in ("Which is kind of unacceptable.", "What? Oh my god.", "synthetic test line",
+              "synthetic test line", "synthetic test line",
+              "synthetic test line", "synthetic test line"):
+        eng.on_stt({"type": "speech_start", "track": "sys", "t": 0, "wall": clk()})
+        utt(eng, clk, t); eng.join(); clk.adv(2); eng.tick()
+    assert not shown(out) and not eng.hist, shown(out)
+    from callrec.assist import decide
+    for t, want in (("Which is kind of unacceptable.", "statement_or_reaction"), ("What? Oh my god.", "statement_or_reaction"),
+                    ("synthetic test line", "instruction_or_meta"),
+                    ("synthetic test line", "instruction_or_meta"),
+                    ("synthetic test line", "personal_question"),
+                    ("synthetic test line", "personal_question"),
+                    ("synthetic test line", "business_question_to_us"), ("What's EBITDA?", "business_question_to_us")):
+        assert decide.local_label(t) == want, (t, decide.local_label(t))
+
+
+def test_033329_decision_gates_auto_even_when_rules_say_question():
+    lab = Labels({"synthetic test line": "instruction_or_meta",
+                  "synthetic test line": "business_question_to_us"})
+    llm = FakeLLM("Q: synthetic test line\n[docs] synthetic test line")
+    eng, clk, out = mk_live(llm=llm, classifier=lab)
+    eng.on_cmd({"cmd": "up"}); out.clear()
+    utt(eng, clk, "synthetic test line"); eng.join(); clk.adv(1); eng.tick()
+    assert not shown(out) and lab.calls == ["synthetic test line"]
+    utt(eng, clk, "synthetic test line"); eng.join(); clk.adv(1); eng.tick()
+    kinds = [m["type"] for m in shown(out)]
+    assert kinds[0] == "ack" and cards(out)[-1]["kind"] == "ANSWER" and cards(out)[-1]["text"].startswith("We quote")
+    assert ("auto_label", {"label": "instruction_or_meta", "utterance": "synthetic test line",
+                           "ms": eng.log.events[-2][1]["ms"]}) in eng.log.events
+
+
+def test_033329_self_reference_never_shown():
+    for reply in ("[general] synthetic test line",
+                  "Q: What?\n[general] synthetic test line",
+                  "[general] synthetic test line",
+                  "[general] synthetic test line",
+                  "[general] synthetic test line"):
+        eng, clk, out = mk_live(llm=FakeLLM(reply), classifier=Labels({"Is it doing it?": "business_question_to_us"}))
+        eng.on_cmd({"cmd": "up"}); out.clear()
+        utt(eng, clk, "Is it doing it?"); eng.join(); clk.adv(1); eng.tick()
+        assert not cards(out) and not eng.hist, (reply, cards(out))
+        eng.on_cmd({"cmd": "up"}); out.clear()
+        eng.on_cmd({"cmd": "down"}); eng.join(); clk.adv(2); eng.tick()      # asked for: still nothing, ack cleared
+        assert not cards(out) and eng.ack is None and ("answer_rejected" in [e[0] for e in eng.log.events]), reply
+    assert not E.SELF_REF.search("synthetic test line")
+    assert not E.SELF_REF.search("synthetic test line")
+
+
+def test_033329_personal_question_silent_in_auto_helpful_on_down():
+    angles = ("Q: synthetic test line\n[personal]\n- synthetic test line\n"
+              "- synthetic test line\n- synthetic test line")
+    lab = Labels({"synthetic test line": "personal_question"})
+    eng, clk, out = mk_live(llm=FakeLLM(angles), classifier=lab)
+    eng.on_cmd({"cmd": "up"}); out.clear()
+    utt(eng, clk, "synthetic test line"); eng.join(); clk.adv(2); eng.tick()
+    assert not shown(out) and not eng.hist                                # no dots, no card, no "Personal question"
+    eng.on_cmd({"cmd": "up"}); out.clear()
+    eng.on_cmd({"cmd": "down"}); eng.join(); clk.adv(1); eng.tick()
+    c = cards(out)[-1]
+    assert c["kind"] == "ANSWER" and c["source"] == "personal" and c["text"].count("- ") == 3
+    assert "own words" not in c["text"] and c["title"] == "synthetic test line"
+    eng2, clk2, out2 = mk_live(llm=FakeLLM("[personal] synthetic test line"))
+    utt(eng2, clk2, "synthetic test line")
+    eng2.on_cmd({"cmd": "down"}); eng2.join(); clk2.adv(1); eng2.tick()
+    assert cards(out2)[-1]["text"] == E.PERSONAL_ANGLES                 # invented story -> honest generic angles
+    eng3, clk3, out3 = mk_live(llm=FakeLLM(angles))                       # model says [personal] in AUTO: silence
+    eng3.on_cmd({"cmd": "up"}); out3.clear()
+    utt(eng3, clk3, "synthetic test line"); eng3.join(); clk3.adv(1); eng3.tick()
+    assert not cards(out3)
+
+
+def test_033329_down_mid_sentence_binds_to_full_question():
+    llm = FakeLLM("Q: synthetic test line\n[personal]\n- synthetic test line")
+    eng, clk, out = mk_live(llm=llm)
+    eng.on_stt({"type": "speech_start", "track": "sys", "t": 0, "wall": clk()})
+    partial(eng, clk, "How about?")
+    eng.stt.p = "How about?"
+    clk.adv(0.5)
+    eng.on_cmd({"cmd": "down"})
+    assert out[-1]["type"] == "ack" and out[-1]["title"] == "How about?"   # dots at once
+    time.sleep(0.1)
+    assert not llm.prompts                                                  # waiting for the final text
+    full = "synthetic test line"
+    clk.adv(2)
+    utt(eng, clk, full)
+    eng.join(); clk.adv(1); eng.tick()
+    assert llm.prompts and llm.prompts[-1].endswith("Question to answer: " + full)
+    assert [m["title"] for m in out if m["type"] == "ack"][-1] in (full, "synthetic test line")
+    assert cards(out)[-1]["title"] == "synthetic test line"
+    # no final within the wait: answer what was heard
+    eng2, clk2, out2 = mk_live(llm=FakeLLM("[general] Two weeks."), config={"assist_bind_wait": 0.2})
+    eng2.on_stt({"type": "speech_start", "track": "sys", "t": 0, "wall": clk2()})
+    partial(eng2, clk2, "How long would the")
+    eng2.stt.p = "How long would the integration"
+    eng2.on_cmd({"cmd": "down"}); eng2.join()
+    assert eng2.llm.prompts[-1].endswith("Question to answer: How long would the integration")
+    # Them finished > 1.5 s ago: the last final, no wait
+    eng3, clk3, out3 = mk_live()
+    utt(eng3, clk3, "synthetic test line"); clk3.adv(3)
+    eng3.on_cmd({"cmd": "down"}); eng3.join()
+    assert eng3.llm.prompts[-1].endswith("Question to answer: synthetic test line")
+
+
+def test_033329_card_title_is_the_question_answered():
+    llm = FakeLLM("Q: synthetic test line\n[docs] synthetic test line")
+    eng, clk, out = mk_live(llm=llm)
+    utt(eng, clk, "synthetic test line"); clk.adv(10)
+    utt(eng, clk, "synthetic test line")
+    clk.adv(3)
+    eng.on_cmd({"cmd": "down"}); eng.join(); clk.adv(1); eng.tick()
+    a = cards(out)[-1]
+    assert a["kind"] == "ANSWER" and a["title"] == "synthetic test line" and "Q:" not in a["text"]
+    assert [m["title"] for m in out if m["type"] == "ack"][-1] == "synthetic test line"
+    assert eng.log.cards[-1]["title"] == "synthetic test line"
+    assert E.split_q("Q: How mu") is None and E.split_q("Q") is None and E.split_q("Quarterly, yes")[0] == ""
+    assert "First line: 'Q: '" in eng.prompt("x") and "Q: " in E.ANSWER_SYSTEM
+
+
+def test_033329_meeting_context_preloaded():
+    from callrec.assist import prep
+    class Integ:
+        name = "fractional-ops"
+        def context(self, payload):
+            return "We are fractional-ops: AI automation for small firms. Offer: a fixed-price pilot."
+    m = {"event": {"title": "Acme x fractional-ops: scope call", "description": "Agenda: scope, EBITDA pack, price"},
+         "label": "Acme", "key": "acme.com"}
+    ctx = prep.call_context(m, CARDS, TERMS, integration=Integ())
+    assert ctx.index("Meeting: Acme x fractional-ops") < ctx.index("fixed-price pilot") < ctx.index("Prepared cards")
+    assert "Agenda: scope" in ctx and "ARR" in ctx and len(ctx) <= prep.CONTEXT_CHARS
+    assert prep.call_context({}) == prep.NEUTRAL_CONTEXT
+    big = prep.call_context(m, [{"q": f"Q{i}?", "a": "x" * 200} for i in range(100)], integration=Integ())
+    assert len(big) <= prep.CONTEXT_CHARS
+    assert E.build_context("sid", meta={}).endswith(prep.NEUTRAL_CONTEXT)
+
+
+def test_033329_assist_on_by_default():
+    import tempfile
+    from callrec import core
+    old = os.environ.get("CALLREC_CONFIG")
+    os.environ["CALLREC_CONFIG"] = os.path.join(tempfile.mkdtemp(), "config.json")    # a new install: no config yet
+    try:
+        assert core.cfg()["assist_default"] is True
+    finally:
+        if old is None:
+            os.environ.pop("CALLREC_CONFIG")
+        else:
+            os.environ["CALLREC_CONFIG"] = old
 
 
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py

@@ -14,6 +14,7 @@
   callrec selftest                        5-second check: plays a phrase through the speakers and records it
   callrec menubar [--off]                 Nate's Call Recorder in the menu bar, starts at login
   callrec config [--model M] [--name N]  write the config / move data from the fractional-ops layout
+  callrec keys set openai|openrouter|typesafe [KEY] | list     decision-model keys for live assist (keys.env, 600)
 
 <target> is "personal", "<project>:<key>" (e.g. fractional-ops:acme.com) or a domain, email or company name that a
 registered project knows. <call> is an id from `list`, or "latest". A call that matches no project stays personal:
@@ -903,6 +904,9 @@ def main(argv=None):
         return prep.main(a)
     if cmd == "install-mic":  # push-to-ask virtual mic; needs sudo, so the user runs it (docs/LIVE_ASSIST.md)
         return subprocess.call(["bash", os.path.join(core.REPO, "native", "vmic", "install.sh"), *a])
+    if cmd == "keys":      # decision-model API keys: keys set openrouter|typesafe|openai [KEY] | list
+        from .assist import decide
+        return decide.keys_main(a)
     if cmd == "assist":    # live assist engine: run | on | off | status
         from .assist import engine
         return engine.main(a)

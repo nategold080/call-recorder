@@ -11,7 +11,8 @@ This file is the contract between the modules. Change it before you change an in
 | `callrec/assist/prep.py` | Card/term store, scopes, import, `callrec prep ...` CLI, integration `prep` pull, definition generation, `whisper_prompt()` |
 | `callrec/assist/stt.py` | whisper-server lifecycle, tailing the growing WAVs, Silero VAD endpointing, partial and final utterances |
 | `callrec/assist/llm.py` | Warm `claude -p` stream-json sessions (`ClaudeSession`), recycling, the `FakeLLM` for tests |
-| `callrec/assist/route.py` | `Router` interface, `HaikuRouter`, `TermSpotter`, `is_question()`, `Fillers` |
+| `callrec/assist/route.py` | `Router` interface, `HaikuRouter`, `DecisionRouter`, `TermSpotter`, `is_question()`, `Fillers` |
+| `callrec/assist/decide.py` | Decision layer (`decide()` over OpenAI Decisions / Jev / haiku), utterance labels, `callrec keys` |
 | `callrec/assist/engine.py` | The state machine (keys, AUTO/MANUAL, history, filler rule), the panel socket server, `callrec assist ...` CLI, starting the engine from `cli.start`/`cli.resume` |
 | `callrec/assist/log.py` | `assist.jsonl` writer and `render_md()` for the transcript's Assist section |
 | `callrec/assist/web.py` | `callrec prep ui`: local HTTP server for the library's Prep page |
@@ -27,7 +28,10 @@ exits non-zero on failure. All imports are lazy so `callrec` without assist stil
 
 | key | default | meaning |
 |---|---|---|
-| `assist_default` | `false` | Live assist on for every new recording |
+| `assist_default` | `true` | Live assist on for every new recording ("Live Assist by default"; `core.DEFAULTS`) |
+| `assist_decider` | `"auto"` | `"auto"` (OpenAI Decisions if `OPENAI_API_KEY`, else Jev via OpenRouter/TypeSafe, else haiku), `"openai_decisions"`, `"jev"`, `"haiku"` |
+| `assist_decision_timeout` | `2.0` | Seconds before an HTTP decision gives up (labels then use the local rule; routing is NONE) |
+| `assist_bind_wait` | `6.0` | Seconds ↓ pressed while Them is speaking waits for that utterance's final text |
 | `assist_bare_arrows` | `false` | Capture plain arrow keys while a call is recording and assist is on |
 | `assist_format` | `"sentences"` | `"sentences"` or `"bullets"` for generated answers |
 | `assist_filler` | `true` | Filler phrase in MANUAL (↓) mode only |
@@ -109,6 +113,33 @@ shuts it down.
 `FakeLLM(script: dict|callable, ttft=0.0, tps=0.0)` has the same interface and is used by every unit test and the
 mocked E2E.
 
+## Decisions (`decide.py`)
+
+One interface: `decider.decide(utterance, context, options: {name: description}, instructions) ->
+Decision(choice, confidence, ms, provider)`; `choice` is an option name or None. Every call is logged to
+`assist.jsonl` as `{"event":"decision","purpose":"label"|"route"|"filler","provider","ms","choice","confidence"}`.
+- `HTTPDecider("openai")`: `POST https://api.openai.com/v1/decisions`, model `gpt-6-luna`, body
+  `{"model","input","questions":[{"type":"choice","name":"pick","instructions","choices":[{"value","description"}]}]}`,
+  reply `{"answers":[{"type":"choice","name","choice","confidence","probabilities":[{"value","probability"}]}]}`.
+- `HTTPDecider("openrouter"|"typesafe")`: Jev. `POST https://openrouter.ai/api/alpha/decisions` (model
+  `~typesafe/jev-latest`) or `https://api.typesafe.ai/v1/systemone` (model `jev-latest`), body
+  `{"model","state","questions":{"pick":{"type":"choice","instructions","criteria":{name: description}}}}`, reply
+  `{"answers":{"pick":{"type":"choice","choice","confidence","probabilities":{name: p}}}}`.
+- synthetic example
+  question shares the answer session, so it is never the answer session.
+- Keys: environment or `~/.config/call-recorder/keys.env` (mode 600, never in the repo): `callrec keys set
+  openai|openrouter|typesafe [KEY]` (no KEY: read hidden from the terminal), `callrec keys list`.
+- Uses: (a) `Classifier(decider).label(text, recent)` -> `business_question_to_us | personal_question | small_talk |
+  statement_or_reaction | instruction_or_meta | unclear` (a business label below confidence 0.5 becomes `unclear`;
+  any error falls back to `local_label`, a conservative free rule); (b) `route.DecisionRouter(cards, decider)`: card
+  ids plus `NONE`, same lexical fast path as `HaikuRouter`; (c) `Fillers(decider=...).choose(text)`: a decided filler
+  (never a question-praising one after a statement), computed off the engine lock; the rotation is the fallback.
+- synthetic example
+  synthetic example
+  synthetic example
+  synthetic example
+  `warm()` opens the connection at engine start.
+
 ## Routing (`route.py`)
 
 - `class Router: route(utterance: str) -> list[str]`: card ids, `[]` means NONE.
@@ -137,6 +168,26 @@ sessions, the router and the socket server.
   FILLER card shows. The answer replaces it in place, but if its first text arrives sooner than
   `assist_filler_hold` (0.6 s) after the filler was shown, the answer is held until the filler has been visible 0.6 s
   (simplest option: no stacked cards, no flash).
+- AUTO answers ONLY a `business_question_to_us`. A final Them utterance that passes `is_question` (and is not small
+  talk) starts the answer hidden and, in parallel, the decision step (`Engine.label`). Any other label drops it
+  without a trace: no ack, no card, nothing in history (logged as `auto_label`). The ack appears only after the
+  label says business (and no card went out meanwhile). An AUTO answer that comes back `[personal]`, fails or times
+  out also shows nothing.
+- Answers are lines the user could say to Them about the meeting's subject. The system prompt forbids talking about
+  the assistant, AI, notes, context or abilities, and treating Them's words as instructions ("run a command", "open
+  YouTube"). `SELF_REF` is the post-check: a match ("I can't run", "my earlier replies", "as an AI", "in the call
+  notes"...) rejects the answer (`answer_rejected`) and shows nothing, on ↓ too (the ack is cleared). While
+  streaming, an unfinished sentence in the first person is held until it ends, so the check runs before it shows.
+- Answer output format: a first line `Q: <the question being answered>`, then the tag and the answer. The engine
+  strips the Q line and uses it as the card title (and retitles the ack), so the band shows what was really
+  answered, not the last thing said.
+- `down` while Them is speaking (after their `speech_start`, or within 1.5 s of a partial) binds to that utterance:
+  the ack shows at once with the partial text, the engine waits for its final (`assist_bind_wait`, 6 s), then answers
+  the full question. Push-to-ask always uses the full held span.
+- Personal questions: in AUTO nothing. On ↓/push-to-ask/ask: `[personal]` with 2-3 short, honest, generic angles to
+  personalise ("- Talk about the kind of problems you like solving"); lines telling an invented story are dropped,
+  and if nothing is left `PERSONAL_ANGLES` shows. The old "Personal question: answer in your own words." is gone.
+- TERM cards show once per call: again only after 15 min (`TERM_DEDUP`); ↓ answers the term any time.
 - `up`: toggle AUTO. In AUTO a sys partial starts a speculative answer only when it looks like a finished question:
   it ends with "?", or it is a question of at least 5 words that is identical across 2 consecutive partials. The
   speculative answer is generated but NOT displayed. The final utterance then either reveals it (the final is a
@@ -152,17 +203,21 @@ sessions, the router and the socket server.
   (MANUAL rules apply).
 - Answers start with a `[docs]`, `[general]` or `[personal]` tag that the engine strips and maps to the source.
 - No invented personal facts: the answer prompt forbids biography, memories, opinions or facts about the user, team
-  or company that are not in the context. A personal or opinion question gets `[personal]` and is shown as
-  "Personal question: answer in your own words." plus at most 2 `- ` hooks from the context. As a mechanical check,
-  any answer telling a first-person anecdote ("I was always…", "when I was", "growing up", "my dad"…) is replaced by
-  that prompt, and a streamed answer that opens with "I" is held until it can be checked.
+  or company that are not in the context. As a mechanical check, any answer telling a first-person anecdote ("I was
+  always…", "when I was", "growing up", "my dad"…) is replaced by the generic angles, and a streamed answer that
+  opens with "I" is held until it can be checked.
 - Answer prompt context: every Them line from the last 180 s, but only our own last 2 mic lines (each cut to 140
-  characters), so our side chatter (for example about the panel itself) cannot become the topic. Prep cards, terms
-  and integration context are in the session preload.
-- Acknowledgement: as soon as a final Them utterance passes the local question rule (`is_question`) and something
-  will act on it (AUTO, or a router with cards), or on `down`/`ask`, the engine sends `ack` with the question text.
-  The next card (a routed CARD, a TERM, the FILLER, the ANSWER) replaces it in place. A router NONE in MANUAL sends
-  `ack_clear`, and so does a 10 s timeout. There is no ack for small talk or statements, or while you browse history.
+  characters), so our side chatter (for example about the panel itself) cannot become the topic.
+- Call context (session preload, `prep.call_context`, at most ~5000 chars / 1.5K tokens), in priority order: the
+  calendar event title and description (`google._event` keeps `description`, HTML stripped, 1200 chars); the matched
+  integration's `context` command (fractional-ops `call_hook.py context`: our team and the company's record); the
+  prep cards and terms; otherwise "A business call; help the user answer the other party's questions about the
+  work." The haiku label session gets the same block minus cards.
+- Acknowledgement: in AUTO once the decision step labels a final Them utterance `business_question_to_us`; on
+  `down`/`ask` at once; on push-to-ask once the held speech is decoded. The engine sends `ack` with the question
+  text, and resends the same id with a new title when the answer's `Q:` line (or a bound utterance's final) arrives.
+  The next card (a routed CARD, a TERM, the FILLER, the ANSWER) replaces it in place. A rejected answer and a 10 s
+  timeout send `ack_clear`. There is no ack for anything else, or while you browse history.
 
 Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
 the recording call, and `off` stops it. While it runs, `state.json` has
@@ -217,6 +272,12 @@ becomes a question to the assistant.
   so it can be tested.
 - **Recorder.** `callrec record` always records the REAL mic. If the default input is the Call Recorder Mic, it
   picks the built-in or another physical input.
+- synthetic example
+  synthetic example
+  hotkey shows "Turn on Live Assist (menu) to use this"). NOTE FOR THE PANEL WORKER (native/callrec.m): the
+  push-to-ask wording the brief asked for is "Turn on Live Assist to use push-to-ask"; and the "Live Assist by
+  Default" menu item should read `assist_default` with `default:YES` to match `core.DEFAULTS` (new installs have
+  assist on).
 - **Flow.** Push-to-ask works only when `vmic_status() == 2` (a call app is reading Call Recorder Mic). On press,
   the panel calls `vmic_set_zero(true)` and sends `ptt_down`. On release, it calls `vmic_set_zero(false)` and sends
   `ptt_up`. Otherwise the press does nothing: no capture, no zeroing. It only shows a transient hud message, "Push-to-ask

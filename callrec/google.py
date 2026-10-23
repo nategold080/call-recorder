@@ -10,7 +10,7 @@ The refresh token is saved next to the config as google_token.json (mode 0600) a
 
 Every read function degrades quietly: when Google isn't connected, CALLREC_NO_GOOGLE is set, or any request fails, it
 returns None / "" / {} and the recorder carries on without calendar or email context. Stdlib only."""
-import base64, email.utils, hashlib, html, http.server, json, os, secrets, sys, time, urllib.error, urllib.parse
+import base64, email.utils, hashlib, html, http.server, json, os, re, secrets, sys, time, urllib.error, urllib.parse
 import urllib.request, webbrowser
 from datetime import datetime, timezone
 
@@ -240,8 +240,10 @@ def _meet(ev):
 def _event(ev):
     att = [{"email": (a.get("email") or "").lower(), "name": a.get("displayName") or "", "self": bool(a.get("self"))}
            for a in ev.get("attendees") or [] if not a.get("resource") and a.get("email")]
+    desc = html.unescape(re.sub(r"<[^>]*>", " ", ev.get("description") or ""))   # live assist call context
+    desc = " ".join(desc.split())[:1200]
     return {"id": ev.get("id"), "title": ev.get("summary") or "", "start": _ts(ev["start"]["dateTime"]),
-            "end": _ts(ev["end"]["dateTime"]), "meet": _meet(ev), "attendees": att}
+            "end": _ts(ev["end"]["dateTime"]), "meet": _meet(ev), "attendees": att, "description": desc}
 
 
 def current_event(now=None, app=None):

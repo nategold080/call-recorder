@@ -151,6 +151,43 @@ class HaikuRouter(Router):
         return self.parse(box.get("r"))
 
 
+class DecisionRouter(Router):
+    """Routing through the decision layer (decide.py): one bounded choice over the card ids plus NONE. Same lexical
+    fast path and fail-closed behaviour as HaikuRouter (an error or no choice is NONE)."""
+
+    INSTRUCTIONS = ("Which cue card answers exactly what the speaker is asking (or starting to ask)? Glossary cards fit "
+                    "when they ask what the term means or say the bare term in a question. If a Q&A card answers it, "
+                    "prefer it over a glossary card. Small talk, statements, other questions and near-misses are NONE.")
+
+    def __init__(self, cards, decider, fast=FAST_THRESHOLD):
+        self.cards, self.decider, self.fast = list(cards), decider, fast
+        self.options = {}
+        for c in self.cards:
+            q, a = HaikuRouter._one(_get(c, "q")), HaikuRouter._one(_get(c, "a"))
+            if _get(c, "kind") == "term":
+                self.options[_get(c, "id")] = f"glossary term '{q}'" + (f": {a}" if a else "")
+            else:
+                al = [HaikuRouter._one(x) for x in (_get(c, "aliases") or [])]
+                self.options[_get(c, "id")] = f"Q: {q}" + (f" / {' / '.join(al)}" if al else "") + (f" -> A: {a}" if a else "")
+        self.options["NONE"] = "No card: small talk, statements, other questions, near-misses, or too cut off to tell."
+
+    def route(self, utterance):
+        utterance = (utterance or "").strip()
+        if not self.cards or not content_words(utterance):
+            return []
+        fast = lexical_match(self.cards, utterance, self.fast)
+        if fast:
+            return fast[:1]
+        try:
+            d = self.decider.decide(utterance, "", self.options, self.INSTRUCTIONS, purpose="route")
+        except Exception:  # noqa: BLE001
+            return []
+        return [d.choice] if d.choice and d.choice != "NONE" else []
+
+    def close(self):
+        pass
+
+
 # ---------------------------------------------------------------- terms
 class TermSpotter:
     """`spot(text) -> [term_id]` in order of first appearance. Whole-word, case-insensitive, plural tolerant, hyphen and
@@ -272,13 +309,25 @@ class Fillers:
         "Interesting, give me just a moment.",
     )
 
-    def __init__(self, phrases=None):
+    def __init__(self, phrases=None, decider=None):
         self.phrases = list(phrases) if phrases else list(self.DEFAULT)
+        self.decider = decider          # decide.py decider: choose(context) asks it; pick() never blocks
         self._i = 0
         self._lock = threading.Lock()
 
     # Phrases that praise a question; they sound wrong after a statement (card-routing benchmark, 2026-10-23).
     PRAISE = re.compile(r"\b(good question|fair thing to ask|thanks for asking|great question)\b", re.I)
+
+    def choose(self, context):
+        """A decided filler for `context` (blocking, ~0.2 s with a decision model), or None. Call it off the engine
+        lock; pick() is the instant local rotation."""
+        if not self.decider or not context:
+            return None
+        from .decide import pick_filler
+        p = pick_filler(self.decider, context, self.phrases)
+        if p and self.PRAISE.search(p) and not is_question(context):
+            return None
+        return p
 
     def pick(self, context=None):
         """Rotate through the phrases. `context` (the question text) is the hook for a smarter pick later; for now a
