@@ -1,0 +1,95 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>e2e call</title></head>
+<body style="font:14px system-ui;margin:16px">
+<h3 id="h">peer</h3>
+<pre id="log"></pre>
+<audio id="remote" autoplay playsinline></audio>
+<script>
+// Two-peer WebRTC call over the local polling signaling server (tests/e2e/server.py).
+// ?role=them : mic is Chromium's fake device (fed from the prospect WAV); offers.
+// ?role=us   : mic is "Call Recorder Mic" (picked by label); answers; plays the remote stream out of the speakers;
+//              records what it SENDS (MediaRecorder file + a 20 ms RMS timeline with wall times).
+const role = new URLSearchParams(location.search).get('role');
+document.getElementById('h').textContent = role;
+const L = (...a) => { const s = a.join(' '); document.getElementById('log').textContent += s + '\n';
+  fetch('/log', {method: 'POST', body: JSON.stringify({role, t: Date.now() / 1000, msg: s})}); };
+const post = (path, obj) => fetch(path, {method: 'POST', body: JSON.stringify(obj)});
+const other = role === 'them' ? 'us' : 'them';
+
+async function getMic() {
+  const raw = {echoCancellation: false, noiseSuppression: false, autoGainControl: false};
+  if (role === 'them') return navigator.mediaDevices.getUserMedia({audio: raw});
+  let s = await navigator.mediaDevices.getUserMedia({audio: true});   // unlocks labels
+  const devs = await navigator.mediaDevices.enumerateDevices();
+  s.getTracks().forEach(t => t.stop());
+  const want = new URLSearchParams(location.search).get('mic') || 'Call Recorder Mic';
+  const d = devs.find(d => d.kind === 'audioinput' && d.label.includes(want));
+  L('inputs: ' + devs.filter(d => d.kind === 'audioinput').map(d => d.label).join(' | '));
+  if (!d) throw new Error('no input labelled ' + want);
+  s = await navigator.mediaDevices.getUserMedia({audio: Object.assign({deviceId: {exact: d.deviceId}}, raw)});
+  L('mic: ' + s.getAudioTracks()[0].label);
+  return s;
+}
+
+function startSendRecording(stream) {
+  // MediaRecorder file of the sent track, plus an RMS timeline (wall seconds) for the push-to-ask silence check.
+  const rec = new MediaRecorder(stream, {mimeType: 'audio/webm;codecs=opus'});
+  const chunks = [];
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.start(1000);
+  window.__recStart = Date.now() / 1000;
+  post('/rec_start', {t: window.__recStart});
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(stream);
+  const proc = ctx.createScriptProcessor(1024, 1, 1);
+  let buf = [];
+  proc.onaudioprocess = e => {
+    const x = e.inputBuffer.getChannelData(0);
+    let s = 0, pk = 0;
+    for (let i = 0; i < x.length; i++) { s += x[i] * x[i]; pk = Math.max(pk, Math.abs(x[i])); }
+    buf.push([Date.now() / 1000, Math.sqrt(s / x.length), pk]);
+    if (buf.length >= 40) { post('/rms', buf); buf = []; }
+  };
+  src.connect(proc); proc.connect(ctx.destination);   // destination output is silent (we never write outputBuffer)
+  window.__stopRec = () => new Promise(res => {
+    rec.onstop = async () => {
+      const b = new Blob(chunks, {type: 'audio/webm'});
+      await fetch('/upload', {method: 'POST', body: b});
+      if (buf.length) await post('/rms', buf);
+      res(b.size);
+    };
+    rec.stop();
+  });
+}
+
+async function main() {
+  const stream = await getMic();
+  window.__gumWall = Date.now() / 1000;
+  post('/gum', {role, t: window.__gumWall});
+  const pc = new RTCPeerConnection({iceServers: []});
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  pc.onicecandidate = e => { if (e.candidate) post('/signal?to=' + other, {cand: e.candidate}); };
+  pc.ontrack = e => {
+    if (role === 'us') { const a = document.getElementById('remote'); a.srcObject = e.streams[0]; a.play().catch(err => L('play: ' + err)); }
+    L('remote track');
+  };
+  pc.onconnectionstatechange = () => { L('state ' + pc.connectionState); if (pc.connectionState === 'connected') post('/connected', {role, t: Date.now() / 1000}); };
+  if (role === 'us') startSendRecording(stream);
+  (async function poll() {
+    for (;;) {
+      const r = await fetch('/signal?for=' + role); const msgs = await r.json();
+      for (const m of msgs) {
+        if (m.sdp) {
+          await pc.setRemoteDescription(m.sdp);
+          if (m.sdp.type === 'offer') { await pc.setLocalDescription(await pc.createAnswer()); post('/signal?to=' + other, {sdp: pc.localDescription}); }
+        } else if (m.cand) { try { await pc.addIceCandidate(m.cand); } catch (e) { L('cand ' + e); } }
+        else if (m.hello && role === 'them') { await pc.setLocalDescription(await pc.createOffer()); post('/signal?to=' + other, {sdp: pc.localDescription}); }
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+  })();
+  if (role === 'us') post('/signal?to=them', {hello: 1});
+  window.__pc = pc;
+}
+main().catch(e => L('ERROR ' + e));
+</script></body></html>

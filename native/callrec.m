@@ -177,7 +177,8 @@ static NSString *call_app_name(NSString *bid) {
                       @"com.brave.Browser": @"Brave", @"com.microsoft.edgemac": @"Edge", @"org.mozilla.firefox": @"Firefox",
                       @"com.microsoft.teams": @"Teams", @"com.microsoft.teams2": @"Teams", @"com.tinyspeck.slackmacgap": @"Slack",
                       @"com.hnc.Discord": @"Discord", @"net.whatsapp.WhatsApp": @"WhatsApp", @"com.cisco.webexmeetingsapp": @"Webex",
-                      @"com.webex.meetingmanager": @"Webex", @"com.skype.skype": @"Skype"};
+                      @"com.webex.meetingmanager": @"Webex", @"com.skype.skype": @"Skype",
+                      @"org.chromium.Chromium": @"Chromium", @"com.google.chrome.for.testing": @"Chromium"};
   for (NSString *k in apps)
     if ([bid isEqualToString:k] || [bid hasPrefix:[k stringByAppendingString:@"."]]) return apps[k];
   return nil;
@@ -973,6 +974,8 @@ static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
 
 #define COMPACT_SIZE NSMakeSize(380, 84)  // idle / the floor: about one question line plus one answer line
 #define OFF_HINT @"Turn on Live Assist (menu) to use this"
+#define OFF_HINT_PTT @"Turn on Live Assist to use push-to-ask"
+static BOOL offHintPtt;  // the standby hint was raised by the push-to-ask key
 static NSString *const PTT_OFF = @"Push-to-ask is off. Select Call Recorder Mic in Meet.";
 static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Settings › Privacy & Security)";
 
@@ -1241,7 +1244,9 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 }
 
 - (void)hotkey:(UInt32)hid down:(BOOL)down {
-  if (!_armed) { if (_standby && down) [self showOffHint]; return; }
+  static NSUInteger hkN;
+  [self panelLog:@{@"ev": @"hotkey", @"hid": @(hid), @"down": @(down), @"armed": @(_armed), @"n": @(++hkN)}];
+  if (!_armed) { if (_standby && down) { offHintPtt = hid == HK_PTT; [self showOffHint]; } return; }
   if (hid == HK_PTT) { down ? [self pttDown] : [self pttUp]; return; }
   if (!down) return;
   if (hid == HK_ASK) { [self focusAsk]; return; }
@@ -1622,6 +1627,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 // The hint pill: one short line over the top of the card, shown for a moment, then faded out.
 - (void)flashText:(NSString *)text seconds:(double)secs {
   if (!panel) return;
+  [self panelLog:@{@"ev": @"flash", @"text": text ?: @""}];
   hud.text = text;
   NSUInteger t = ++hudToken;
   hud.hidden = NO;
@@ -1676,7 +1682,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     // empty: the dots show in the answer's place
   } else if (!card) {
     [s appendAttributedString:[[NSAttributedString alloc] initWithString:
-      (!_armed ? OFF_HINT : conn ? @"Listening. ⌃⌥↓ answers the last question, ⌃⌥↑ turns AUTO on, hold ⌃⌥Space to ask out loud."
+      (!_armed ? (offHintPtt ? OFF_HINT_PTT : OFF_HINT) : conn ? @"Listening. ⌃⌥↓ answers the last question, ⌃⌥↑ turns AUTO on, hold ⌃⌥Space to ask out loud."
             : @"Connecting to live assist…") attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13], NSForegroundColorAttributeName: NSColor.secondaryLabelColor, NSParagraphStyleAttributeName: ps}]];
   } else {
     if (body) [s appendAttributedString:[[NSAttributedString alloc] initWithString:body attributes:@{NSFontAttributeName: af, NSForegroundColorAttributeName: answer_color(), NSParagraphStyleAttributeName: ps}]];
@@ -1706,6 +1712,33 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (streaming) [answer scrollRangeToVisible:NSMakeRange(answer.string.length, 0)];
   else if (![cid isEqual:cardId ?: @""]) [answer scrollPoint:NSZeroPoint];
   cardId = cid;
+  [self panelLog:@{@"ev": @"render", @"armed": @(_armed), @"mode": mode ?: @"", @"pos": @(pos), @"total": @(total),
+                   @"ack": @(ack != nil), @"id": cid, @"format": _format ?: @"", @"kind": S(c[@"kind"]) ?: @"", @"title": title ?: @"",
+                   @"text": body ?: @"", @"streaming": @(streaming), @"hint": hint ?: @""}];
+}
+
+// Debug/test only: with config "assist_panel_log" (true, or a file path) every distinct rendered state and hud flash is
+// appended as a JSON line (default ~/.cache/call-recorder/panel.jsonl). The panel is excluded from screen capture, so
+// this is how tests/e2e sees what was on screen.
+- (void)panelLog:(NSDictionary *)rec {
+  id flag = cfg[@"assist_panel_log"];
+  if (!flag || ([flag respondsToSelector:@selector(boolValue)] && ![flag boolValue] && !S(flag))) return;
+  static NSString *last;
+  NSMutableDictionary *r = [rec mutableCopy];
+  NSData *key = [NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingSortedKeys error:nil];
+  NSString *ks = key ? [[NSString alloc] initWithData:key encoding:NSUTF8StringEncoding] : @"";
+  if ([ks isEqual:last]) return;
+  last = ks;
+  r[@"t"] = @([[NSDate date] timeIntervalSince1970]);
+  NSString *path = S(flag).length ? [S(flag) stringByExpandingTildeInPath] : [@"~/.cache/call-recorder/panel.jsonl" stringByExpandingTildeInPath];
+  NSData *d = [NSJSONSerialization dataWithJSONObject:r options:0 error:nil];
+  if (!d) return;
+  NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+  if (!fh) { [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil]; fh = [NSFileHandle fileHandleForWritingAtPath:path]; }
+  [fh seekToEndOfFile];
+  [fh writeData:d];
+  [fh writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+  [fh closeFile];
 }
 @end
 
@@ -1733,6 +1766,11 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (NSString *)cfgPath {
   NSString *p = NSProcessInfo.processInfo.environment[@"CALLREC_CONFIG"];
   return p.length ? p : [NSHomeDirectory() stringByAppendingPathComponent:@".config/call-recorder/config.json"];
+}
+- (void)reloadCfgIfChanged {
+  static NSDate *seen;
+  NSDate *m = [[NSFileManager defaultManager] attributesOfItemAtPath:self.cfgPath error:nil].fileModificationDate;
+  if (m && ![m isEqual:seen]) { seen = m; [self loadCfg]; }
 }
 - (void)loadCfg { cfg = D([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:self.cfgPath] ?: [NSData data] options:0 error:nil]) ?: @{}; }
 - (void)setCfg:(NSString *)k to:(id)v {
@@ -1859,6 +1897,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   // Live assist is armed while a recording runs and its engine is up: panel, socket, hotkeys (all torn down otherwise).
   NSDictionary *as = r ? self.assistState : nil;
   assist.standby = r != nil && as == nil;
+  [self reloadCfgIfChanged];  // a setting changed from the terminal reaches the panel without a relaunch
   [assist updateArmed:as != nil sock:[S(as[@"sock"]) stringByExpandingTildeInPath] cfg:cfg];
   // The call ended and callrec stopped the recording at once (state.ended is written in the same update that clears
   // state.recording). If nothing identified who it was with, ask, exactly as a manual stop does.
@@ -1972,7 +2011,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   as.toolTip = @"Stops as soon as the call app lets go of the microphone (auto_stop in config.json).";
   add(set, @"Summarize Calls with Claude", @selector(toggleSummary), nil).state = [self flag:@"summary" default:YES];
   [set addItem:NSMenuItem.separatorItem];
-  add(set, @"Live Assist by Default", @selector(toggleAssistDefault), nil).state = [self flag:@"assist_default" default:NO];
+  add(set, @"Live Assist by Default", @selector(toggleAssistDefault), nil).state = [self flag:@"assist_default" default:YES];
   add(set, @"Bare Arrow Keys While Assist Is Armed", @selector(toggleBareArrows), nil).state = [self flag:@"assist_bare_arrows" default:NO];
   add(set, @"Bullet-Point Answers", @selector(toggleBullets), nil).state = [cfg[@"assist_format"] isEqual:@"bullets"];
   add(set, @"Filler Phrase When Answer Is Slow", @selector(toggleFiller), nil).state = [self flag:@"assist_filler" default:YES];
@@ -2093,7 +2132,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (void)toggleAuto { [self setCfg:@"auto_record" to:@(![self flag:@"auto_record" default:NO])]; }
 - (void)toggleSummary { [self setCfg:@"summary" to:@(![self flag:@"summary" default:YES])]; }
 - (void)toggleAutoStop { [self setCfg:@"auto_stop" to:@(![self flag:@"auto_stop" default:YES])]; }
-- (void)toggleAssistDefault { [self setCfg:@"assist_default" to:@(![self flag:@"assist_default" default:NO])]; }
+- (void)toggleAssistDefault { [self setCfg:@"assist_default" to:@(![self flag:@"assist_default" default:YES])]; }
 - (void)toggleFiller { [self setCfg:@"assist_filler" to:@(![self flag:@"assist_filler" default:YES])]; }
 - (void)toggleBareArrows {
   BOOL on = ![self flag:@"assist_bare_arrows" default:NO];

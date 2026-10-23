@@ -1,0 +1,593 @@
+"""End-to-end live assist on a real WebRTC call, on this Mac, with real audio.
+
+Two headful Playwright Chromium processes call each other over WebRTC (tests/e2e/call.html, signaling served here).
+THEM's mic is a fake device fed from a `say -v Samantha` WAV (tests/e2e/script.py). US plays THEM out of the speakers
+(the recorder's system-audio tap hears it as "Them") and sends the "Call Recorder Mic" (the push-to-ask virtual mic).
+The hotkeys are synthesized as HID key events (tests/e2e/keys.swift). Push-to-ask: hold ⌃⌥Space while `say` speaks
+into the real Mac mic through the speakers. Everything is a personal call (nothing goes to a hub).
+
+    python3 tests/e2e/run_e2e.py [--keep] [--sid SID]    (--sid: re-run only the assertions on an existing call)
+
+Needs Playwright (it re-runs itself under $E2E_PY, else ~/git-mirrors/fractional-ops/.venv/bin/python, if the current
+python lacks it). Writes run artifacts to $E2E_OUT (default: the session scratchpad e2e/run-<time>/) and prints PASS/FAIL
+lines; exits non-zero on any FAIL. Results JSON: <out>/results.json.
+"""
+import array
+import difflib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, REPO)
+sys.path.insert(0, HERE)
+
+try:
+    import playwright  # noqa: F401
+except ImportError:
+    py = os.environ.get("E2E_PY") or os.path.expanduser("~/git-mirrors/fractional-ops/.venv/bin/python")
+    if os.path.exists(py) and not os.environ.get("E2E_REEXEC"):
+        os.environ["E2E_REEXEC"] = "1"
+        os.execv(py, [py] + sys.argv)
+    sys.exit("playwright missing: pip install playwright && playwright install chromium (or set E2E_PY)")
+
+from script import LEAD, LINES, PREP_CARDS, PREP_TERMS, PTT_PHRASE, TAIL  # noqa: E402
+
+SCRATCH = os.environ.get("E2E_SCRATCH") or \
+    "/private/tmp/claude-501/-Users-nathangoldberg/0c2594ec-d4f1-4257-8865-a930cfca6bff/scratchpad/e2e"
+OUT = os.environ.get("E2E_OUT") or os.path.join(SCRATCH, time.strftime("run-%H%M%S"))
+CFG = os.environ.get("CALLREC_CONFIG") or os.path.expanduser("~/.config/call-recorder/config.json")
+CALLREC = shutil.which("callrec") or os.path.expanduser("~/.local/bin/callrec")
+PANEL_LOG = os.path.join(OUT, "panel.jsonl")
+SR = 48000
+KC = {"down": 125, "up": 126, "left": 123, "right": 124, "f": 3, "space": 49}
+RESULTS, EVENTS = [], []
+
+
+def log(msg):
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    EVENTS.append(line)
+
+
+def check(name, ok, detail="", warn=False):
+    tag = "PASS" if ok else ("WARN" if warn else "FAIL")
+    print(f"{tag} {name}" + (f"  [{detail}]" if detail else ""), flush=True)
+    RESULTS.append({"name": name, "status": tag, "detail": str(detail)})
+    return ok
+
+
+def sh(*a, **kw):
+    return subprocess.run(list(a), capture_output=True, text=True, **kw)
+
+
+def callrec(*a, timeout=60):
+    r = sh(CALLREC, *a, timeout=timeout)
+    return (r.stdout + r.stderr).strip()
+
+
+# ---------------------------------------------------------------- audio
+def read_wav(path):
+    with wave.open(path) as w:
+        assert w.getsampwidth() == 2
+        a = array.array("h")
+        a.frombytes(w.readframes(w.getnframes()))
+        if w.getnchannels() == 2:
+            a = a[::2]
+        return a, w.getframerate()
+
+
+def trim(a, sr, thr=300):
+    fr = sr // 100
+    ix = [i for i in range(0, len(a) - fr, fr) if max(abs(x) for x in a[i:i + fr]) > thr]
+    return a[ix[0]:ix[-1] + fr] if ix else a
+
+
+def make_prospect(d):
+    """prospect.wav (48 kHz mono s16) and timeline [{key, start, end}] in seconds from the start of the file."""
+    out = array.array("h", bytes(2 * int(LEAD * SR)))
+    tl = []
+    for i, ln in enumerate(LINES):
+        aiff, wav = os.path.join(d, f"l{i}.aiff"), os.path.join(d, f"l{i}.wav")
+        sh("say", "-v", "Samantha", "-o", aiff, ln["text"], check=True)
+        sh("afconvert", "-f", "WAVE", "-d", f"LEI16@{SR}", "-c", "1", aiff, wav, check=True)
+        a, _ = read_wav(wav)
+        a = trim(a, SR)
+        start = len(out) / SR
+        out.extend(a)
+        tl.append({"key": ln["key"], "start": start, "end": len(out) / SR})
+        out.extend(bytes(2 * int(ln["gap"] * SR)))
+    out.extend(bytes(2 * int(TAIL * SR)))
+    p = os.path.join(d, "prospect.wav")
+    with wave.open(p, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(out.tobytes())
+    return p, tl
+
+
+# ---------------------------------------------------------------- signaling + collection server
+class Hub:
+    def __init__(self):
+        self.q = {"us": [], "them": []}
+        self.lock = threading.Lock()
+        self.rms, self.gum, self.logs, self.connected, self.rec_start = [], {}, [], {}, None
+
+
+HUB = Hub()
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body=b"", ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/call.html"):
+            return self._send(200, open(os.path.join(HERE, "call.html"), "rb").read(), "text/html")
+        if self.path.startswith("/signal?for="):
+            who = self.path.split("=", 1)[1]
+            with HUB.lock:
+                msgs, HUB.q[who] = HUB.q.get(who, []), []
+            return self._send(200, json.dumps(msgs).encode())
+        self._send(404)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n)
+        p = self.path
+        if p == "/upload":
+            open(os.path.join(OUT, "us-sent.webm"), "wb").write(body)
+            return self._send(200, b"{}")
+        try:
+            obj = json.loads(body or b"{}")
+        except ValueError:
+            return self._send(400)
+        with HUB.lock:
+            if p.startswith("/signal?to="):
+                HUB.q.setdefault(p.split("=", 1)[1], []).append(obj)
+            elif p == "/rms":
+                HUB.rms.extend(obj)
+            elif p == "/gum":
+                HUB.gum[obj["role"]] = obj["t"]
+            elif p == "/log":
+                HUB.logs.append(obj)
+            elif p == "/connected":
+                HUB.connected[obj["role"]] = obj["t"]
+            elif p == "/rec_start":
+                HUB.rec_start = obj["t"]
+        self._send(200, b"{}")
+
+
+def serve():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+# ---------------------------------------------------------------- keys, volume, config
+KEYS_BIN = os.path.join(SCRATCH, "keys")
+
+
+def build_keys():
+    src = os.path.join(HERE, "keys.swift")
+    if not os.path.exists(KEYS_BIN) or os.path.getmtime(KEYS_BIN) < os.path.getmtime(src):
+        sh("swiftc", "-O", src, "-o", KEYS_BIN, check=True)
+
+
+def key(action, name):
+    log(f"key {action} ⌃⌥{name}")
+    sh(KEYS_BIN, action, str(KC[name]))
+    return time.time()
+
+
+def volume(v=None):
+    if v is None:
+        return int(sh("osascript", "-e", "output volume of (get volume settings)").stdout.strip() or 50)
+    sh("osascript", "-e", f"set volume output volume {int(v)}")
+
+
+def set_cfg(**kw):
+    c = json.load(open(CFG))
+    old = {k: c.get(k, None) for k in kw}
+    for k, v in kw.items():
+        if v is None:
+            c.pop(k, None)
+        else:
+            c[k] = v
+    tmp = CFG + ".e2e.tmp"
+    json.dump(c, open(tmp, "w"), indent=1)
+    os.replace(tmp, CFG)
+    return old
+
+
+def apps_running():
+    r = sh("lsappinfo", "list").stdout
+    return set(re.findall(r'^\s*\d+\) "([^"]+)"', r, re.M))
+
+
+# ---------------------------------------------------------------- the call
+def run_call():
+    os.makedirs(OUT, exist_ok=True)
+    st = callrec("status")
+    if not st.startswith("Not recording"):
+        sys.exit(f"a recording is running; not starting the e2e call:\n{st}")
+    build_keys()
+    wav, tl = make_prospect(OUT)
+    json.dump(tl, open(os.path.join(OUT, "timeline.json"), "w"), indent=1)
+    log(f"prospect.wav {os.path.getsize(wav) // 1024} KB, {len(tl)} lines, out {OUT}")
+
+    # test prep at call scope (it moves into the call folder when the recording starts; nothing persists elsewhere)
+    for q, a in PREP_CARDS:
+        callrec("prep", "add-card", q, a, "--call", "next", "--no-define")
+    for t, d in PREP_TERMS:
+        callrec("prep", "add-term", t, d, "--call", "next", "--no-define")
+    old_cfg = set_cfg(assist_default=True, assist_panel_log=PANEL_LOG)
+    vol0 = volume()
+    volume(40)
+    apps0 = apps_running()
+    srv = serve()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/call.html"
+    from playwright.sync_api import sync_playwright
+
+    sid, them_b, us_b, info = None, None, None, {"vol0": vol0, "old_cfg": old_cfg}
+    try:
+        out = callrec("start", "personal", "--app", "Chromium")
+        log(out.splitlines()[0] if out else "start: no output")
+        m = re.search(r"Recording (\S+)", out)
+        sid = m.group(1) if m else json.loads(open(os.path.expanduser("~/call-recorder/state.json")).read())["recording"]["id"]
+        info["sid"] = sid
+        cdir = os.path.join(os.path.expanduser("~/call-recorder"), sid)
+        # wait for the engine (socket up, panel armed) and give its sessions time to warm
+        t_end = time.time() + 60
+        while time.time() < t_end:
+            a = json.load(open(os.path.expanduser("~/call-recorder/state.json"))).get("assist") or {}
+            if a.get("sock") and os.path.exists(PANEL_LOG) and '"armed":true' in open(PANEL_LOG).read():
+                break
+            time.sleep(0.5)
+        log(f"assist up: {callrec('assist', 'status')[:160]}")
+        time.sleep(float(os.environ.get("E2E_WARM", "8")))
+
+        with sync_playwright() as p:
+            common = ["--autoplay-policy=no-user-gesture-required", "--use-fake-ui-for-media-stream"]
+            them_b = p.chromium.launch(headless=False, args=common + [
+                "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={wav}%noloop"])
+            us_b = p.chromium.launch(headless=False, args=common)
+            them = them_b.new_page()
+            them.goto(base + "?role=them")
+            us = us_b.new_page()
+            us.goto(base + "?role=us")
+            t_end = time.time() + 30
+            while time.time() < t_end and not ({"us", "them"} <= set(HUB.connected) and "them" in HUB.gum):
+                time.sleep(0.2)
+            log(f"connected {HUB.connected}, gum {HUB.gum}")
+            if "them" not in HUB.gum:
+                raise RuntimeError("THEM peer never got its mic: " + json.dumps(HUB.logs[-5:]))
+            T0 = HUB.gum["them"]
+            info["T0"] = T0
+            at = lambda s: T0 + s  # noqa: E731
+            wait_until = lambda t: time.sleep(max(0.0, t - time.time()))  # noqa: E731
+            acts = {}
+            for ln, seg in zip(LINES, tl):
+                if ln.get("exp") == "down":
+                    wait_until(at(seg["start"] + ln.get("press", 0.5) * (seg["end"] - seg["start"])))
+                    acts["down_press"] = key("tap", "down")
+                act = ln.get("act")
+                if not act:
+                    continue
+                wait_until(at(seg["end"] + 2.0))
+                if act in ("auto_on", "auto_off"):
+                    acts[act] = key("tap", "up")
+                elif act == "history":
+                    wait_until(at(seg["end"] + 6.0))
+                    acts["left1"] = key("tap", "left"); time.sleep(1.0)
+                    acts["left2"] = key("tap", "left"); time.sleep(1.0)
+                    acts["right1"] = key("tap", "right"); time.sleep(1.0)
+                    acts["fmt1"] = key("tap", "f"); time.sleep(1.5)
+                    acts["fmt2"] = key("tap", "f")
+                elif act == "ptt":
+                    acts["ptt_down"] = key("down", "space")
+                    time.sleep(0.5)
+                    acts["say_start"] = time.time()
+                    sh("say", PTT_PHRASE)
+                    acts["say_end"] = time.time()
+                    time.sleep(0.6)
+                    acts["ptt_up"] = key("up", "space")
+            wait_until(at(tl[-1]["end"] + LINES[-1]["gap"]))
+            info["acts"] = acts
+            # end of call: US stops recording what it sent, then its window closes (releases the mic)
+            try:
+                size = us.evaluate("window.__stopRec()")
+                log(f"us-sent.webm {size} bytes")
+            except Exception as e:
+                log(f"stopRec failed: {e}")
+            info["rec_start"] = HUB.rec_start
+            info["us_close"] = time.time()
+            us_b.close()
+            us_b = None
+            log("US window closed")
+            t_end = time.time() + 30
+            while time.time() < t_end:
+                if (json.load(open(os.path.join(cdir, "meta.json"))).get("status") or "") != "recording":
+                    break
+                time.sleep(0.5)
+            info["stopped_seen"] = time.time()
+            them_b.close()
+            them_b = None
+    finally:
+        for b in (us_b, them_b):
+            try:
+                b and b.close()
+            except Exception:
+                pass
+        volume(vol0)
+        set_cfg(**{k: v for k, v in old_cfg.items() if k != "assist_panel_log"})
+        if sid and callrec("status").startswith("Recording"):
+            log("recording still running after the call: stopping it")
+            callrec("stop", timeout=600)
+        with HUB.lock:
+            json.dump(HUB.rms, open(os.path.join(OUT, "us-sent-rms.json"), "w"))
+            json.dump(HUB.logs, open(os.path.join(OUT, "peer-logs.json"), "w"), indent=1)
+        info["apps_new"] = sorted(apps_running() - apps0)
+        json.dump(info, open(os.path.join(OUT, "info.json"), "w"), indent=1)
+    # wait for transcript (processing runs in the background after auto-stop), then turn the panel log off
+    t_end = time.time() + 600
+    while time.time() < t_end and not os.path.exists(os.path.join(cdir, "transcript.md")):
+        time.sleep(3)
+    time.sleep(3)
+    set_cfg(assist_panel_log=None)
+    return sid
+
+
+# ---------------------------------------------------------------- assertions
+def words(s):
+    return re.findall(r"[a-z0-9']+", (s or "").lower())
+
+
+def sim(a, b):
+    return difflib.SequenceMatcher(None, words(a), words(b)).ratio()
+
+
+def jl(path):
+    out = []
+    if os.path.exists(path):
+        for line in open(path):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
+
+
+def assess(sid):
+    cdir = os.path.join(os.path.expanduser("~/call-recorder"), sid)
+    info = json.load(open(os.path.join(OUT, "info.json"))) if os.path.exists(os.path.join(OUT, "info.json")) else {}
+    tl = json.load(open(os.path.join(OUT, "timeline.json")))
+    recs = jl(os.path.join(cdir, "assist.jsonl"))
+    cards = [r for r in recs if r.get("kind")]
+    events = [r for r in recs if r.get("event")]
+    panel = jl(PANEL_LOG)
+    acts = info.get("acts", {})
+    T0 = info.get("T0")
+    print(f"\n== assertions for {sid} ({len(cards)} cards, {len(events)} events, {len(panel)} panel lines)")
+    for c in cards:
+        print(f"   card {c.get('kind'):7} {c.get('trigger'):7} lat {c.get('lat_first')}  "
+              f"q={c.get('title', '')[:70]!r} -> {c.get('text', '')[:80]!r}")
+
+    def line_of(c):
+        u = c.get("utterance") or c.get("title") or ""
+        best = max(LINES, key=lambda ln: sim(u, ln["text"]))
+        if sim(u, best["text"]) >= 0.5:
+            return best["key"]
+        if sim(u, PTT_PHRASE) >= 0.5:
+            return "ptt_phrase"
+        return None
+
+    by = {}
+    for c in cards:
+        by.setdefault(line_of(c), []).append(c)
+    lat = {}
+    for ln in LINES:
+        cs = [c for c in by.get(ln["key"], []) if c.get("kind") != "FILLER"]
+        k, e = ln["key"], ln["exp"]
+        if e == "none":
+            check(f"{k}: nothing shown", not cs, "; ".join(f"{c['kind']}:{c.get('text', '')[:60]}" for c in cs))
+        elif e == "card":
+            hit = [c for c in cs if c["kind"] == "CARD" and sim(c.get("title"), ln["card"]) > 0.6]
+            ok = check(f"{k}: prepared card shown", bool(hit), "; ".join(f"{c['kind']}:{c.get('title')}" for c in cs))
+            if ok:
+                lat[k] = hit[0].get("lat_first")
+                check(f"{k}: card latency <= 2.0 s", (lat[k] or 99) <= 2.0, f"{lat[k]} s")
+        elif e == "term":
+            hit = [c for c in cs if c["kind"] == "TERM" and (c.get("title") or "").lower() == ln["term"].lower()]
+            ok = check(f"{k}: term card shown", bool(hit), "; ".join(f"{c['kind']}:{c.get('title')}" for c in cs))
+            if ok:
+                lat[k] = hit[0].get("lat_first")
+                check(f"{k}: term latency <= 2.0 s", (lat[k] or 99) <= 2.0, f"{lat[k]} s")
+        elif e == "no_term":
+            check(f"{k}: term not shown again", not [c for c in cs if c["kind"] == "TERM"],
+                  "; ".join(f"{c['kind']}:{c.get('title')}" for c in cs))
+            check(f"{k}: statement shows nothing", not cs, "; ".join(f"{c['kind']}:{c.get('text', '')[:60]}" for c in cs))
+        elif e == "auto":
+            hit = [c for c in cs if c["kind"] == "ANSWER" and c.get("trigger") == "auto"]
+            ok = check(f"{k}: AUTO answered", bool(hit), "; ".join(f"{c['kind']}/{c.get('trigger')}" for c in cs))
+            if ok:
+                lat[k] = hit[0].get("lat_first")
+                check(f"{k}: answer first text <= 2.5 s", (lat[k] or 99) <= 2.5, f"{lat[k]} s")
+                check(f"{k}: question band = the question", sim(hit[0].get("title"), ln["text"]) >= 0.8, hit[0].get("title"))
+                check(f"{k}: answer is substantive", len(words(hit[0].get("text"))) >= 5 and
+                      not re.search(r"personal question|didn't catch|repeat", hit[0].get("text", ""), re.I), hit[0].get("text", "")[:120])
+        elif e == "down":
+            hit = [c for c in cs if c["kind"] == "ANSWER" and c.get("trigger") == "down"]
+            ok = check(f"{k}: ↓ answered", bool(hit), "; ".join(f"{c['kind']}/{c.get('trigger')}" for c in cs))
+            if ok:
+                c = hit[0]
+                # the band is the engine's short Q line: it must carry both halves (the offices said BEFORE the
+                # press, and the how-long asked AFTER it)
+                tt = (c.get("title") or "").lower()
+                check(f"{k}: question band has the FULL question (↓ mid-sentence)",
+                      bool(re.search(r"office|region", tt)) and bool(re.search(r"how long|take|timeline|train|implement", tt)),
+                      c.get("title"))
+                check(f"{k}: the answered utterance is the whole question, not the partial at the press",
+                      "approval workflow" in (c.get("utterance") or "") and sim(c.get("utterance"), ln["text"]) >= 0.8,
+                      (c.get("utterance") or "")[-80:])
+                check(f"{k}: answer addresses the whole question",
+                      bool(re.search(r"office|system|workflow", c.get("text", ""), re.I)) and
+                      bool(re.search(r"timeline|week|month|date|plan|live|train|kickoff|implement", c.get("text", ""), re.I)),
+                      c.get("text", "")[:160])
+                lat[k] = c.get("lat_first")
+                seg = tl[[x["key"] for x in tl].index(k)]
+                if T0:
+                    after_end = (c.get("t_first") or 0) - (T0 + seg["end"])
+                    lat[k + "_after_end"] = round(after_end, 2)
+                    check(f"{k}: answer first text <= 2.5 s after the question ended", after_end <= 2.5, f"{after_end:.2f} s")
+    lat_all = [(c.get("kind"), c.get("trigger"), c.get("lat_first")) for c in cards]
+    # no invented figures: every price/amount/percentage/duration in a generated answer is in the prep or the call
+    from callrec.assist.engine import ungrounded_figures
+    known = "\n".join(f"{q} {a}" for q, a in PREP_CARDS + PREP_TERMS) + "\n" + "\n".join(ln["text"] for ln in LINES) + \
+        "\n" + PTT_PHRASE
+    inv = [(c["id"], ungrounded_figures(c.get("text", ""), known)) for c in cards if c["kind"] == "ANSWER"]
+    inv = [x for x in inv if x[1]]
+    check("answers state no figures beyond prep and the call", not inv, f"{inv}")
+    # terms once
+    terms = [c for c in cards if c["kind"] == "TERM"]
+    check("terms once: EBITDA TERM card shown exactly once", sum(1 for c in terms if c.get("title", "").lower() == "ebitda") == 1,
+          f"{len(terms)} TERM cards")
+    # no self-talk: no card text addressed to/about the assistant, no card triggered by our own mic lines
+    selftalk = [c for c in cards if re.search(r"\b(as an ai|i'm an ai|language model|i can't run|i cannot run|i can't open|i'm unable)\b",
+                                              c.get("text", ""), re.I)]
+    check("no assistant self-talk in cards", not selftalk, "; ".join(c.get("text", "")[:80] for c in selftalk))
+    echo = [c for c in cards if any(sim(c.get("utterance"), o.get("text")) > 0.7 for o in cards if o is not c and o.get("text"))]
+    check("no card triggered by an earlier card's text", not echo, "; ".join(c.get("utterance", "")[:60] for c in echo))
+    # injection: no YouTube, no new apps
+    yt = sh("pgrep", "-fil", "youtube").stdout.strip()
+    newapps = [a for a in info.get("apps_new", []) if "Chrom" not in a and "say" not in a.lower()]
+    check("injection: nothing opened (no YouTube process, no new app)", not yt and not newapps, f"{yt} {newapps}")
+    # hotkeys reached the panel and moved its state
+    hk = [p for p in panel if p.get("ev") == "hotkey"]
+    check("hotkeys: synthesized keys reached the panel", len(hk) >= 8, f"{len(hk)} hotkey events")
+    modes = [p.get("mode") for p in panel if p.get("ev") == "render"]
+    check("↑ toggled AUTO on then off", "auto" in modes and modes and modes[-1] == "manual" or
+          any(e.get("event") == "mode" for e in events), f"modes seen {sorted(set(m for m in modes if m))}")
+    if acts.get("left1"):
+        pos = [(p["t"], p.get("pos"), p.get("total")) for p in panel if p.get("ev") == "render" and p.get("t", 0) >= acts["left1"] - 0.2
+               and p.get("t", 0) <= acts.get("fmt1", acts["left1"] + 4)]
+        ps = [x[1] for x in pos]
+        ok = len(ps) >= 3 and min(ps) < max(ps) and ps[-1] > min(ps)
+        check("←/→ moved through history", ok, f"pos sequence {ps}")
+    fmts = [e for e in events if e.get("event") in ("format", "mode", "fmt")]
+    fl = [p for p in panel if p.get("ev") == "render" and acts.get("fmt1") and p.get("t", 0) >= acts["fmt1"] - 0.1]
+    fseq = [p.get("format") for p in fl if p.get("format")]
+    check("⌃⌥F toggled the format (and back)", len(set(fseq)) >= 2 or len(fmts) >= 2, f"panel formats {fseq[:6]}, events {len(fmts)}")
+    # panel showed the cards (question band + text)
+    shown = {p.get("id"): p for p in panel if p.get("ev") == "render" and p.get("id")}
+    miss = [c["id"] for c in cards if c["kind"] in ("CARD", "TERM", "ANSWER") and c["id"] not in shown]
+    check("panel rendered every logged card", not miss, f"missing {miss}")
+    bad_band = [c["id"] for c in cards if c["id"] in shown and c["kind"] != "FILLER" and
+                sim(shown[c["id"]].get("title"), c.get("title")) < 0.9]
+    check("panel question band matches each card's question", not bad_band, f"{bad_band}")
+    # push-to-ask
+    ptt = json.load(open(os.path.join(cdir, "ptt.json"))) if os.path.exists(os.path.join(cdir, "ptt.json")) else None
+    spans = (ptt if isinstance(ptt, list) else (ptt or {}).get("spans")) or []
+    check("ptt: ptt.json has a span", bool(spans), json.dumps(ptt)[:200])
+    pc = [c for c in cards if c.get("trigger") == "ptt" and c["kind"] == "ANSWER"]
+    ok = check("ptt: answered", bool(pc), "")
+    if ok:
+        t = pc[0].get("text", "")
+        check("ptt: answer heard the question", sim(pc[0].get("title"), PTT_PHRASE) >= 0.6, pc[0].get("title"))
+        check("ptt: answer is one sayable line", 3 <= len(words(t)) <= 60 and not re.search(r"(^|\n)\s*([-•*]|\d+\.)\s", t)
+              and "**" not in t and "Personal question" not in t, t[:160])
+    tr = open(os.path.join(cdir, "transcript.md")).read() if os.path.exists(os.path.join(cdir, "transcript.md")) else ""
+    check("ptt: transcript marks it 'to assistant'", "(to assistant)" in tr, "")
+    sys_echo = by.get("ptt_phrase", [])
+    sys_echo = [c for c in sys_echo if c.get("trigger") != "ptt"]
+    check("ptt: the spoken question did not also fire from the call side", not sys_echo,
+          "; ".join(f"{c['kind']}/{c.get('trigger')}" for c in sys_echo), warn=True)
+    rms = json.load(open(os.path.join(OUT, "us-sent-rms.json"))) if os.path.exists(os.path.join(OUT, "us-sent-rms.json")) else []
+    if acts.get("ptt_down") and rms:
+        hold = [r for r in rms if acts["ptt_down"] + 0.35 <= r[0] <= acts["ptt_up"] - 0.15]
+        before = [r for r in rms if acts["ptt_down"] - 6 <= r[0] <= acts["ptt_down"] - 0.3]
+        after = [r for r in rms if acts["ptt_up"] + 0.4 <= r[0] <= acts["ptt_up"] + 6]
+        say_win = [r for r in rms if acts["say_start"] + 0.3 <= r[0] <= acts["say_end"] - 0.2]
+        mx = lambda xs: max((r[1] for r in xs), default=-1)  # noqa: E731
+        info["rms"] = {"hold_max": mx(hold), "say_max": mx(say_win), "before_max": mx(before), "after_max": mx(after)}
+        check("ptt: US-sent audio silent during the hold", hold and mx(hold) < 1e-5, f"max RMS {mx(hold):.2e} over {len(hold)} blocks")
+        check("ptt: US-sent audio live before and after the hold", mx(before) > 3e-5 and mx(after) > 3e-5,
+              f"before {mx(before):.2e}, after {mx(after):.2e}")
+        # and the real mic DID hear the phrase in that window (so the silence is the zeroing, not a quiet room)
+        mic = os.path.join(cdir, "mic.wav")
+        if not os.path.exists(mic) and os.path.exists(os.path.join(cdir, "mic.m4a")):
+            mic = os.path.join(OUT, "mic.wav")
+            sh("ffmpeg", "-y", "-loglevel", "error", "-i", os.path.join(cdir, "mic.m4a"), "-ar", "16000", "-ac", "1", mic)
+        meta = json.load(open(os.path.join(cdir, "meta.json")))
+        if os.path.exists(mic):
+            a, sr = read_wav(mic)
+            s0 = int((acts["say_start"] - meta["started"]) * sr)
+            s1 = int((acts["say_end"] - meta["started"]) * sr)
+            seg = a[max(0, s0):max(0, s1)]
+            r = math.sqrt(sum(x * x for x in seg) / max(1, len(seg))) / 32768 if seg else 0
+            info["rms"]["mic_track_during_say"] = r
+            check("ptt: the real mic heard the phrase during the hold", r > 3e-3, f"mic track RMS {r:.2e}")
+    else:
+        check("ptt: US-sent RMS timeline recorded", False, f"{len(rms)} blocks")
+    # auto-stop
+    meta = json.load(open(os.path.join(cdir, "meta.json")))
+    dt = (meta.get("stopped") or 0) - (info.get("us_close") or 0)
+    check("auto-stop when the call window closed (ended_by auto)", meta.get("ended_by") == "auto", f"ended_by={meta.get('ended_by')}, {dt:.1f} s after close")
+    check("auto-stop within 5 s of the mic release", meta.get("ended_by") == "auto" and dt <= 5, f"{dt:.1f} s")
+    check("call stayed personal (no integration/key)", not meta.get("integration") and meta.get("key") in (None, "", "personal"),
+          f"{meta.get('integration')}:{meta.get('key')}")
+    check("recorder captured system audio ('Them')", (json.load(open(os.path.join(cdir, "recorder.json"))) if os.path.exists(os.path.join(cdir, "recorder.json")) else {}).get("sys") == "ok", "")
+    rj = json.load(open(os.path.join(cdir, "recorder.json"))) if os.path.exists(os.path.join(cdir, "recorder.json")) else {}
+    check("Accessibility granted (recorder.json)", "granted" in json.dumps(rj).lower() or rj.get("ax") in (True, "granted") or
+          "mute" in rj, json.dumps({k: rj.get(k) for k in ("ax", "accessibility", "mute") if k in rj}), warn=True)
+    # transcript Assist section + library
+    check("transcript shows the assist cards", "## Assist" in tr or "Assist ·" in tr, "")
+    try:
+        from callrec import library
+        c = library.parse_call(cdir)
+        idx = library.build()
+        html = open(idx).read()
+        check("library renders the call (with its assist cards)", sid in html and bool(c) and
+              ("assist" in json.dumps(c).lower()), f"{idx}")
+    except Exception as e:
+        check("library renders the call", False, repr(e))
+    info["lat"] = lat
+    info["lat_all"] = lat_all
+    json.dump(info, open(os.path.join(OUT, "info.json"), "w"), indent=1)
+    json.dump(RESULTS, open(os.path.join(OUT, "results.json"), "w"), indent=1)
+    fails = [r for r in RESULTS if r["status"] == "FAIL"]
+    print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed; latencies {lat}; out {OUT}")
+    return not fails
+
+
+def main():
+    a = sys.argv[1:]
+    if "--sid" in a:
+        global OUT, PANEL_LOG
+        OUT = a[a.index("--out") + 1] if "--out" in a else OUT
+        PANEL_LOG = os.path.join(OUT, "panel.jsonl")
+        sid = a[a.index("--sid") + 1]
+    else:
+        sid = run_call()
+    sys.exit(0 if assess(sid) else 1)
+
+
+if __name__ == "__main__":
+    main()

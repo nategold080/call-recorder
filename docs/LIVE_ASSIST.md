@@ -240,6 +240,14 @@ Panel to engine: `{"cmd":"hello"}` (the reply is the state plus the current card
 `{"cmd":"ask","text":"..."}`, `{"cmd":"ptt_down"}`, `{"cmd":"ptt_up"}`.
 Engine to panel also sends `{"type":"warn","text"}` (shown briefly in the hud, fading after about 3 s; never a standing strip).
 
+## Panel debug log (tests)
+
+With `"assist_panel_log": true` (or a file path) in config.json, the panel appends every distinct rendered state
+(`{"ev":"render","armed","mode","format","pos","total","ack","id","kind","title","text","streaming","hint","t"}`),
+each hud flash (`{"ev":"flash","text"}`) and each hotkey (`{"ev":"hotkey","hid","down"}`) to
+`~/.cache/call-recorder/panel.jsonl` (or that path). The panel is excluded from screen capture, so this is what
+tests/e2e/run_e2e.py checks. The menu-bar app re-reads config.json when it changes.
+
 ## Hotkeys (native)
 
 The defaults are global: ⌃⌥↓ answer, ⌃⌥↑ AUTO, ⌃⌥←/⌃⌥→ history, ⌃⌥F format, ⌃⌥A focuses the ask box, hold ⌃⌥Space for push-to-ask (press and release are both used). They use
@@ -274,10 +282,9 @@ becomes a question to the assistant.
   picks the built-in or another physical input.
 - synthetic example
   synthetic example
-  hotkey shows "Turn on Live Assist (menu) to use this"). NOTE FOR THE PANEL WORKER (native/callrec.m): the
-  push-to-ask wording the brief asked for is "Turn on Live Assist to use push-to-ask"; and the "Live Assist by
-  Default" menu item should read `assist_default` with `default:YES` to match `core.DEFAULTS` (new installs have
-  assist on).
+  hotkey shows "Turn on Live Assist (menu) to use this"; the push-to-ask key shows "Turn on Live Assist to use
+  push-to-ask"). The "Live Assist by Default" menu item reads `assist_default` with `default:YES`, matching
+  `core.DEFAULTS` (new installs have assist on).
 - **Flow.** Push-to-ask works only when `vmic_status() == 2` (a call app is reading Call Recorder Mic). On press,
   the panel calls `vmic_set_zero(true)` and sends `ptt_down`. On release, it calls `vmic_set_zero(false)` and sends
   `ptt_up`. Otherwise the press does nothing: no capture, no zeroing. It only shows a transient hud message, "Push-to-ask
