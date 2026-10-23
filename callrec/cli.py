@@ -313,8 +313,13 @@ def segment_lines(sid, s, me, progress):
            for t in ("mic", "sys")}
     m = meta(sid)
     separate = m.get("source") == "recorded" and (has("sys", ".wav") or has("sys", ".m4a"))
+    st = {}
     lines = tr.merge(got["mic"], got["sys"], me=me if separate else "Speaker", them="Them",
-                     muted=tr.load_mute(f("mute", ".json")), ptt=tr.load_ptt(f("ptt", ".json")))
+                     muted=tr.load_mute(f("mute", ".json")), ptt=tr.load_ptt(f("ptt", ".json")), stats=st)
+    if got["sys"] and st.get("mic_lines"):   # how often the speaker-bleed filter fires on real calls (echo[.N].json)
+        core.write_json(f("echo", ".json"), st)
+        if st["echo_dropped"]:
+            print(f"callrec: echo filter dropped {st['echo_dropped']} of {st['mic_lines']} mic lines (segment {n})", file=sys.stderr)
     secs = s.get("seconds") or max([tr.wav_seconds(f(t, ".wav")) for t in ("mic", "sys")] + [l[1] for l in lines] + [0])
     lines = sorted(lines + tr.audio_gap_lines(rec_gaps(sid, n), me=me if separate else "Speaker", end=secs), key=lambda l: l[0])
     return lines, separate and bool(got["sys"]), separate, secs

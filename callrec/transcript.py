@@ -76,14 +76,16 @@ def peak(path):
 
 def transcribe(files, show, language=None):
     """Whisper (local, offline) on each WAV in parallel; segments cached beside it as <name>.json.
-    files: [wav path] -> {wav path: [(s, e, text)]}."""
+    files: [wav path] -> {wav path: [(s, e, text[, word_times])]}. synthetic example
+    synthetic example
+    -ojf keeps token times for resegment()."""
     exe = shutil.which("whisper-cli") or sys.exit("callrec: whisper-cli missing (run install.sh)")
     vad = os.path.join(core.MODELS, "ggml-silero-v5.1.2.bin")
     todo = [f for f in files if not os.path.exists(f[:-4] + ".json")]
     prog = {f: 0 for f in todo}
     procs = {}
     for f in todo:
-        cmd = [exe, "-m", model_path(), "-f", f, "-l", language or core.cfg()["language"], "-oj", "-of", f[:-4] + ".part",
+        cmd = [exe, "-m", model_path(), "-f", f, "-l", language or core.cfg()["language"], "-ojf", "-of", f[:-4] + ".part", "-bs", "1", "-bo", "1",
                "-pp", "-t", str(max(2, (os.cpu_count() or 8) // max(1, len(todo))))]
         if os.path.exists(vad):
             cmd += ["--vad", "-vm", vad]
@@ -106,8 +108,37 @@ def transcribe(files, show, language=None):
 
 
 def load_segs(json_path):
+    """Whisper JSON -> [(start_s, end_s, text)], plus a 4th item [(start_s, end_s, word)] when the JSON has token
+    timestamps (`-ojf`, written since 2026-10-23) and its words add up to the segment text."""
     j = core.read_json(json_path) or {}
-    return [(s["offsets"]["from"] / 1000, s["offsets"]["to"] / 1000, s["text"].strip()) for s in j.get("transcription", [])]
+    out = []
+    for s in j.get("transcription", []):
+        seg = (s["offsets"]["from"] / 1000, s["offsets"]["to"] / 1000, s["text"].strip())
+        w = token_words(s.get("tokens"))
+        if w and [x[2] for x in w] == seg[2].split():
+            # with --vad, whisper-cli maps segment times back to the recording but leaves token times on the
+            # VAD-trimmed clock: shift the words so the last one ends with the segment (whisper's segment ends are
+            # reliable, its starts run early after silence; see speech_start), never before the segment start
+            d = seg[1] - w[-1][1]
+            seg += ([(max(seg[0], x + d), max(seg[0], y + d), t) for x, y, t in w],)
+        out.append(seg)
+    return out
+
+def token_words(tokens):
+    """whisper-cli -ojf tokens -> [(start_s, end_s, word)]: a token starting with a space starts a word, others (",",
+    "n't", "'s") extend it; special tokens ([_BEG_], [_TT_n]) are skipped."""
+    out = []
+    for t in tokens or []:
+        x, o = t.get("text") or "", t.get("offsets") or {}
+        if not x or x.startswith("[_") or "from" not in o:
+            continue
+        a, b = o["from"] / 1000, o["to"] / 1000
+        if x.startswith(" ") or not out:
+            if x.strip():
+                out.append([a, b, x.strip()])
+        else:
+            out[-1][1], out[-1][2] = max(out[-1][1], b), out[-1][2] + x
+    return [tuple(w) for w in out]
 
 
 def words(t):
@@ -196,41 +227,116 @@ def load_ptt(path):
         return []
 
 
-def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=2.0, echo=0.6, muted=(), max_sentences=2, ptt=()):
+_END = re.compile(r"[.?!][\"')\]]*$")
+_CAP = re.compile(r"(?!I\b|I')[A-Z]")
+
+def resegment(segs, pause=2.0, max_words=45):
+    """synthetic example
+    synthetic example
+    Re-cut the word stream of consecutive segments [(s, e, text[, word_times])] into sentences: a sentence ends at
+    . ? or !, where the speaker paused `pause` s or more between words, or where a whisper segment starts with a
+    capital letter (a new sentence after one whisper left unpunctuated), and one longer than `max_words` words is
+    split at the comma nearest its middle (or, with no comma, at its middle). Words keep their whisper word times when
+    the segment has them, else they are spread evenly over the segment. -> [(s, e, text, word_times)]"""
+    words_ = []   # (start, end, word, starts a new whisper segment)
+    for seg in segs:
+        s, e, text = seg[0], seg[1], seg[2]
+        toks = text.split()
+        wt = seg[3] if len(seg) > 3 and seg[3] and len(seg[3]) == len(toks) else None
+        if wt:
+            words_ += [(a, max(a, b), w, i == 0) for i, (a, b, w) in enumerate(wt)]
+        else:
+            n = len(toks)
+            words_ += [(s + (e - s) * i / n, s + (e - s) * (i + 1) / n, w, i == 0) for i, w in enumerate(toks)]
+    out, cur = [], []
+
+    def flush():
+        if cur:
+            for part in _split_long(cur, max_words):
+                out.append((part[0][0], part[-1][1], " ".join(x[2] for x in part), [x[:3] for x in part]))
+            cur.clear()
+    for w in words_:
+        # a new whisper segment that starts with a capital (not "I", "I'm", ...) starts a new sentence, even when the
+        # one before had no closing punctuation
+        if cur and (w[0] - cur[-1][1] >= pause or w[3] and _CAP.match(w[2])):
+            flush()
+        cur.append(w)
+        if _END.search(w[2]) and not w[2].endswith("..."):
+            flush()
+    flush()
+    return out
+
+def _split_long(ws, max_words):
+    if len(ws) <= max_words:
+        return [ws]
+    mid = len(ws) // 2
+    commas = [i for i, w in enumerate(ws[:-1]) if w[2].endswith((",", ";", ":"))]
+    k = min(commas, key=lambda i: abs(i + 1 - mid)) + 1 if commas else mid
+    if k < 3 or len(ws) - k < 3:
+        k = mid
+    return _split_long(ws[:k], max_words) + _split_long(ws[k:], max_words)
+
+def norm_chars(t):
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+def mirror(text, other, min_block=3):
+    """Share of `text`'s letters and digits that appear, in order, in `other` (runs of at least `min_block` characters;
+    case, spacing and punctuation ignored). 1.0 = `text` is wholly contained in `other`."""
+    a, b = norm_chars(text), norm_chars(other)
+    if not a or not b:
+        return 0.0
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return sum(x.size for x in m.get_matching_blocks() if x.size >= min_block) / len(a)
+
+def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted=(), max_sentences=2, ptt=(), stats=None,
+          max_words=45):
     """Interleave our track and theirs into speaker-labelled lines.
 
-    mic, sys_: [(start_s, end_s, text)]. A mic segment whose words mostly repeat what the system track said at the same
-    moment is their voice leaking from the speakers into our mic, so it is dropped (never inside a push-to-ask span: that
-    speech is ours, said to the assistant while the call hears silence). Mic segments spoken mostly inside a
-    `muted` span [(start_s, end_s)] are labelled me + MUTED, and inside a push-to-ask `ptt` span me + PTT; a mic segment
-    that straddles a span edge is first split there (split_at_edges; an optional 4th tuple item gives word times). Segment starts
-    are first moved to where the speech plausibly began (speech_start), since whisper's starts run early after silence. Consecutive segments from the same speaker (and mute state)
-    less than `gap` seconds apart are joined, but only while the joined line stays at `max_sentences` sentences or fewer,
-    so a long monologue still reads as several timestamped lines. Returns [(start_s, end_s, speaker, text)]."""
+    mic, sys_: [(start_s, end_s, text[, word_times])]. Segment starts are first moved to where the speech plausibly
+    began (word times when given, else speech_start: whisper's starts run early after silence), then each track is
+    re-cut into sentences (resegment). Mic sentences spoken mostly inside a `muted` span [(start_s, end_s)] are labelled
+    me + MUTED, and inside a push-to-ask `ptt` span me + PTT; one that straddles a span edge is first split there
+    (split_at_edges).
+
+    Speaker bleed: with laptop speakers and no headphones, their voice reaches our raw mic and whisper writes it twice.
+    A mic sentence of 2+ words whose letters near-exactly mirror (`echo`, see mirror()) what the system track said
+    overlapping it in time (within `window` s) is dropped as that echo. Deliberately conservative: a looser match, a
+    one-word line, or anything inside a push-to-ask span (ours by definition: the call hears silence) is kept. Pass a
+    dict as `stats` to get {"mic_lines", "echo_dropped", "dropped": [[start_s, mic_text, their_text]]}.
+
+    Consecutive sentences from the same speaker (and mute state) less than `gap` seconds apart are joined while the
+    line stays at `max_sentences` sentences and `max_words` words or fewer, so a long monologue reads as several
+    timestamped lines. Returns [(start_s, end_s, speaker, text)]."""
+    def start(seg):
+        return max(seg[0], seg[3][0][0]) if len(seg) > 3 and seg[3] else speech_start(seg[0], seg[1], seg[2])
+
+    def prep(segs):
+        return resegment(sorted(((start(x), x[1], x[2], x[3] if len(x) > 3 else None) for x in segs if words(x[2])),
+                                key=lambda x: x[0]))
     edges = [x for a, b in list(ptt) + list(muted) for x in (a, b) if x != float("inf")]
-    mic = [p for seg in mic for p in split_at_edges(
-        max(seg[0], seg[3][0][0]) if len(seg) > 3 and seg[3] else speech_start(seg[0], seg[1], seg[2]), seg[1], seg[2], edges,
-        seg[3] if len(seg) > 3 else None)]
-    sys_ = [(speech_start(s, e, t), e, t) for s, e, t in sys_]
-    out = []
+    mic = [p for s, e, t, wt in prep(mic) for p in split_at_edges(s, e, t, edges, wt)]
+    sys_ = [(s, e, t) for s, e, t, _ in prep(sys_)]
+    out, dropped = [], []
     for s, e, text in mic:
         w = words(text)
         if not w:
             continue
         in_ptt = bool(ptt) and is_muted(s, e, ptt)
-        near = [x for x in sys_ if x[0] < e + window and x[1] > s - window]
-        theirs = [y for x in near for y in words(x[2])]
-        if theirs and not in_ptt:   # push-to-ask speech is ours by definition (the call hears silence): never echo
-            same = sum(b.size for b in difflib.SequenceMatcher(None, w, theirs, autojunk=False).get_matching_blocks())
-            if same / len(w) >= echo:
+        if not in_ptt and len(w) >= 2:   # push-to-ask speech is ours by definition (the call hears silence): never echo
+            theirs = " ".join(x[2] for x in sys_ if x[0] < e + window and x[1] > s - window)
+            if theirs and mirror(text, theirs) >= echo:
+                dropped.append([round(s, 1), text.strip(), theirs])
                 continue
         who = me + PTT if in_ptt else me + MUTED if muted and is_muted(s, e, muted) else me
         out.append((s, e, who, text.strip()))
-    out += [(s, e, them, text.strip()) for s, e, text in sys_ if words(text)]
+    if stats is not None:
+        stats.update(mic_lines=len(mic), echo_dropped=len(dropped), dropped=dropped)
+    out += [(s, e, them, text.strip()) for s, e, text in sys_]
     out.sort(key=lambda x: (x[0], x[2]))
     lines = []
     for s, e, who, text in out:
-        if lines and lines[-1][2] == who and s - lines[-1][1] < gap and sentences(lines[-1][3] + " " + text) <= max_sentences:
+        if lines and lines[-1][2] == who and s - lines[-1][1] < gap and sentences(lines[-1][3] + " " + text) <= max_sentences \
+                and len((lines[-1][3] + " " + text).split()) <= max_words:
             lines[-1] = (lines[-1][0], max(e, lines[-1][1]), who, lines[-1][3] + " " + text)
         else:
             lines.append((s, e, who, text))

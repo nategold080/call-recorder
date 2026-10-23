@@ -386,6 +386,34 @@ check("ptt edge inside a 10 s segment: the part after the press is (to assistant
       and " ".join(t_ for *_, t_ in l4).startswith("so the sites"))
 l5 = tr.merge([(100.0, 110.0, "one two three four", [(100, 101, "one"), (101, 102, "two"), (107, 108, "three"), (108, 109, "four")])],
               [], me="Nate", muted=[(105.0, 120.0)])
+# synthetic test line
+rs = tr.resegment([(14.5, 32.0, "Hi. synthetic test line synthetic test line", None),
+                   (32.0, 34.0, "cost us? synthetic test line", None)])
+check("resegment: sentences across whisper pieces", [t for s_, e_, t, w_ in rs] ==
+      ["Hi.", "synthetic test line", "synthetic test line", "synthetic test line"])
+long_ = " ".join(["word"] * 30) + ", " + " ".join(["more"] * 30) + "."
+check("resegment: a 60-word sentence splits at its comma", [len(t.split()) for *_, t, w_ in tr.resegment([(0, 30, long_)])] == [30, 30])
+check("resegment: a new capitalised whisper segment starts a sentence; 'I' does not",
+      len(tr.resegment([(0, 2, "so we tried", None), (2.1, 3, "Then it worked.", None)])) == 2
+      and len(tr.resegment([(0, 2, "so then", None), (2.1, 3, "I tried it.", None)])) == 1)
+# -ojf tokens with --vad are on the trimmed clock: words are shifted to end with the segment
+jp = os.path.join(TMP, "w.json")
+json.dump({"transcription": [{"offsets": {"from": 190210, "to": 192340}, "text": " How should I ask?", "tokens": [
+    {"text": "[_BEG_]", "offsets": {"from": 0, "to": 0}}, {"text": " How", "offsets": {"from": 38800, "to": 38900}},
+    {"text": " should", "offsets": {"from": 38900, "to": 39000}}, {"text": " I", "offsets": {"from": 39000, "to": 39100}},
+    {"text": " ask", "offsets": {"from": 39100, "to": 39300}}, {"text": "?", "offsets": {"from": 39300, "to": 39340}}]}]}, open(jp, "w"))
+ws = tr.load_segs(jp)[0][3]
+check("load_segs: token words on the recording clock", [w_ for *_, w_ in ws] == ["How", "should", "I", "ask?"]
+      and abs(ws[-1][1] - 192.34) < 0.01 and ws[0][0] >= 190.21)
+st_ = {}
+le = tr.merge([(5.0, 7.0, "We manage forty storage sites."), (20.0, 21.0, "Okay."), (30.0, 32.0, "what would it cost"),
+               (40.0, 42.0, "Sounds good, thank you so much.")],
+              [(5.1, 7.1, "We manage forty storage sites."), (20.0, 21.0, "Okay."), (30.0, 32.0, "What would it cost?"),
+               (40.0, 42.0, "Sounds good to me.")], me="Nate", ptt=[(29.5, 33.0)], stats=st_)
+check("echo: near-exact mirror dropped; one word, push-to-ask and a looser match kept; counted",
+      [(w, t_) for s_, e_, w, t_ in le if w.startswith("Nate")] == [("Nate", "Okay."), ("Nate" + tr.PTT, "what would it cost"),
+                                                                    ("Nate", "Sounds good, thank you so much.")]
+      and st_["echo_dropped"] == 1 and st_["mic_lines"] == 4)
 check("split uses word timestamps when present", [(w, t_) for s_, e_, w, t_ in l5] == [("Nate", "one two"), ("Nate" + tr.MUTED, "three four")])
 
 # permissions: new call folders 0700 / files 0600; migrate tightens old ones
