@@ -12,6 +12,7 @@
 - (void)handle:(NSDictionary *)m;
 - (void)userResized;
 - (void)showOffHint;
+- (void)showPtt:(BOOL)listening;
 @end
 
 static void snap(Assist *a, NSString *dir, NSString *name, NSString *appearance) {
@@ -113,6 +114,17 @@ int main(int argc, const char *argv[]) {
     snap(v, dir, [pre stringByAppendingString:@"v9-waiting-dark"], NSAppearanceNameDarkAqua);
     [v handle:@{@"type": @"ack", @"id": @"k_9", @"title": @"What does onboarding look like for a three-location practice?"}];
     snap(v, dir, [pre stringByAppendingString:@"v9-waiting-then-question"], NSAppearanceNameAqua);
+    // push-to-ask: held (red, mic, meter) and just released ("Got it…")
+    Assist *h = [Assist new];
+    [h buildPanel];
+    [h handle:@{@"type": @"state", @"mode": @"manual", @"format": @"sentences", @"pos": @1, @"total": @1}];
+    [h handle:@{@"type": @"card", @"id": @"p1", @"kind": @"CARD", @"source": @"prepared", @"title": @"Price?", @"text": @"$299 a month.", @"streaming": @NO, @"pos": @1, @"total": @1}];
+    [h setValue:@0.45 forKey:@"pttTestLevel"];
+    [h showPtt:YES];
+    snap(h, dir, @"ptt-listening-light", NSAppearanceNameAqua);
+    snap(h, dir, @"ptt-listening-dark", NSAppearanceNameDarkAqua);
+    [h showPtt:NO];
+    snap(h, dir, @"ptt-gotit-light", NSAppearanceNameAqua);
     (void)p;
     for (NSString *k in @[@"LiveAssistPanelBase", @"LiveAssistPanelSize", @"NSWindow Frame LiveAssistPanel"]) [ud removeObjectForKey:k];
   }

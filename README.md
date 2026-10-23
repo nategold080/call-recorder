@@ -242,6 +242,8 @@ Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_
 | `summary_model` | `sonnet` | Claude model for the summary |
 | `assist_default` | `true` | Turn Live Assist on for each recording |
 | `assist_format` | `sentences` | Answer format: `sentences` or `bullets` (menu: Bullet-Point Answers) |
+| `ptt_sounds` | `true` | Soft Tink on push-to-ask press and Pop on release (local output only, never in the call) |
+| `ptt_show_level` | `true` | Live mic level meter on the red "Listening to you" card while you hold the key |
 | `assist_filler` | `true` | Show a short filler line while the answer is coming |
 | `assist_filler_delay` | `1.7` | Seconds before the filler appears |
 | `assist_filler_hold` | `0.6` | Seconds the filler stays before the real answer replaces it |

@@ -23,11 +23,14 @@ static vmic_fifo fifo;
 static vmic_src rs;
 static vmic_ramp ramp = {1.f};
 static _Atomic bool zeroOn;
+static _Atomic float inLevel;                       // peak of the last real-mic buffer, 0...1 (for the push-to-ask meter)
 static float mono[MAX_FRAMES];                      // feed IOProc scratch
 
 static AudioObjectPropertyAddress paddr(AudioObjectPropertySelector s, AudioObjectPropertyScope sc) {
   return (AudioObjectPropertyAddress){s, sc, kAudioObjectPropertyElementMain};
 }
+
+float vmic_input_level(void) { return atomic_load(&inLevel); }
 
 void vmic_fill(float *dst, const float *src, size_t n, bool zero) {
   if (zero || !src) { memset(dst, 0, n * sizeof *dst); return; }
@@ -109,6 +112,11 @@ static OSStatus src_io(AudioObjectID d, const AudioTimeStamp *now, const AudioBu
   const AudioBuffer *b = &in->mBuffers[0];  // channel 0 (interleaved or not, it is the first sample of buffer 0)
   UInt32 ch = b->mNumberChannels ? b->mNumberChannels : 1;
   if (!b->mData) return 0;
+  {
+    const float *x = b->mData; size_t n = b->mDataByteSize / (sizeof(float) * ch); float pk = 0;
+    for (size_t i = 0; i < n; i++) { float v = fabsf(x[i * ch]); if (v > pk) pk = v; }
+    atomic_store(&inLevel, pk);
+  }
   vmic_fifo_push(&fifo, b->mData, b->mDataByteSize / (sizeof(float) * ch), ch);
   return 0;
 }

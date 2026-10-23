@@ -36,6 +36,7 @@
 __attribute__((weak)) void vmic_start(void) {}
 __attribute__((weak)) void vmic_set_zero(bool on) {}
 __attribute__((weak)) int vmic_status(void) { return 0; }
+__attribute__((weak)) float vmic_input_level(void) { return 0; }
 
 // CATapDescription (macOS 14.2+), declared here so ARC applies init/ownership rules to the runtime-loaded class.
 @protocol TapDescription
@@ -1426,6 +1427,8 @@ enum { HK_DOWN = 1, HK_UP, HK_LEFT, HK_RIGHT, HK_FORMAT, HK_ASK, HK_PTT };
 @interface Assist : NSObject <NSTextFieldDelegate>
 @property(readonly) BOOL armed;
 @property(readonly) NSString *format;
+@property void (^onPtt)(BOOL held);  // the menu-bar cue
+@property (readonly) BOOL pttActive;
 @property BOOL standby;  // recording without live assist: the hotkeys only say how to turn it on
 - (void)resetPanel;
 - (void)updateArmed:(BOOL)armed sock:(NSString *)sock cfg:(NSDictionary *)cfg;
@@ -1564,6 +1567,87 @@ PANEL_COLOR(hud_bg, rgba(0x1F2024, 0.94), rgba(0xF2F3F5, 0.96))
 }
 @end
 
+// Push-to-ask state, full-bleed over the card while ⌃⌥Space is held: a red slab with a pulsing mic, "Listening to you —
+// call is muted" and (optionally) a live level meter; on release "Got it…" in blue for a moment. Deliberately unlike
+// the normal card (white / dark grey) in both appearances. 30 fps timer only while shown; drawn in drawRect.
+@interface AssistPtt : NSView
+@property BOOL listening;      // YES: red "Listening", NO: blue "Got it…"
+@property BOOL showLevel;
+@property float (^levelProvider)(void);
+@end
+@implementation AssistPtt {
+  NSTimer *timer;
+  double t0;
+  float lvl;
+}
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+- (void)viewDidChangeEffectiveAppearance { self.needsDisplay = YES; }
+- (void)setHidden:(BOOL)h {
+  [super setHidden:h];
+  if (h) { [timer invalidate]; timer = nil; return; }
+  if (timer) return;
+  t0 = host_now();
+  __weak AssistPtt *w = self;
+  timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer *t) {
+    AssistPtt *s = w;
+    if (!s) { [t invalidate]; return; }
+    float v = s.levelProvider ? s.levelProvider() : 0;
+    s->lvl = v > s->lvl ? v : s->lvl * 0.82f;  // fast attack, smooth release
+    s.needsDisplay = YES;
+  }];
+  [NSRunLoop.currentRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+- (void)setLevel:(float)v { lvl = v; }
+- (void)drawRect:(NSRect)dirty {
+  if (lvl == 0 && _levelProvider) lvl = _levelProvider();  // before the first timer tick (and in previews)
+  NSRect b = self.bounds;
+  BOOL dark = [self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] == NSAppearanceNameDarkAqua;
+  NSColor *fill = _listening ? (dark ? rgba(0xD92D27, 1) : rgba(0xC4161C, 1)) : (dark ? rgba(0x2F6FDB, 1) : rgba(0x0A4FB8, 1));  // white text >= 5:1 on each
+  [[NSBezierPath bezierPathWithRoundedRect:b xRadius:12 yRadius:12] addClip];
+  [fill set];
+  NSRectFill(b);
+  NSColor *white = NSColor.whiteColor;
+  CGFloat cx = 44, cy = NSMidY(b) + (_showLevel && _listening ? 8 : 0);
+  if (_listening) {
+    double ph = fmod(host_now() - t0, 1.0);  // a ring that expands and fades once a second
+    CGFloat rr = 22 + 16 * ph;
+    [[white colorWithAlphaComponent:0.55 * (1 - ph)] set];
+    NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rr, cy - rr, 2 * rr, 2 * rr)];
+    ring.lineWidth = 3;
+    [ring stroke];
+    [white set];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 22, cy - 22, 44, 44)] fill];
+    NSImage *mic = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:nil];
+    mic = [mic imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightBold]];
+    NSSize ms = mic.size;
+    [fill set];
+    NSImage *tint = [NSImage imageWithSize:ms flipped:NO drawingHandler:^BOOL(NSRect r) {
+      [mic drawInRect:r]; [fill set]; NSRectFillUsingOperation(r, NSCompositingOperationSourceIn); return YES; }];
+    [tint drawInRect:NSMakeRect(cx - ms.width / 2, cy - ms.height / 2, ms.width, ms.height)];
+  }
+  NSString *t = _listening ? @"Listening to you — call is muted" : @"Got it…";
+  NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+  ps.lineBreakMode = NSLineBreakByWordWrapping;
+  NSDictionary *a = @{NSFontAttributeName: [NSFont systemFontOfSize:_listening ? 18 : 22 weight:NSFontWeightHeavy], NSForegroundColorAttributeName: white, NSParagraphStyleAttributeName: ps};
+  CGFloat tx = _listening ? 84 : 20, tw = NSWidth(b) - tx - 16;
+  NSRect tb = [t boundingRectWithSize:NSMakeSize(tw, 200) options:NSStringDrawingUsesLineFragmentOrigin attributes:a];
+  CGFloat ty = _listening ? cy - NSHeight(tb) / 2 : NSMidY(b) - NSHeight(tb) / 2;
+  [t drawWithRect:NSMakeRect(tx, ty, tw, NSHeight(tb)) options:NSStringDrawingUsesLineFragmentOrigin attributes:a];
+  if (_listening && _showLevel) {  // meter: a rounded track along the bottom, the fill follows the mic
+    NSRect tr = NSMakeRect(20, 14, NSWidth(b) - 40, 8);
+    [[white colorWithAlphaComponent:0.28] set];
+    [[NSBezierPath bezierPathWithRoundedRect:tr xRadius:4 yRadius:4] fill];
+    CGFloat f = MIN(1, sqrt(MAX(0, lvl)) * 1.3);  // peak -> perceptual
+    if (f > 0.02) {
+      [white set];
+      [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(tr), NSMinY(tr), MAX(8, NSWidth(tr) * f), 8) xRadius:4 yRadius:4] fill];
+    }
+  }
+}
+@end
+
+static BOOL pttflag(NSDictionary *cfg, NSString *k) { id v = cfg[k]; return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : YES; }  // ptt_sounds / ptt_show_level, default on
+
 static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
   NSTextField *t = [NSTextField labelWithString:@""];
   t.font = [NSFont systemFontOfSize:size weight:w];
@@ -1645,7 +1729,7 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   CFMachPortRef tap;
   CFRunLoopSourceRef tapSrc;
   BOOL pttHeld;
-  NSUInteger pttToken;
+  NSUInteger pttToken, gotToken;
   NSEventModifierFlags pttMods;  // the push-to-ask modifiers: once none is held, the key is surely up
   NSString *tapWarn, *hint, *mode;
   NSInteger pos, total;
@@ -1657,12 +1741,14 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   AssistBG *bg;
   NSTextField *question, *autoDot, *strip, *ask;
   AssistPill *hud;
+  AssistPtt *pttView;
+  float pttTestLevel;  // preview only: >0 overrides the mic level
   BOOL engineHints;  // the engine sends its own {"type":"hint"} lines: the local nav flash stays quiet
   NSScrollView *scroll;
   NSTextView *answer;
   CGFloat bulletW;  // bullets: natural width of the longest line (0: not bullets), the block is centered on it
   NSDictionary *ack;    // {"type":"ack","id","title"}: a question being answered; shown over the card until one arrives
-  NSUInteger ackToken;  // bumps per ack: the 10 s backup clear only drops the ack it was set for
+  NSUInteger ackToken;  // bumps per ack message: the 12 s watchdog only drops an ack nothing followed up
   AssistDots *dots;
   NSSize baseSize;  // width: the width you last dragged it to (else compact's); height is always fitted to the card
   NSUInteger offToken;  // bumps per "Live Assist is off" hint: only the last one's timer hides the panel
@@ -1812,6 +1898,7 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
 - (void)dropConn {
   AssistConn *c = conn;
   conn = nil;
+  ack = nil;  // no engine on the other end: nothing can follow up its ack (a restarted one resends its own on hello)
   if (pttHeld) { pttHeld = NO; hint = nil; vmic_set_zero(false); }
   if (c) @synchronized(c) { if (!c->closed) shutdown(c->fd, SHUT_RDWR); }  // the reader sees EOF and closes it
 }
@@ -1853,10 +1940,9 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   } else if ([type isEqual:@"ack"]) {
     ack = m;
     NSUInteger t = ++ackToken;
-    // The engine clears it after 10 s; this is the backup if that never arrives. Waiting for the other side to finish
-    // the question can take longer, so that placeholder gets more time.
-    double backup = [S(m[@"state"]) isEqual:@"waiting_question"] ? 45 : 10.5;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(backup * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Watchdog: the engine ends every ack (its answer, "No answer", or ack_clear) and resends a live one every 5 s, so
+    // an ack with no follow-up for 12 s means the engine is stuck or gone: drop it rather than pulse forever.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       if (t == self->ackToken && self->ack) { self->ack = nil; [self render]; }
     });
     if (_armed && !panel.visible) [panel orderFrontRegardless];
@@ -1962,7 +2048,30 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   vmic_set_zero(true);
   [self send:@{@"cmd": @"ptt_down"}];
   hint = @"Listening to you, not the call";
+  if (pttflag(cfg, @"ptt_sounds")) [[NSSound soundNamed:@"Tink"] play];  // local output only; the call hears the silent virtual mic
+  [self buildPanel];
+  [panel orderFrontRegardless];  // even if it was hidden
   [self render];
+  if (_onPtt) _onPtt(YES);
+}
+
+- (BOOL)pttActive { return pttHeld; }
+
+// Show the PTT slab (listening: red; else the "Got it…" blue one). nil hides it.
+- (void)showPtt:(BOOL)listening {
+  if (!pttView) {
+    pttView = [[AssistPtt alloc] initWithFrame:bg.bounds];
+    pttView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    pttView.hidden = YES;
+    __weak Assist *w = self;
+    pttView.levelProvider = ^float{ Assist *s = w; return s ? (s->pttTestLevel > 0 ? s->pttTestLevel : vmic_input_level()) : 0; };
+    [bg addSubview:pttView positioned:NSWindowAbove relativeTo:nil];
+  }
+  pttView.frame = bg.bounds;
+  pttView.listening = listening;
+  pttView.showLevel = pttflag(cfg, @"ptt_show_level");
+  pttView.hidden = NO;
+  pttView.needsDisplay = YES;
 }
 
 - (void)pttUp {
@@ -1972,7 +2081,14 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [self send:@{@"cmd": @"ptt_up"}];
   hint = nil;
   pttToken++;
+  if (pttflag(cfg, @"ptt_sounds")) [[NSSound soundNamed:@"Pop"] play];
+  [self showPtt:NO];  // "Got it…" at once, then the normal card
+  if (_onPtt) _onPtt(NO);
   [self render];
+  NSUInteger tk = ++gotToken;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (tk == self->gotToken && !self->pttHeld) { self->pttView.hidden = YES; }
+  });
 }
 
 // ---- bare-arrow event tap (Accessibility)
@@ -2407,6 +2523,8 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   strip.attributedStringValue = st;
   strip.backgroundColor = warns.count ? warn_bg() : hint_bg();
   [self layout];
+  if (pttHeld) [self showPtt:YES];
+  else if (pttView && !pttView.hidden && pttView.listening) pttView.hidden = YES;  // released by a failsafe path
 
   // A new card starts at the top; a streaming one follows its newest words.
   NSString *cid = S(c[@"id"]) ?: @"";
@@ -2551,6 +2669,8 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [self loadIcons];
   dismissed = [NSMutableSet set];
   assist = [Assist new];
+  __weak id wself = self;
+  assist.onPtt = ^(BOOL held) { [wself tick]; };
   if (vmic_status() != 0) vmic_start();  // Call Recorder Mic installed: forward the real mic into it (push-to-ask)
   item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
   item.button.imagePosition = NSImageLeft;
@@ -2635,6 +2755,12 @@ static BOOL pid_alive(id v) {
     item.button.title = @"";
     item.button.toolTip = APP_NAME;
   }
+  if (assist.pttActive) {  // push-to-ask held: unmistakable in the menu bar
+    item.button.attributedTitle = [[NSAttributedString alloc] initWithString:@" ● Ask" attributes:@{
+      NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightBold], NSForegroundColorAttributeName: NSColor.systemRedColor, NSBaselineOffsetAttributeName: @0.5}];
+    item.button.contentTintColor = NSColor.systemRedColor;
+    item.button.toolTip = @"Push-to-ask: the call hears silence while you hold the key";
+  } else item.button.contentTintColor = nil;
   // Live assist is armed while a recording runs and its engine is up: panel, socket, hotkeys (all torn down otherwise).
   NSDictionary *as = r ? self.assistState : nil;
   assist.standby = r != nil && as == nil;
