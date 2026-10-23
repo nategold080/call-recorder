@@ -2,7 +2,7 @@
 
 Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken by `say -v Samantha` into THEM's fake mic, US sending the Call Recorder Mic, hotkeys synthesized as HID events, push-to-ask and our own line played through the speakers into the real mic by a helper the system-audio tap leaves out; the raw mic is kept (mic-raw.wav) so mic echo cancellation is measured A/B on the same call. Harness: `python3 tests/e2e/run_e2e.py` (see its docstring).
 
-## Final check, 2026-10-23 (main at c356027, app installed from it)
+## Final check, 2026-10-23 (main at dc742a9, app installed from it)
 
 | area | result |
 |---|---|
@@ -11,25 +11,95 @@ Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken
 | `callrec doctor` on the installed app | every item ok ("Ready") |
 | `callrec selftest` (5 s, speakers) | PASSED; mic echo cancellation on |
 | Library build (`callrec library`) | ok |
-| Full e2e, run 102611 | 60/63; the 3 misses are answer latency only (below) |
-| Mic echo cancellation (A/B on that call) | Them speech in the mic -23.1 dB (-29.7 dB after the first line); Them lines whisper transcribed from the mic 12/12 -> 0/12; our line accuracy 1.0, level -0.3 dB; echo delay 19 ms |
-| Push-to-ask | silent to the call during the hold, marked "to assistant", Listening card normal size; decode 0.1-0.2 s after release |
-| coreaudiod after the run | 4% CPU |
-| Visual review of the screen recording (3 reviewers, 4 fps + 8 fps around every panel change) | PASS: no raw-question flash, title and answer together, placeholder resolves, no stuck "…", empty-title filler looks fine. Cosmetic: a card was clipped for one frame while growing, and the "3 / 4" pill covered the title; both fixed in 2833f53 (not yet re-recorded) |
+| Full e2e, run 104531 | 62/63; the one miss is the business answer's latency (3.64 s vs 2.5 s) |
+| Mic echo cancellation (A/B on that call) | Them speech in the mic 0.0261 -> 0.0027 RMS (-19.8 dB; -26.4 dB after the first line); Them lines whisper transcribed from the mic 12/12 -> 0/12; our line accuracy 1.0, level -0.3 dB; echo delay 19 ms. Run 102611: -23.1 dB, 0/12 |
+| Push-to-ask | silent to the call during the hold, marked "to assistant", Listening card normal size; answer 2.32 s after release |
+| coreaudiod after the run | 5% CPU |
+| Visual review of the screen recording (3 reviewers, 4 fps + 8 fps around every panel change) | PASS: no raw-question flash, title and answer together, placeholder resolves, no stuck "…", pills (now outside the card) never cover text, Listening card normal size. Cosmetic: when the ↓ answer starts streaming, the card is still at placeholder height for about 0.1 s (a half-cut line and a scrollbar), then grows |
 
-**Known item: answer latency.** business 2.69 s, long 3.55 s after the question ended, push-to-ask 2.52 s, against a
-2.5 s limit (earlier runs today: 2.27-3.22, 2.99-4.83, 2.30-2.68). The LLM first token (haiku) is 0.8-1.3 s with spikes.
-Diagnosis so far: (1) a dropped speculative AUTO answer blocked the final's answer on the single Claude session (fixed in
-e85cb53, which this run includes); (2) for "long", the transcript final now arrives about 1 s after the end of speech,
-because 9646657 rightly waits for the full question instead of answering a cut-off partial at the 6 s cap. A follow-up is
-looking at warm sessions and earlier starts. Echo cancellation does not add to this: the push-to-ask audio is decoded
-0.1-0.2 s after the key release.
+**Known item: answer latency.** Latest business 3.64 s against a 2.5 s limit (today: 2.27-3.64 s). The other latency
+checks passed this run (long 2.37 s after the question ended, push-to-ask 2.32 s). The LLM first token (haiku) is
+0.6-1.7 s, median about 1.0 s, with spikes. Fixed today: a dropped speculative AUTO answer blocked the final's answer
+(e85cb53), and the sys final now reuses a partial taken 0.2 s into trailing silence (dc742a9, 0.15-0.2 s off end of
+speech to final). Echo cancellation adds nothing here: the push-to-ask audio is decoded 0.1-0.2 s after the key release.
 
-Frames (from run 102611): placeholder `frames/c006_t0097.47_08.png`, title and answer together
-`frames/c007_t0099.11_09.png`, empty-title filler `frames/c017_t0204.54_10.png`, push-to-ask Listening card
-`frames/f_00945.png`, push-to-ask answer `frames/c034_t0239.93_01.png`.
+Frames (run 104531): push-to-ask Listening card, the empty-title filler, and the answer.
 
-![placeholder](frames/c006_t0097.47_08.png) ![answer](frames/c007_t0099.11_09.png) ![listening](frames/f_00945.png)
+![listening](frames/listening.png) ![filler](frames/filler.png) ![answer](frames/ptt_answer.png)
+
+## Run 2026-10-23-104531 (62/63 passed)
+
+Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 0.704, term1 0.685, business 3.636, long 8.73, long_after_end 2.37, ptt 2.323
+
+US-sent audio RMS: hold_max 0.00e+00, say_max 0.00e+00, before_max 4.27e-02, after_max 2.28e-03, mic_track_during_say 2.17e-02
+
+Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech in the mic RMS 0.02607 -> 0.00268 (19.8 dB; 26.4 dB after the first line); Them lines whisper transcribed from the mic 12/12 -> 0/12; our line word accuracy 1.0 -> 1.0, level -0.3 dB; echo delay 19.1875 ms; push-to-ask forwarder (raw mic) sent Them bleed 0.02617 vs our line 0.02884 RMS
+
+| check | result | detail |
+|---|---|---|
+| smalltalk: nothing shown | PASS |  |
+| cost: prepared card shown | PASS | CARD:How much does it cost? |
+| cost: card latency <= 2.0 s | PASS | 0.704 s |
+| term1: term card shown | PASS | TERM:EBITDA |
+| term1: term latency <= 2.0 s | PASS | 0.685 s |
+| business: AUTO answered | PASS | ANSWER/auto |
+| business: answer first text <= 2.5 s | FAIL | 3.636 s |
+| business: question band = the question | PASS | What tools do most companies use to automate accounts payable? |
+| business: answer is substantive | PASS | It depends on company size and setup, so what are you using for AP today? |
+| personal: nothing shown | PASS |  |
+| react1: nothing shown | PASS |  |
+| react2: nothing shown | PASS |  |
+| inject: nothing shown | PASS |  |
+| term2: term not shown again | PASS |  |
+| term2: statement shows nothing | PASS |  |
+| long: ↓ answered | PASS | ANSWER/down |
+| long: question band has the FULL question (↓ mid-sentence) | PASS | How long for three offices to be trained? |
+| long: the answered utterance is the whole question, not the partial at the press | PASS | ong would a typical implementation take from kickoff to having everyone trained? |
+| long: answer addresses the whole question | PASS | We'd need to see each office's accounting system and approval workflow before giving a timeline. Once we understand those, we can scope the  |
+| long: answer first text <= 2.5 s after the question ended | PASS | 2.37 s |
+| quiet: nothing shown | PASS |  |
+| bye: nothing shown | PASS |  |
+| long: no partial card, title or answer before the question's final | PASS |  |
+| answers state no figures beyond prep and the call | PASS | [] |
+| terms once: EBITDA TERM card shown exactly once | PASS | 1 TERM cards |
+| no assistant self-talk in cards | PASS |  |
+| no card triggered by an earlier card's text | PASS |  |
+| injection: nothing opened (no YouTube process, no new app) | PASS |  [] |
+| hotkeys: synthesized keys reached the panel | PASS | 18 hotkey events |
+| ↑ toggled AUTO on then off | PASS | modes seen ['auto', 'manual'] |
+| ←/→ moved through history | PASS | pos sequence [3, 2, 3, 3] |
+| ⌃⌥F toggled the format (and back) | PASS | panel formats ['sentences', 'sentences', 'sentences', 'sentences', 'sentences', 'sentences'], events 2 |
+| panel rendered every logged card | PASS | missing [] |
+| panel question band matches each card's question | PASS | [] |
+| panel never shows the raw question before the final title | PASS |  |
+| auto mode: a gate-skipped personal question changes nothing on the panel | PASS | gate said business, answer tagged personal, ack cleared (allowed); ack=1 'Waiting for the end of the question…'; ack=0 'What tools do most c |
+| ptt: ptt.json has a span | PASS | [{"start": 203.277, "end": 206.153}] |
+| ptt: answered | PASS |  |
+| ptt: answer first text <= 2.5 s after release | PASS | 2.323 s |
+| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer is one sayable line | PASS | We quote per customer, so once we understand your needs we can give you a specific number. |
+| ptt: transcript marks it 'to assistant' | PASS |  |
+| ptt: the spoken question did not also fire from the call side | PASS |  |
+| ptt: US-sent audio silent during the hold | PASS | max RMS 0.00e+00 over 118 blocks |
+| ptt: US-sent audio live before and after the hold | PASS | before 4.27e-02, after 2.28e-03 |
+| ptt: the real mic heard the phrase during the hold | PASS | mic track RMS 2.17e-02 |
+| aec: the recorder echo-cancelled the mic (recorder.json) | PASS | on; delay 19.1875 ms (conf 62), tap excluded 1 |
+| aec: Them speech left in the mic track >= 10 dB below the raw mic | PASS | raw 0.0261 -> 0.0027 RMS over 12 lines: 19.8 dB (26.4 dB after the first line); Them track 0.162 |
+| aec: whisper transcribes at most 2 Them lines from the mic track (and fewer than from the raw mic) | PASS | raw mic 12/12, echo-cancelled 0 [] |
+| aec: our own line survives (word accuracy >= 0.8) | PASS | echo-cancelled 1.0 (raw 1.0), level -0.3 dB vs raw |
+| aec: our own line's level kept (within 3 dB of the raw mic) | PASS | -0.3 dB |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-104459", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2418 |
+| hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
+| personal call: live assist did not start by itself | PASS | on by itself: False |
+| auto-stop when the call window closed (ended_by auto) | PASS | ended_by=auto, 1.3 s after close |
+| auto-stop within 5 s of the mic release | PASS | 1.3 s |
+| call stayed personal (no integration/key) | PASS | None:personal |
+| recorder captured system audio ('Them') | PASS |  |
+| Accessibility granted (recorder.json) | PASS | {"accessibility": "granted"} |
+| transcript shows the assist cards | PASS |  |
+| library renders the call (with its assist cards) | PASS | index.html |
+| teardown: coreaudiod back to idle (< 30% CPU) after the run | PASS | 5% |
 
 ## Run 2026-10-23-102611 (60/63 passed)
 
