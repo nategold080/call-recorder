@@ -150,11 +150,15 @@ PROMPT_CASES = [("2026-01-01-120001", 117.0, 127.3, False), ("2026-01-01-120001"
 
 def test_whisper_prompt_on_live_audio(tmp_path):
     import re
-    import pytest
     from callrec.assist import prep
     model = os.path.expanduser("~/.cache/call-recorder/models/ggml-small.en.bin")
     if not (shutil.which("whisper-cli") and shutil.which("ffmpeg") and os.path.exists(model)
             and all(os.path.exists(os.path.join(CALLS, c[0], "sys.m4a")) for c in PROMPT_CASES)):
+        try:
+            import pytest
+        except ImportError:
+            print("SKIP synthetic test line")
+            return
         pytest.skip("synthetic test line")
     prompt = prep.whisper_prompt([{"q": "EBITDA"}])[0]
     for sid, a, b, said in PROMPT_CASES:
