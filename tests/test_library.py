@@ -26,7 +26,8 @@ def test_build_two_calls(tmp_path):
     assert "<script>alert(1)" not in html and "\\u003cscript\\u003ealert(1)" in html
     assert html.index('"id": "c2"') < html.index('"id": "c1"')  # newest first
     calls = cl.load_calls(str(tmp_path))
-    assert calls[0]["actions"] == ["Send deck"] and calls[0]["audio"] == ["mic.m4a"]
+    assert calls[0]["summary"] == ["- First point about Acme."] and "actions" not in calls[0] and "audio" not in calls[0]
+    assert "<audio" not in html and "Action items" not in html and "callrec.sidebar" in html and 'id="tog"' in html
 
 
 def test_size_50(tmp_path):
@@ -75,7 +76,17 @@ def test_resumed_call_gap_line_and_segment_audio(tmp_path):
         (d / f).write_bytes(b"x")
     c = cl.parse_call(str(d))
     assert [l[1] for l in c["lines"]] == ["Nate", "\u2014", "Them"] and "reconnected after 2 min" in c["lines"][1][2]
-    assert c["audio"] == ["mic.m4a", "sys.m4a", "mic.2.m4a", "sys.2.m4a"]
+
+
+def test_inline_assist_md(tmp_path):
+    d = tmp_path / "c5"
+    d.mkdir()
+    (d / "transcript.md").write_text(
+        "# Call\n\n- company: Acme\n\n## Summary\n\n- x\n\n## Transcript\n\n[00:00:07] **Nate:** hi\n\n"
+        "> [00:00:08] Assist \u00b7 CARD: How much? \u2192 We quote per customer.\n\n[00:00:09] **Them:** ok\n")
+    c = cl.parse_call(str(d))
+    assert [l[1] for l in c["lines"]] == ["Nate", "@assist", "Them"]
+    assert c["lines"][1] == ["00:00:08", "@assist", "How much? \u2192 We quote per customer.", "CARD", "How much?", "We quote per customer."]
 
 
 def test_assist_section_and_ptt_line(tmp_path):
@@ -87,10 +98,10 @@ def test_assist_section_and_ptt_line(tmp_path):
         "## Transcript\n\n[00:00:10] **Nate** _(to assistant)_: what is our price\n")
     (d / "meta.json").write_text(json.dumps({"id": "c4", "started": 4, "key": "acme.com"}))
     c = cl.parse_call(str(d))
-    assert c["assist"][0] == {"t": "01:05", "kind": "CARD", "source": "prepared", "title": "Pricing",
-                              "text": "We charge $5: per seat", "lat": "first 0.4 s, done 1.2 s"}
-    assert c["assist"][1]["kind"] == "TERM" and c["assist"][1]["text"] == "SOC2" and c["assist"][1]["source"] == ""
-    assert c["lines"] == [["00:00:10", "Nate (to assistant)", "what is our price"]]
+    assert "assist" not in c   # old "## Assist" section is merged inline by time
+    assert c["lines"][0][:4] == ["00:03", "@assist", "SOC2", "TERM"]
+    assert c["lines"][1] == ["00:00:10", "Nate (to assistant)", "what is our price"]
+    assert c["lines"][2] == ["01:05", "@assist", "Pricing \u2192 We charge $5: per seat", "CARD", "Pricing", "We charge $5: per seat"]
     html = open(cl.build(str(tmp_path))).read()
     assert "callrec prep ui" in html and "badge" in html
 

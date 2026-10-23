@@ -24,14 +24,15 @@ def test_log_write_and_render(tmp_path):
     assert md == ["- [01:05] CARD (prepared) Pricing: We charge $5. (first 0.4 s, done 1.2 s)", "- [00:03] TERM SOC2"], md
 
 
-def test_transcript_assist_section(tmp_path):
+def test_transcript_assist_inline(tmp_path):
     core.audio_dir = lambda: str(tmp_path)
     (tmp_path / "s1").mkdir()
     log.AssistLog(str(tmp_path / "s1")).card(rec())
-    tr_ = tr.render("s1", "[00:00:01] **Me:** hi", "### Summary\n- x", [])
-    assert tr_.index("## Summary") < tr_.index("## Assist") < tr_.index("## Transcript")
+    tr_ = tr.render("s1", "[00:00:01] **Me:** hi\n[00:01:10] **Them:** yo", "### Summary\n- x\n\n### Action items\n- [ ] Me: y", [])
+    assert "## Assist" not in tr_ and "ction items" not in tr_ and "Send" not in tr_
+    assert tr_.index("**Me:** hi") < tr_.index("> [00:01:05] Assist \u00b7 CARD: Pricing \u2192 We charge $5.") < tr_.index("**Them:** yo")
     (tmp_path / "s2").mkdir()
-    assert "## Assist" not in tr.render("s2", "t", None, [])
+    assert "Assist" not in tr.render("s2", "t", None, [])
 
 
 def test_ptt_marking_and_summary_exclusion(tmp_path):

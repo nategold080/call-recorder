@@ -211,16 +211,12 @@ SUMMARY_PROMPT = """Summarise this recorded call or meeting. {me} recorded it: \
 lines labelled {me} are {me}'s microphone and lines labelled "Them" are everyone else on the call (the call audio). \
 {context}Notes {me} typed during the call are included; treat them as {me}'s own observations.{muted}{gaps}
 
-Reply in Markdown with exactly these two sections and nothing else:
+Reply in Markdown with exactly this one section and nothing else:
 
 ### Summary
 3 to 7 bullets covering what the transcript actually contains: who was there, the purpose of the call, the key points, \
 decisions made, any numbers, prices or dates, and the next steps. Use only what is in the transcript; do not guess. \
-Do not label what kind of call it is unless that is useful to know, and do not list topics that did not come up.
-
-### Action items
-One line per task: "- [ ] Owner: task (due date if one was said)". Owner is {me}, Them, or a person named in the \
-call. Write "- None stated." if there are none.
+Do not label what kind of call it is unless that is useful to know, and do not list topics that did not come up. Bullets only, no action items or checkboxes.
 
 """
 SUMMARY_SYSTEM = "You summarise recorded calls and meetings. Follow the requested format exactly."
@@ -285,6 +281,61 @@ def summarize(sid, transcript, notes, me, company, show, project=None, muted=Fal
 
 
 # ---------------------------------------------------------------- the record
+def strip_actions(summary):
+    """Drop any '### Action items' section (old summaries had one); the summary is bullets only."""
+    out, skip = [], False
+    for ln in (summary or "").splitlines():
+        if ln.startswith("#"):
+            skip = bool(re.match(r"^#+\s*action items", ln.strip(), re.I))
+        if not skip:
+            out.append(ln)
+    return "\n".join(out).strip()
+
+
+def assist_items(call_dir):
+    """[(call_t seconds, kind, title, text)] from <call dir>/assist.jsonl (cards only, in time order)."""
+    out = []
+    try:
+        with open(os.path.join(call_dir, "assist.jsonl"), encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or "event" in r or not r.get("kind"):
+                    continue
+                out.append((float(r.get("call_t") or 0), str(r["kind"]), " ".join(str(r.get("title") or "").split()),
+                            " ".join(str(r.get("text") or "").split())))
+    except OSError:
+        pass
+    return sorted(out, key=lambda x: x[0])
+
+
+def assist_md(t, kind, title, text):
+    body = f"{title} \u2192 {text}" if title and text else title or text
+    return f"> [{core.clock(t)}] Assist \u00b7 {kind}: {body}".rstrip(": ")
+
+
+def merge_assist(transcript, items):
+    """Insert each assist item as a blockquote before the first transcript line stamped after its call time."""
+    if not items:
+        return transcript
+    ts = re.compile(r"^\[(\d+):(\d{2}):(\d{2})\]")
+    out, todo = [], list(items)
+    for ln in transcript.split("\n"):
+        m = ts.match(ln)
+        if m:
+            t = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            while todo and todo[0][0] < t:
+                out += [assist_md(*todo.pop(0)), ""]
+        out.append(ln)
+    while out and out[-1] == "":
+        out.pop()
+    for it in todo:
+        out += ["", assist_md(*it)]
+    return "\n".join(out) + ("\n" if transcript.endswith("\n") else "")
+
+
 def who_line(a):
     n, e = a.get("name"), a.get("email")
     return f"{n} <{e}>" if n and e else n or e or "?"
@@ -311,18 +362,11 @@ def render(sid, transcript, summary, notes):
     elif m.get("names") and not att:
         L.append("- seen in the call: " + ", ".join(m["names"]))
     L += [f"- recorded by: {core.my_name()}", f"- source: {m.get('source', 'recorded')}", f"- audio: {core.sdir(sid)}", ""]
-    L += ["## Summary", "", summary.replace("### ", "#### ").replace("#### Summary\n", "").strip() if summary else
+    L += ["## Summary", "", strip_actions(summary).replace("### ", "#### ").replace("#### Summary\n", "").strip() if summary else
           "_No summary (Claude Code not installed or the summary step failed). The full transcript is below._", ""]
     if notes:
         L += ["## Notes (typed during the call)", ""] + [f"- {n}" for n in notes] + [""]
-    try:
-        from .assist import log as assist_log
-        assist = assist_log.render_md(core.sdir(sid))
-    except Exception:
-        assist = ""
-    if assist:
-        L += ["## Assist", "", assist, ""]
-    L += ["## Transcript", "", transcript, ""]
+    L += ["## Transcript", "", merge_assist(transcript, assist_items(core.sdir(sid))), ""]
     return "\n".join(L)
 
 

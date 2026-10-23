@@ -81,7 +81,7 @@ check("muted mic lines labelled, the other side never marked",
 check("muted line renders as **Nate** _(muted)_:", tr.line_md(11, "Nate" + tr.MUTED, "hi") == "[00:00:11] **Nate** _(muted)_: hi")
 p0, p1 = tr.summary_prompt("Nate"), tr.summary_prompt("Nate", "Acme", "audit", muted=True, gaps=True)
 check("summary prompt is meeting-neutral", not any(w in (p0 + p1 + tr.SUMMARY_SYSTEM).lower() for w in ("sales", "prospect", "objection", "team's"))
-      and "### Summary" in p0 and "### Action items" in p0 and "who was there" in p0)
+      and "### Summary" in p0 and "ction items" not in p0.replace("no action items", "") and "who was there" in p0)
 check("summary prompt: company/project/mute/gap notes only when relevant",
       "Acme" in p1 and "(muted)" in p1 and "reconnected" in p1 and "filed under" not in p0 and "(muted)" not in p0 and "reconnected" not in p0)
 srt = "1\n00:00:01,000 --> 00:00:03,500\nHello, is this Acme?\n\n2\n00:01:02,250 --> 00:01:04,000\nYes,\nspeaking.\n"

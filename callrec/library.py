@@ -3,7 +3,8 @@
 
     callrec library | callrec open [id|latest]     (or: python3 -m callrec.library [build|open [id|latest]])
 
-Each call is a folder <audio_dir>/<id>/ with transcript.md (+ meta.json, mic.m4a, sys.m4a).
+Each call is a folder <audio_dir>/<id>/ with transcript.md (+ meta.json, mic.m4a, sys.m4a). Assist items appear inline in
+the transcript ("> [00:01:05] Assist \u00b7 CARD: title \u2192 text"); old calls have a separate "## Assist" section, merged in.
 audio_dir comes from ~/.config/call-recorder/config.json ("audio_dir") or ~/call-recorder.
 """
 import json
@@ -19,6 +20,7 @@ CONFIG = os.environ.get("CALLREC_CONFIG") or os.path.expanduser("~/.config/call-
 # or to the assistant (push-to-ask): "[00:00:11] **Nate** _(to assistant)_: text"
 LINE = re.compile(r"^\[(\d+:\d{2}:\d{2}|\d+:\d{2})\]\s*\*\*(.+?)(?::\*\*|\*\*\s*_\((muted|to assistant)\)_:)\s*(.*)$")
 # "- [01:05] CARD (prepared) title: text (first 0.4 s, done 1.2 s)"
+ASSIST_MD = re.compile(r"^>\s*\[(\d+:\d{2}:\d{2}|\d+:\d{2})\]\s*Assist\s*\u00b7\s*(\w+):\s*(.*)$")
 ASSIST = re.compile(r"^- \[(\d+:\d{2})\]\s+(TERM|CARD|ANSWER|FILLER)(?:\s+\(([^)]*)\))?\s*(.*)$")
 LAT = re.compile(r"\s+\(((?:first|done) [\d.]+ s(?:, (?:first|done) [\d.]+ s)?)\)\s*$")
 
@@ -61,7 +63,7 @@ def parse_call(d):
         meta = json.load(open(os.path.join(d, "meta.json")))
     except (OSError, ValueError):
         meta = {}
-    summary, actions, in_actions = [], [], False
+    summary, in_actions = [], False   # "Action items" were dropped from the summary: old ones are hidden
     for ln in secs.get("summary", []):
         s = ln.strip()
         if re.match(r"^#+\s*action items", s, re.I):
@@ -70,14 +72,19 @@ def parse_call(d):
             in_actions = False
             summary.append("## " + s.lstrip("# "))
         elif in_actions:
-            if s.startswith(("- ", "* ")) and not re.match(r"^[-*]\s*(none|n/a)\b", s, re.I):
-                actions.append(s[2:].strip())
+            continue
         elif s:
             summary.append(s)
     lines = []
     for ln in secs.get("transcript", []):
         m = LINE.match(ln.strip())
-        if m:
+        ma = ASSIST_MD.match(ln.strip())
+        if ma:
+            title, arrow, text = ma.group(3).partition(" \u2192 ")
+            if not arrow:
+                title, text = "", ma.group(3)
+            lines.append([ma.group(1), "@assist", ma.group(3), ma.group(2), title, text])
+        elif m:
             lines.append([m.group(1), m.group(2) + (f" ({m.group(3)})" if m.group(3) else ""), m.group(4)])
         elif ln.startswith("_— ") and ln.rstrip().endswith("—_"):   # "_— reconnected after 2 min —_" (resumed call)
             lines.append(["", "—", ln.strip().strip("_")])
@@ -95,6 +102,8 @@ def parse_call(d):
             if not _:
                 title, text = "", rest
             assist.append({"t": m.group(1), "kind": m.group(2), "source": m.group(3) or "", "title": title, "text": text, "lat": lat})
+    if assist and not any(l[1] == "@assist" for l in lines):   # old call: separate "## Assist" section -> inline by time
+        lines = _merge_assist(lines, assist)
     # meta.json is current (a call can be filed after its transcript was written); the transcript header is the fallback.
     company = head.get("company", "")
     key = meta.get("key")
@@ -109,11 +118,30 @@ def parse_call(d):
         "id": cid, "company": company, "date": head.get("date", ""),
         "started": meta.get("started") or 0, "duration": head.get("duration", ""),
         "participants": head.get("participants", ""), "me": head.get("recorded by", "") or "Me",
-        "summary": summary, "actions": actions, "assist": assist, "lines": lines,
-        "audio": sorted((f for f in os.listdir(d) if re.match(r"^(mic|sys)(\.\d+)?\.m4a$", f)),
-                        key=lambda f: (int((f.split(".")[1:-1] or ["1"])[0]), f)),
-        "path": d,
+        "summary": summary, "lines": lines, "path": d,
     }
+
+
+def _secs(ts):
+    n = 0
+    for p in ts.split(":"):
+        n = n * 60 + int(p)
+    return n
+
+
+def _merge_assist(lines, assist):
+    out, todo = [], sorted(assist, key=lambda a: _secs(a["t"]))
+    for l in lines:
+        if l[0]:
+            while todo and _secs(todo[0]["t"]) < _secs(l[0]):
+                out.append(_assist_line(todo.pop(0)))
+        out.append(l)
+    return out + [_assist_line(a) for a in todo]
+
+
+def _assist_line(a):
+    body = f"{a['title']} \u2192 {a['text']}" if a["title"] and a["text"] else a["title"] or a["text"]
+    return [a["t"], "@assist", body, a["kind"], a["title"], a["text"]]
 
 
 def load_calls(adir):
@@ -182,8 +210,8 @@ TEMPLATE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Call Library</title>
 <style>
-:root{--bg:#f5f5f7;--panel:#fff;--fg:#1d1d1f;--mute:#6e6e73;--line:#e3e3e8;--sel:#e8f0fe;--me:#0a6cff;--mebg:#e6f0ff;--them:#8a4b00;--thembg:#f1ece4;--btn:#f0f0f3}
-@media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--panel:#2a2a2d;--fg:#f2f2f4;--mute:#9a9aa1;--line:#3a3a3e;--sel:#26364f;--me:#6aa9ff;--mebg:#1f3350;--them:#e2b57a;--thembg:#3a3126;--btn:#3a3a3e}}
+:root{--bg:#f5f5f7;--panel:#fff;--fg:#1d1d1f;--mute:#6e6e73;--line:#e3e3e8;--sel:#e8f0fe;--me:#0a6cff;--mebg:#e6f0ff;--them:#8a4b00;--thembg:#f1ece4;--btn:#f0f0f3;--abg:#fff6e0;--abd:#e0a526}
+@media(prefers-color-scheme:dark){:root{--abg:#3a3320;--abd:#b88a1e;--bg:#1c1c1e;--panel:#2a2a2d;--fg:#f2f2f4;--mute:#9a9aa1;--line:#3a3a3e;--sel:#26364f;--me:#6aa9ff;--mebg:#1f3350;--them:#e2b57a;--thembg:#3a3126;--btn:#3a3a3e}}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;background:var(--bg);color:var(--fg);height:100vh;display:flex}
 #side{width:340px;min-width:260px;border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column}
@@ -209,7 +237,11 @@ h2{margin:0;font-size:24px}h3{margin:24px 0 8px;font-size:13px;text-transform:up
 .bub b{display:block;font-size:11.5px;margin-bottom:1px}
 .line.me .bub{background:var(--mebg)}.line.me b{color:var(--me)}
 .line.them .bub{background:var(--thembg)}.line.them b{color:var(--them)}
-.audio{display:flex;gap:16px;flex-wrap:wrap}.audio label{display:block;font-size:12px;color:var(--mute)}
+.ar{display:flex;gap:8px;align-items:baseline;margin:6px 0 6px 66px;padding:5px 10px;border-radius:8px;background:var(--abg);border-left:3px solid var(--abd);font-size:13px;cursor:pointer}
+.ar .tx{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ar.open .tx{white-space:normal}
+.ar .lbl{color:var(--mute);font-size:11px;flex:none}
+#side header{position:relative}#tog{position:absolute;right:12px;top:10px;padding:2px 9px}#exp{display:none;position:fixed;left:8px;top:8px;z-index:5;padding:3px 9px}
+body.nocol #side{display:none}body.nocol #exp{display:block}body.nocol #main{padding-left:56px}
 button{font:inherit;padding:6px 12px;border:1px solid var(--line);background:var(--btn);color:var(--fg);border-radius:8px;cursor:pointer}
 .btns{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
 code{background:var(--btn);padding:2px 6px;border-radius:5px;word-break:break-all}
@@ -227,7 +259,8 @@ code{background:var(--btn);padding:2px 6px;border-radius:5px;word-break:break-al
 .empty{color:var(--mute);padding:40px;text-align:center}
 @media(max-width:700px){body{flex-direction:column;height:auto}#side{width:auto;max-height:45vh;border-right:0;border-bottom:1px solid var(--line)}#main{padding:16px}.line .ts{width:48px}}
 </style></head><body>
-<aside id="side"><header><h1>Call Library</h1><div class="nav" style="margin:0 0 8px"><button id="bcalls">Calls</button><button id="bprep">Prep</button></div><input id="q" type="search" placeholder="Search company, summary, transcript"></header><div id="list"></div></aside>
+<aside id="side"><header><h1>Call Library</h1><button id="tog" title="Hide sidebar ([)">&lsaquo;</button><div class="nav" style="margin:0 0 8px"><button id="bcalls">Calls</button><button id="bprep">Prep</button></div><input id="q" type="search" placeholder="Search company, summary, transcript"></header><div id="list"></div></aside>
+<button id="exp" title="Show sidebar ([)">&rsaquo;</button>
 <main id="main"><div class="wrap" id="view"></div></main>
 <script>
 const CALLS=__DATA__;
@@ -265,35 +298,20 @@ function renderCall(){
     else{ul=null;s.append(el("p",0,t.replace(/^## /,"")))}
   });
   V.append(s);
-  if(c.actions.length){
-    V.append(el("h3",0,"Action items"));const a=el("div","card");
-    c.actions.forEach(t=>{const r=el("label","act"),i=el("input");i.type="checkbox";r.append(i,el("span",0,t));a.append(r)});
-    V.append(a);
-  }
-  if(c.assist&&c.assist.length){
-    V.append(el("h3",0,"Assist"));const a=el("div","card");
-    c.assist.forEach(x=>{const r=el("div","as"),b=el("span","badge "+x.kind,x.kind),t=el("span");
-      if(x.title)t.append(el("b",0,x.title+(x.text?": ":"")));
-      t.append(document.createTextNode(x.text));
-      if(x.source)t.append(el("small",0," ("+x.source+")"));
-      if(x.lat)t.append(el("small",0," \u00b7 "+x.lat));
-      r.append(el("span","ts",x.t),b,t);a.append(r)});
-    V.append(a);
-  }
-  if(c.audio.length){
-    V.append(el("h3",0,"Audio"));const a=el("div","audio");
-    c.audio.forEach(f=>{const w=el("div");w.append(el("label",0,f.startsWith("mic")?"Mic (you)":"System (them)"));
-      const p=el("audio");p.controls=true;p.preload="none";p.src=encodeURIComponent(c.id)+"/"+f;w.append(p);a.append(w)});
-    V.append(a);
-  }
   const b=el("div","btns"),rv=el("button",0,"Reveal in Finder"),cp=el("button",0,"Copy transcript"),pa=el("code",0,c.path);
   pa.hidden=true;
   rv.onclick=()=>{pa.hidden=!pa.hidden};
-  const text=c.lines.map(l=>"["+l[0]+"] "+l[1]+": "+l[2]).join("\n");
+  const text=c.lines.map(l=>l[1]==="@assist"?"["+l[0]+"] Assist \u00b7 "+l[3]+": "+l[2]:"["+l[0]+"] "+l[1]+": "+l[2]).join("\n");
   cp.onclick=async()=>{try{await navigator.clipboard.writeText(text)}catch(e){const t=el("textarea");t.value=text;document.body.append(t);t.select();document.execCommand("copy");t.remove()}cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy transcript",1500)};
   b.append(rv,cp);V.append(b,pa);
   V.append(el("h3",0,"Transcript"));
   c.lines.forEach(l=>{
+    if(l[1]==="@assist"){
+      const r=el("div","ar"),t=el("span","tx");
+      r.title="Click to expand";r.append(el("span","badge "+l[3],l[3]),el("span","lbl","Assist"),t);
+      if(l[4])t.append(el("b",0,l[4]+(l[5]?" \u2192 ":"")));
+      t.append(document.createTextNode(l[5]));
+      r.onclick=()=>r.classList.toggle("open");V.append(r);return}
     const r=el("div","line "+(isMe(c,l[1])?"me":"them")),bb=el("div","bub"+(/\(to assistant\)$/.test(l[1])?" ptt":""));
     bb.append(el("b",0,l[1]),document.createTextNode(l[2]));
     r.append(el("div","ts",l[0]),bb);V.append(r);
@@ -348,6 +366,10 @@ function route(){
   if(START&&!location.hash&&CALLS.some(c=>c.id===START))history.replaceState(null,"","#"+encodeURIComponent(START));
   START="";
   cur=decodeURIComponent(location.hash.slice(1));if(!cur&&CALLS.length&&innerWidth>700)cur=CALLS[0].id;renderList();renderCall();$("#main").scrollTop=0}
+function setCol(on,save){document.body.classList.toggle("nocol",on);if(save){try{localStorage.setItem("callrec.sidebar",on?"collapsed":"open")}catch(e){}}}
+try{setCol(localStorage.getItem("callrec.sidebar")==="collapsed")}catch(e){}
+$("#tog").onclick=()=>setCol(true,true);$("#exp").onclick=()=>setCol(false,true);
+addEventListener("keydown",e=>{if(e.key==="["&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!/^(INPUT|TEXTAREA|SELECT)$/.test((e.target||{}).tagName||"")){e.preventDefault();setCol(!document.body.classList.contains("nocol"),true)}});
 $("#bprep").onclick=()=>{location.hash="prep"};$("#bcalls").onclick=()=>{location.hash=""};
 $("#q").oninput=renderList;addEventListener("hashchange",route);route();
 </script></body></html>
