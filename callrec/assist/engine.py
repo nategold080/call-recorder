@@ -1,6 +1,6 @@
 """Live assist engine: the hotkey/answer state machine (Engine), the panel socket server, and `callrec assist ...`.
 Contract: docs/LIVE_ASSIST.md. stdlib only; sibling modules (prep, stt, llm, route, log) are imported lazily."""
-import fcntl, json, os, re, signal, socket, sys, threading, time
+import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
 
 THROTTLE = 0.05          # seconds between streamed card updates
 DEDUP = 60.0             # no repeat of the same CARD within this many seconds
@@ -30,6 +30,10 @@ ACK_TIMEOUT = 10.0       # s; an ack nothing replaced by then fails its answer (
                          # the answer budget + 2 s once the question is known (a bound ↓ waits for its final first)
 ACK_KEEPALIVE = 5.0      # s; a live ack is resent this often so the panel's 12 s watchdog only fires for a dead engine
 DECIDE_CAP = 5.0         # s; a decision call that has not returned by then falls back to the local rule
+FINALS_KEEP = 64         # final Them utterances kept by sequence number for a bound ↓ (older ones are never awaited)
+SLEEP_JUMP = 20.0        # s; a gap this long between two engine ticks (25 ms apart) means the Mac slept
+MAX_RESTARTS = 5         # engine crashes restarted per call by the supervisor before it gives up
+OFFLINE = "Offline: no answer (claude unreachable). ⌃⌥↓ to retry."
 SRC = {"docs": "our docs", "general": "general knowledge", "personal": "personal"}
 TAG = re.compile(r"\[(docs|general|personal)\]\s*", re.I)
 # A personal question asked with down/push-to-ask gets 2-3 honest, generic angles the user can make their own. Used
@@ -219,7 +223,7 @@ def _figure_values(text, both=True):
 
 def ungrounded_figures(body, known):
     """The figures in `body` whose numbers do not all appear in `known` (prep + context + transcript)."""
-    have = _figure_values(known)
+    have = known if isinstance(known, (set, frozenset)) else _figure_values(known)   # a set: precomputed values
     return [m.group(0) for m in FIGURE.finditer(body or "") if not _figure_values(m.group(0), both=False) <= have]
 
 
@@ -314,6 +318,7 @@ class Engine:
         self.ack, self.ack_n = None, 0      # the shown acknowledgement: {id, title, state, job, deadline, sent}
         self.sys_heard = 0.0                # real time of Them's last speech_start/partial (a bound ↓'s quiet timer)
         self.card_n = 0                     # card messages sent (an ack is skipped if a card just went out)
+        self.line_vals = set()              # figure values said on the call so far (the figure guard's transcript part)
 
     # ------------------------------------------------------------ helpers
     def _emit(self, msg):
@@ -564,11 +569,13 @@ class Engine:
             if t == "utterance" and text:
                 wall = ev.get("end_wall") or ev.get("wall") or self.clock()
                 self.lines.append((wall, track, text))
+                self.line_vals |= _figure_values(text)
                 if track == "sys":
                     self.spec_done, self.spec_text, self.last_partial, self.spec_job = False, "", "", None
                     self.sys_open, self.last_partial_t = False, None
                     self.sys_seq += 1
                     self.finals[self.sys_seq] = text
+                    self.finals.pop(self.sys_seq - FINALS_KEEP, None)
                     self.cond.notify_all()
                     if self.router and self.cards:
                         self._spawn(self._route, text, wall, ev.get("_pt"), ev.get("_ack"))
@@ -1059,7 +1066,7 @@ class Engine:
             job.failed = True
             e = job.entry
             partial = (e.get("text") or "").strip() if e is not None and e.get("kind") == "ANSWER" else ""
-            body = f"{partial} (cut off. ⌃⌥↓ to retry.)" if partial else NO_ANSWER
+            body = f"{partial} (cut off. ⌃⌥↓ to retry.)" if partial else (OFFLINE if "offline" in why else NO_ANSWER)
             src = (e or {}).get("source", "") if partial else ""
             self._answer_text(job, src, body, streaming=False, failed=True)   # a held filler is swapped by tick() as usual
             self._event("answer_failed", why=why, trigger=job.trigger, utterance=job.utterance or "")
@@ -1145,7 +1152,7 @@ class Engine:
                 return True
         return False
 
-    def known_text(self, question="", utterance=""):
+    def known_text(self, question="", utterance="", with_lines=True):
         """What an answer may take figures from: the session context minus prep-card answers, the terms, everything
         said on the call, and the answers of the prep cards relevant to this question (card_relevant)."""
         ctx = getattr(self, "context", "") or ""
@@ -1155,15 +1162,21 @@ class Engine:
         parts = [ctx]
         parts += [f"{c.get('q', '')} {c.get('a', '')}" for c in self.cards.values() if self.card_relevant(c, question, utterance)]
         parts += [f"{t.get('q', '')} {t.get('a', '')}" for t in self.terms.values()]
-        parts += [x for _, _, x in self.lines]
+        if with_lines:
+            parts += [x for _, _, x in self.lines]
         return "\n".join(parts)
+
+    def known_values(self, question="", utterance=""):
+        """_figure_values(known_text(...)) without rescanning the whole call on every streamed delta: the transcript's
+        values are kept incrementally in `line_vals` (a 90-minute call made the guard ~19 ms per delta otherwise)."""
+        return _figure_values(self.known_text(question, utterance, with_lines=False)) | self.line_vals
 
     def _guard(self, job, r, final):
         """guard_figures on (source, body); logs what was cut once, on the final text."""
         if not r:
             return r
         q = job.q or job.utterance or ""
-        body, bad = guard_figures(r[1], self.known_text(q, job.utterance or ""), q, final=final, config=self.cfg)
+        body, bad = guard_figures(r[1], self.known_values(q, job.utterance or ""), q, final=final, config=self.cfg)
         if bad and final:
             self._event("figures_cut", figures=bad, trigger=job.trigger, utterance=job.utterance or "")
         return (r[0], body) if body.strip() else None
@@ -1439,9 +1452,28 @@ def run(sid, llm=None, router=None):
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
-    last = 0.0
+    last = prev = time.time()
+
+    def on_wake(gap):
+        # the Mac slept mid-call: claude's and the decider's connections are likely dead. Switch to fresh pre-warmed
+        # sessions now rather than losing the first answer after the wake to a timeout (STT re-anchors by itself).
+        alog.event("wake", slept_s=round(gap, 1))
+        for s in sessions + [getattr(eng.router, "session", None)]:
+            try:
+                getattr(s, "refresh", lambda: None)()
+            except Exception:
+                pass
+        if dec is not None:
+            try:
+                dec.warm()
+            except Exception:
+                pass
     try:
         while not stop.is_set():
+            now = time.time()
+            if slept(prev, now):
+                on_wake(now - prev)
+            prev = now
             try:
                 eng.tick()
             except Exception as e:     # one bad tick must not end the engine (and strand the panel's ack)
@@ -1470,6 +1502,70 @@ def run(sid, llm=None, router=None):
                     core.write_json(p, st)
         except Exception:
             pass
+
+
+def slept(prev, now):
+    """True when the wall clock jumped between two engine ticks (25 ms apart): the Mac slept."""
+    return now - prev > SLEEP_JUMP
+
+
+def _spawn_engine(sid):
+    """Run the engine as a child (`assist _run`) in its own process group; after it exits, kill whatever it left
+    (a SIGKILLed engine leaves whisper-server running). -> exit code (negative: killed by that signal)."""
+    from .. import core
+    env = dict(os.environ, PYTHONPATH=core.REPO + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    p = subprocess.Popen([sys.executable, "-m", "callrec", "assist", "_run", sid], start_new_session=True,
+                         stdin=subprocess.DEVNULL, env=env)
+    _CHILD[:] = [p]
+    try:
+        rc = p.wait()
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        _CHILD[:] = []
+    return rc
+
+
+_CHILD = []
+
+
+def supervise(sid, spawn=None, recording=None, sleep=time.sleep, log=None):
+    """Keep the engine up for the whole call: a crash (exception, SIGKILL, OOM) while the call is still recording
+    restarts it after 1, 2, 4... s (at most MAX_RESTARTS times). A clean exit (the recording stopped, or
+    `callrec assist off` sent SIGTERM) ends it. The live STT starts at the end of the growing WAVs, so a restart picks
+    up the call where it is; the recording itself is a separate process and never stops."""
+    from .. import core
+    spawn = spawn or (lambda: _spawn_engine(sid))
+    recording = recording or (lambda: (core.state().get("recording") or {}).get("id") == sid)
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    n = 0
+    while True:
+        rc = spawn()
+        if rc == 0:
+            return 0
+        if not recording():
+            return rc
+        if n >= MAX_RESTARTS:
+            log(f"assist: engine crashed {n + 1} times (exit {rc}); giving up for this call")
+            return rc
+        n += 1
+        log(f"assist: engine exited with {rc} mid-call; restarting ({n}/{MAX_RESTARTS})")
+        sleep(min(10.0, 2.0 ** (n - 1)))
+
+
+def _supervised(sid):
+    def fwd(signum, _):
+        for p in list(_CHILD):
+            try:
+                p.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, fwd)
+        signal.signal(signal.SIGINT, fwd)
+    return supervise(sid)
 
 
 def engine_lock(path=None):
@@ -1522,6 +1618,10 @@ def main(argv):
             print(f"assist already running ({(running() or {}).get('sid', 'another engine')}); not starting a second one",
                   file=sys.stderr)
             return 1
+        return _supervised(a[0])
+    if cmd == "_run":   # the supervised engine itself (the supervisor holds the lock)
+        if not a:
+            sys.exit("usage: callrec assist _run <sid>")
         return run(a[0])
     if cmd == "auto":   # opt-in startup for every recording, regardless of project matching
         if not a:
@@ -1543,7 +1643,7 @@ def main(argv):
         if lk is None:
             print("assist already running; not starting a second one", file=sys.stderr)
             return 1
-        return run(sid)
+        return _supervised(sid)
     if cmd == "on":
         sid = a[0] if a else (core.recording() or {}).get("id") or sys.exit("callrec assist on: not recording")
         if running():

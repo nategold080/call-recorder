@@ -32,6 +32,10 @@ TAIL_PARTIAL = 0.2  # s of trailing silence after which the sys track decodes th
                     # a speculative answer starts on it, and if no speech follows before the endpoint it IS the final
                     # (no second decode: the final lands ~decode time sooner)
 TAIL_COVER = 0.15   # ... it may stand in for the final only if its audio runs at least this far past the last speech
+RESTART_MAX = 5    # whisper-server restarts per call after it dies (a crash loop is not chased forever)
+RESTART_GAP = 2.0  # s between restarts
+SLEEP_GAP = 5.0    # s; the track clock fell this far behind the wall clock: the Mac slept (or the recorder stalled)
+STALE_UTT = 30.0   # s; a queued utterance whose speech ended longer ago than this is dropped, not shown as new
 
 
 # ---------------------------------------------------------------- pure parts
@@ -285,8 +289,13 @@ class Server:
         self.ready = threading.Event()
         self.error = None
 
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
     def start(self):
         # never reuse a listener we did not start (security review #9)
+        self.ready.clear()
+        self.error = None
         exe = shutil.which("whisper-server")
         if not exe or not os.path.exists(self.model):
             self.error = "whisper-server or model missing"
@@ -385,6 +394,8 @@ class LiveSTT:
         self.vad_model = os.path.join(models_dir, SILERO)
         self.partial_pending = False
         self.vad_budget = VAD_BUDGET
+        self.restarts, self.last_restart = 0, 0.0
+        self.stale = 0
 
     # -- lifecycle
     def start(self):
@@ -430,17 +441,40 @@ class LiveSTT:
             time.sleep(0.05)
         return self._decode_samples(tr.tail.read(int(t0 * SR), int(t1 * SR)))
 
+    def _restart_server(self):
+        """whisper-server died mid-call (crash, OOM, killed): start it again, at most RESTART_MAX times, RESTART_GAP
+        apart. The utterances meanwhile are dropped (the full transcript comes from the WAVs after the call)."""
+        with self.lock:
+            now = time.time()
+            if self.stopping.is_set() or self.restarts >= RESTART_MAX or now - self.last_restart < RESTART_GAP:
+                return False
+            self.restarts += 1
+            self.last_restart = now
+        try:
+            self.server.stop()
+        except Exception:
+            pass
+        self.server.start()
+        return True
+
     def _decode_samples(self, s):
         if len(s) < SR // 10:
             return ""
-        if not self.server.ready.wait(30):
+        srv = self.server
+        if srv.error or (not srv.ready.is_set() and not srv.alive()):
+            self._restart_server()   # never sit 30 s per utterance on a server that is gone
+            return ""
+        if not srv.ready.wait(30):
             return ""
         level = rms(s)
         if len(s) < SR:  # whisper wants about 1 s
             s = s + array.array("h", [0] * (SR - len(s)))
         try:
-            return clean_text(self.server.post(make_wav(s), self.prompt or None), level, self.prompt)
+            return clean_text(srv.post(make_wav(s), self.prompt or None), level, self.prompt)
         except Exception:
+            if not srv.alive():
+                srv.ready.clear()
+                self._restart_server()
             return ""
 
     # -- threads
@@ -472,6 +506,9 @@ class LiveSTT:
                 with self.lock:
                     if meta["gen"] != tr.gen and not meta.get("final"):
                         continue  # utterance already finished
+            if kind == "utt" and time.time() - meta["end_wall"] > STALE_UTT:
+                self.stale += 1     # a backlog (CPU starved, a wake from sleep): never replay old speech as new
+                continue
             text = self._decode_samples(samples)
             if kind == "partial":
                 with self.lock:
@@ -518,7 +555,9 @@ class LiveSTT:
         now = time.time()
         if tr.tail.pos:
             est = now - tr.tail.pos / SR
-            if tr.start_wall is None or est < tr.start_wall:
+            # the min estimate, but re-anchored when the track falls SLEEP_GAP behind the wall clock: after a Mac
+            # sleep the WAV resumes where it stopped while time.time() jumped (end_wall would be hours old)
+            if tr.start_wall is None or est < tr.start_wall or est - tr.start_wall > SLEEP_GAP:
                 tr.start_wall = est
         if len(data):
             tr.buf.extend(data)

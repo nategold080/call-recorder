@@ -18,6 +18,8 @@ LEAN_FLAGS = ["--tools", "", "--strict-mcp-config", "--disable-slash-commands", 
 DEFAULT_SYSTEM = "You are a fast assistant for a live call. Be brief."
 MAX_TURNS = 30
 MAX_CONTEXT_TOKENS = 40000
+OFFLINE_AFTER = 2       # consecutive failed asks (errors, timeouts, warm-ups) before the session counts as offline
+BACKOFF = (5.0, 60.0)   # s; offline: fail at once for 5 s, doubling to 60 s, then let one ask through as a probe
 
 
 class LLMError(RuntimeError):
@@ -148,6 +150,8 @@ class ClaudeSession:
         self._cur = _Slot(self)   # warm-up in the background
         self._next = None         # pre-warmed spare
         self._bad = False
+        self._fails, self._down_until = 0, 0.0   # network loss: consecutive failures and the backoff deadline
+        self._want_refresh = False
 
     def _cmd(self):
         return [self.exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -170,7 +174,40 @@ class ClaudeSession:
         return (self._turns >= self.max_turns - max(1, self.max_turns // 10)
                 or p.tokens >= self.max_tokens * 0.8)
 
+    def offline(self):
+        return time.time() < self._down_until
+
+    def _failed(self):
+        self._fails += 1
+        if self._fails >= OFFLINE_AFTER:
+            self._down_until = time.time() + min(BACKOFF[1], BACKOFF[0] * 2 ** (self._fails - OFFLINE_AFTER))
+
+    def refresh(self):
+        """After a Mac sleep: the warm process's connections may be dead. Pre-warm a fresh process now and switch to
+        it on the next ask; forget the offline backoff (the network may be back)."""
+        self._fails, self._down_until, self._want_refresh = 0, 0.0, True
+        if self._lock.acquire(timeout=0.05):
+            try:
+                if not self._closed and self._next is None:
+                    self._next = _Slot(self)
+            finally:
+                self._lock.release()
+
     def ask(self, prompt, on_delta=None, cancel=None, timeout=60.0):
+        """One answer within `timeout` s. Offline (OFFLINE_AFTER failures in a row) it raises at once instead of
+        spawning a process per ask, until the backoff lets a probe through; a success resets it."""
+        if self.offline():
+            raise LLMError(f"claude offline (network?); retry in {self._down_until - time.time():.0f} s")
+        try:
+            text = self._ask(prompt, on_delta, cancel, timeout)
+        except LLMError as e:
+            if not any(x in str(e) for x in ("busy", "closed")):
+                self._failed()
+            raise
+        self._fails, self._down_until = 0, 0.0
+        return text
+
+    def _ask(self, prompt, on_delta=None, cancel=None, timeout=60.0):
         deadline = time.time() + timeout
 
         def left():
@@ -181,6 +218,8 @@ class ClaudeSession:
         try:
             if self._closed:
                 raise LLMError("session closed")
+            if self._want_refresh:
+                self._want_refresh, self._bad = False, True
             p = self._cur.proc if self._cur.ev.is_set() else None
             if (self._bad or self._turns >= self.max_turns or (p and p.tokens >= self.max_tokens)
                     or (p and not p.alive())):

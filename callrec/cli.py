@@ -277,6 +277,9 @@ def resume(ref=None, quiet=False):
     if p.get("id") == sid and core.alive(p.get("pid")):
         core.kill_group(p["pid"])                        # it will be re-processed with the new segment on stop
         state(processing=None)
+    for q in state().get("processing_queue") or []:      # a queued run of this call also exits (it would skip anyway)
+        if q.get("id") == sid and core.alive(q.get("pid")) and q.get("pid") != os.getpid():
+            core.kill_group(q["pid"])
     segs = core.segments(sid)
     n = max(s["n"] for s in segs) + 1
     t = time.time()
@@ -355,7 +358,75 @@ def background(sid, m):
     return tr.background_block(parts)
 
 
+def _state_edit(fn):
+    """Read-modify-write state.json under its lock (fn mutates the dict; returns True to write)."""
+    p = core._state_path()
+    with open(p + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        s = core.read_json(p) or {}
+        if fn(s):
+            core.write_json(p, s)
+        return s
+
+
+def _queue(sid, add):
+    """state.processing_queue: [{id, pid}] of runs waiting for the processing lock (oldest first)."""
+    me = {"id": sid, "pid": os.getpid()}
+
+    def edit(s):
+        q = [x for x in s.get("processing_queue") or [] if x != me and core.alive(x.get("pid"))]
+        if add:
+            q.append(me)
+        s["processing_queue"] = q
+        return True
+    _state_edit(edit)
+
+
+def _clear_processing(sid):
+    """Clear state.processing only if it is still this run's (a later run may already show its own progress)."""
+    def edit(s):
+        p = s.get("processing") or {}
+        if p.get("id") == sid and p.get("pid") == os.getpid():
+            s["processing"] = None
+            return True
+        return False
+    _state_edit(edit)
+
+
+def process_lock_path():
+    return os.path.join(core.audio_dir(), "process.lock")
+
+
 def process(sid, show=None):
+    """One call at a time: back-to-back calls queue on an exclusive lock (state.processing_queue lists the waiting
+    ones) instead of running whisper side by side and clobbering state.processing. A queued run skips when, by the
+    time it gets the lock, the call is recording again (resumed: it is processed after that stop) or another run
+    finished it meanwhile."""
+    show = show or (lambda s: None)
+    os.makedirs(core.audio_dir(), exist_ok=True)
+    with open(process_lock_path(), "a") as lk:
+        waited_from = None
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            waited_from = time.time()
+            _queue(sid, True)
+            show("queued")
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+            finally:
+                _queue(sid, False)
+        if (state().get("recording") or {}).get("id") == sid:
+            print(f"callrec: {sid} is recording again; it is processed when that recording stops", file=sys.stderr)
+            return meta(sid)
+        tp = os.path.join(sdir(sid), "transcript.md")
+        if (waited_from is not None and meta(sid).get("status") == "done" and os.path.exists(tp)
+                and os.path.getmtime(tp) >= waited_from):
+            return meta(sid)                     # a run queued ahead of us already processed this call
+        return _process(sid, show)
+
+
+def _process(sid, show):
     """Transcribe each segment, merge, summarise and write the record; then file it if a project is set.
     Re-runnable: finished steps are cached in the call folder."""
     d = sdir(sid)
@@ -437,7 +508,7 @@ def process(sid, show=None):
         core.notify("Call processing failed", str(e)[:100])
         raise
     finally:
-        state(processing=None)
+        _clear_processing(sid)
 
 
 def read_notes(sid):

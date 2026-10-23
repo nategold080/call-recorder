@@ -159,6 +159,7 @@ class HTTPDecider:
         self._conns, self._clock = {}, threading.Lock()
         self.transport = transport or _http_transport(self._conns, self._clock)
         self.log = None
+        self._fails, self._down_until = 0, 0.0   # network loss: skip HTTP (callers use the local rule) while backing off
 
     def body(self, utterance, context, options, instructions):
         state = (f"Context:\n{context}\n\n" if context else "") + f"Latest utterance: {utterance}"
@@ -185,7 +186,18 @@ class HTTPDecider:
     def decide(self, utterance, context, options, instructions="", purpose=""):
         t0 = time.time()
         headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
-        resp = self.transport(self.url, headers, self.body(utterance, context, options, instructions), self.timeout)
+        if time.time() < self._down_until:
+            raise DecisionError("offline (backing off)")
+        try:
+            resp = self.transport(self.url, headers, self.body(utterance, context, options, instructions), self.timeout)
+        except Exception:
+            # Offline (DNS can block far longer than the socket timeout): after two failures in a row stop calling for
+            # 5 s, doubling to 60 s; one request then probes. Labels, routing and fillers fall back meanwhile.
+            self._fails += 1
+            if self._fails >= 2:
+                self._down_until = time.time() + min(60.0, 5.0 * 2 ** (self._fails - 2))
+            raise
+        self._fails, self._down_until = 0, 0.0
         choice, conf = self.parse(resp)
         if choice not in options:
             choice, conf = None, 0.0
@@ -194,7 +206,18 @@ class HTTPDecider:
         return d
 
     def warm(self):
-        """Open the TLS connection now so the first real decision skips the handshake."""
+        """Open the TLS connection now so the first real decision skips the handshake (also after a Mac wakes: the
+        old connection is dead, and the backoff is forgotten)."""
+        self._fails, self._down_until = 0, 0.0
+        with self._clock:
+            old = list(self._conns.values())
+            self._conns.clear()
+        for c in old:
+            try:
+                c.close()
+            except Exception:
+                pass
+
         def go():
             try:
                 u = urllib.parse.urlsplit(self.url)

@@ -392,3 +392,23 @@ which live assist also reads); the call itself and the "Them" track are untouche
   canceller offline on a recorded `mic-raw.wav` + `sys.wav` pair, and `--selftest` checks it on synthetic echo.
 - synthetic example
   many Them lines whisper transcribes from it, and our own line's word accuracy and level.
+
+## Reliability (long and messy calls; tests/test_reliability.py, tests/test_processing_reliability.py)
+
+- **Engine crash:** `assist run`/`auto` hold the lock and supervise the engine (`assist _run <sid>`, its own process
+  group). A crash or kill while the call still records restarts it after 1, 2, 4... s (at most `MAX_RESTARTS` = 5);
+  leftovers (whisper-server) are killed with the group. A clean exit (recording stopped, `assist off`) ends it. The
+  recorder is a separate process, so audio is never lost; the restarted STT starts at the end of the growing WAVs.
+- **whisper-server dies:** decoding never waits on a dead server; it is restarted (at most 5 times, 2 s apart).
+  Utterances whose speech ended over 30 s ago (a backlog) are dropped, not shown as new.
+- **Mac sleep:** the STT re-anchors track time to the wall clock when the track falls 5 s behind; the run loop sees
+  the clock jump (> 20 s between ticks), logs `wake`, pre-warms fresh claude processes (`ClaudeSession.refresh()`)
+  and reopens the decider connection.
+- **Network loss:** `ClaudeSession` and `HTTPDecider` back off after 2 failures in a row (fail at once for 5 s,
+  doubling to 60 s, then one probe; a success resets). Labels, routing and fillers use the local rules, prep TERM
+  cards and lexical CARD matches still show, and ↓ ends on "Offline: no answer" at once.
+- **Long calls:** the figure guard keeps the transcript's figure values incrementally (a 90-minute call cost ~19 ms
+  per streamed delta before); `finals` keeps the last 64. A 90-minute soak holds CPU per block flat.
+- **Processing:** one `callrec process` at a time (flock `<audio_dir>/process.lock`, waiting runs in
+  `state.processing_queue`); whisper-cli uses half the threads while a call records; summaries above 120K chars are
+  map-reduced (notes per part, then the normal summary).

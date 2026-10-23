@@ -74,6 +74,19 @@ def peak(path):
     return top / 32768
 
 
+def whisper_threads(n_files, cpus=None, recording=None):
+    """Threads per whisper-cli run. While a call is recording (a live whisper-server may be serving assist), use half,
+    so transcribing the previous call never starves the one in progress."""
+    cpus = cpus or os.cpu_count() or 8
+    if recording is None:
+        try:
+            recording = bool(core.recording())
+        except Exception:
+            recording = False
+    per = cpus // max(1, n_files)
+    return max(2, per // 2 if recording else per)
+
+
 def transcribe(files, show, language=None):
     """Whisper (local, offline) on each WAV in parallel; segments cached beside it as <name>.json.
     files: [wav path] -> {wav path: [(s, e, text[, word_times])]}. synthetic example
@@ -86,7 +99,7 @@ def transcribe(files, show, language=None):
     procs = {}
     for f in todo:
         cmd = [exe, "-m", model_path(), "-f", f, "-l", language or core.cfg()["language"], "-ojf", "-of", f[:-4] + ".part", "-bs", "1", "-bo", "1",
-               "-pp", "-t", str(max(2, (os.cpu_count() or 8) // max(1, len(todo))))]
+               "-pp", "-t", str(whisper_threads(len(todo)))]
         if os.path.exists(vad):
             cmd += ["--vad", "-vm", vad]
         procs[f] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -466,45 +479,124 @@ def background_block(parts):
             "do not state anything from it that the transcript does not support:\n" + text + "\n\n")
 
 
-def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False):
+SUMMARY_CHUNK_CHARS = 120000   # one claude call takes at most this many characters (~30K tokens); longer: map-reduce
+CHUNK_PROMPT = """This is part {i} of {n} (consecutive, in order) of one recorded call. {me} recorded it: lines labelled \
+{me} are {me}'s microphone and lines labelled "Them" are everyone else on the call.
+
+Write concise Markdown bullet notes on this part only: who spoke, the points made, decisions, any numbers, prices or \
+dates, and next steps. Use only what is in the text. Bullets only, no heading.
+
+Part {i} of {n}:
+"""
+
+
+def _lean_cmd(exe, system):
+    # Lean run: a pinned model, no tools, no MCP servers, no settings/CLAUDE.md and a one-line system prompt, so a summary
+    # costs the transcript and not the whole Claude Code prompt (about 600 tokens of overhead instead of ~3K).
+    return [exe, "-p", "--output-format", "json", "--model", core.cfg().get("summary_model") or "sonnet", "--tools", "",
+            "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
+            "--system-prompt", system]
+
+
+def chunk_text(text, limit):
+    """Split on line boundaries into pieces of at most `limit` characters (a single longer line is cut)."""
+    out, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            out.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _result(rc, stdout):
+    try:
+        j = json.loads(stdout)
+    except (ValueError, TypeError):
+        j = {}
+    j = j if isinstance(j, dict) else {}
+    return j, (j.get("result") or "").strip(), bool(rc or j.get("is_error"))
+
+
+def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False,
+              runner=None):
+    """runner(cmd, body) -> (returncode, stdout); default runs claude (tests inject one). A transcript longer than
+    SUMMARY_CHUNK_CHARS is summarised map-reduce: bullet notes per part, then the normal summary over the notes."""
     p = os.path.join(core.sdir(sid), "summary.md")
     if os.path.exists(p):
         return open(p).read()
     exe = shutil.which("claude")
-    if not exe or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY"):
-        return None
+    if runner is None:
+        if not exe or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY"):
+            return None
+
+        def runner(cmd, body):
+            r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=900, cwd=core.sdir(sid))
+            return r.returncode, r.stdout
+    exe = exe or "claude"
     show("summarising")
-    body = summary_prompt(me, company, project, muted, gaps) + (background or "")
+    usage, calls, chunks = {}, [], 1
+
+    def call(cmd, body):
+        rc, out = runner(cmd, body)
+        j, text, bad = _result(rc, out)
+        calls.append(j)
+        return rc, j, text, bad
+
+    head = summary_prompt(me, company, project, muted, gaps) + (background or "")
     if notes:
-        body += "Notes typed during the call:\n" + "\n".join(notes) + "\n\n"
-    body += "Transcript:\n" + transcript
-    # Lean run: a pinned model, no tools, no MCP servers, no settings/CLAUDE.md and a one-line system prompt, so a summary
-    # costs the transcript and not the whole Claude Code prompt (about 600 tokens of overhead instead of ~3K).
-    cmd = [exe, "-p", "--output-format", "json", "--model", core.cfg().get("summary_model") or "sonnet", "--tools", "",
-           "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
-           "--system-prompt", SUMMARY_SYSTEM]
+        head += "Notes typed during the call:\n" + "\n".join(notes) + "\n\n"
+    if len(head) + len(transcript) + 12 > SUMMARY_CHUNK_CHARS:
+        room = max(2000, SUMMARY_CHUNK_CHARS - len(CHUNK_PROMPT) - len(me) * 4 - 200)
+        parts = chunk_text(transcript, room)
+        chunks = len(parts)
+        per_fail = max(500, (SUMMARY_CHUNK_CHARS - len(head) - 2000) // max(1, chunks) - 200)
+        got = []
+        for i, part in enumerate(parts, 1):
+            show(f"summarising part {i}/{chunks}")
+            try:
+                rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), CHUNK_PROMPT.format(i=i, n=chunks, me=me) + part)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                bad, text = True, ""
+                print(f"callrec: summary part {i} failed ({e})", file=sys.stderr)
+            if bad or not text:
+                text = f"(notes unavailable for this part; its opening lines, truncated:)\n{part[:per_fail]}"
+            got.append(f"#### Part {i} of {chunks}\n{text}")
+        body = (head + f"The call was too long to read in one pass, so below are notes on its {chunks} consecutive "
+                "parts, in order. It is one call; summarise the whole of it.\n\nNotes on the transcript:\n"
+                + "\n\n".join(got))[:SUMMARY_CHUNK_CHARS]
+    else:
+        body = head + "Transcript:\n" + transcript
     try:
-        r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=900, cwd=core.sdir(sid))
+        rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), body)
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"callrec: summary skipped ({e})", file=sys.stderr)
         return None
-    try:
-        j = json.loads(r.stdout)
-    except ValueError:
-        j = {}
-    text = (j.get("result") or "").strip() if isinstance(j, dict) else ""
-    if r.returncode or j.get("is_error") or "### Summary" not in text:
-        print(f"callrec: summary skipped (claude exit {r.returncode})", file=sys.stderr)
-        if r.returncode:
+    if bad or "### Summary" not in text:
+        print(f"callrec: summary skipped (claude exit {rc})", file=sys.stderr)
+        if rc:
             from . import doctor
             problem = doctor.claude_problem()
             if problem:   # the transcript is saved; say why there is no summary instead of skipping it quietly
                 core.notify("No summary for this call", problem)
         return None
-    u = j.get("usage") or {}
+    for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        vals = [(c.get("usage") or {}).get(k) for c in calls]
+        usage[k] = sum(v or 0 for v in vals) if any(v is not None for v in vals) else None
+    costs = [c.get("total_cost_usd") for c in calls if c.get("total_cost_usd") is not None]
     core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
-        "model": ", ".join(j.get("modelUsage") or {}) or core.cfg().get("summary_model"), "total_cost_usd": j.get("total_cost_usd"),
-        **{k: u.get(k) for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}})
+        "model": ", ".join(j.get("modelUsage") or {}) or core.cfg().get("summary_model"),
+        "total_cost_usd": round(sum(costs), 6) if costs else None, **usage,
+        **({"chunks": chunks} if chunks > 1 else {})})
     text = text[text.index("### Summary"):]
     open(p, "w").write(text + "\n")
     return text
