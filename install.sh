@@ -92,14 +92,16 @@ fi
 OLD_APP="${HOME:?}/Applications/Call Recorder.app"
 if [ -d "$OLD_APP" ]; then
   launchctl bootout "gui/$(id -u)/com.fractional-ops.callrecorder" 2>/dev/null || true
-  pkill -f "/Applications/Call Recorder.app/Contents/MacOS/callrec" 2>/dev/null || true
+  pkill -f "$OLD_APP/Contents/MacOS/callrec" 2>/dev/null || true
   rm -f "${HOME:?}/Library/LaunchAgents/com.fractional-ops.callrecorder.plist"
   rm -rf "${OLD_APP:?}"
   echo "removed the old Call Recorder.app and its login item"
 fi
-# Stop the running menu-bar app before rebuilding it (menubar below starts the new build).
-launchctl bootout "gui/$(id -u)/com.fractional-ops.callrecorder" 2>/dev/null || true
-pkill -f "$NAME.app/Contents/MacOS/callrec menubar" 2>/dev/null || true
+# Stop the running menu-bar app before rebuilding it (menubar below starts the new build). Only this HOME's login item
+# and this install's app (CALLREC_APP, default ~/Applications), so a test install under another HOME leaves the real one alone.
+APP="${CALLREC_APP:-$HOME/Applications/$NAME.app}"
+[ -f "$HOME/Library/LaunchAgents/com.fractional-ops.callrecorder.plist" ] && { launchctl bootout "gui/$(id -u)/com.fractional-ops.callrecorder" 2>/dev/null || true; }
+pkill -f "$APP/Contents/MacOS/callrec menubar" 2>/dev/null || true
 native/signing.sh || echo "note: no local signing certificate; the app will be signed ad hoc"
 native/build.sh
 
