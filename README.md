@@ -173,6 +173,9 @@ excluded from screen sharing, and you can drag it anywhere (it remembers where).
 
 - **Before the call:** add cue cards (a trigger question plus your answer) and vocab terms (a term plus an optional
   definition; missing definitions are generated before the call).
+  - **Cards are the fast path, so prefer them for anything you can predict.** A card shows almost instantly (routing
+    takes about 0.13 s), where a generated answer takes a few seconds. A card also says what you tailored ahead of time.
+    Generated answers cover the questions you didn't see coming.
   - Use the library's Prep page (menu > **Prep Cards & Terms…**, or `callrec prep ui`), or the CLI:
     `callrec prep add-card "How much does it cost?" "Starts at ..."`, `callrec prep add-term EBITDA`,
     `callrec prep import cards.md|cards.csv`, `callrec prep list`.
