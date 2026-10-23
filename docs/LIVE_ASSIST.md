@@ -344,10 +344,13 @@ which live assist also reads); the call itself and the "Them" track are untouche
   while the far end plays) and the reference is aligned so the direct path sits 30 ms into the filter. The measured
   delay is remembered per output device (`~/.cache/call-recorder/echo-delay.json`), so the next call starts aligned.
   On this MacBook Pro's speakers the echo delay is about 14 ms.
-- **Own processes left out of the tap.** A global tap hears every process's output on every device, including the
-  menu-bar app's push-to-ask forwarder, which plays the raw mic into the Call Recorder Mic plug-in. So the tap now
-  excludes our own bundle's processes; before this, our own voice was in the "Them" track and would have been in the
-  echo reference (the canceller then removed our own speech). `recorder.json` `tap_excluded` counts them.
+- **The tap is of the output device.** The system-audio tap is now of the default output device (what the speakers
+  or headphones play), not a global tap of every process's output on every device. The global tap also heard the
+  menu-bar app's push-to-ask forwarder playing the raw mic into the Call Recorder Mic plug-in, so our own voice was in
+  the "Them" track and would have been in the echo reference (the canceller then removed our own speech). Excluding
+  our own process from a global tap instead made opening the Call Recorder Mic hang while recording. The device tap
+  is stereo (CATapDescription's mono mixdown of a device tap came out time-scrambled); the track downmixes.
+  `recorder.json` has `tap` ("output device" or "global" on older systems) and `tap_format`.
 - **Why not Apple's voice processing (VPIO).** Tried first, as a standalone AUVoiceProcessingIO capture with speech
   played by another process: it cancelled only about 4 dB in the first runs (its echo reference is its own output,
   not other apps' audio; later runs varied), and while it ran, ffmpeg recording the same mic at the same time got near

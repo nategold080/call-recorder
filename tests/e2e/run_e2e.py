@@ -11,10 +11,11 @@ the mic like Nate talking but is not "Them" and not part of the echo reference. 
 track, Them lines whisper transcribes from it, and our line's word accuracy. Everything is a personal call (nothing
 goes to a hub).
 
-    python3 tests/e2e/run_e2e.py [--keep] [--sid SID]    (--sid: re-run only the assertions on an existing call)
+    python3 tests/e2e/run_e2e.py [--keep] [--out DIR] [--sid SID]   (--sid: re-run only the assertions on an existing call)
 
 Needs Playwright (it re-runs itself under $E2E_PY, else ~/git-mirrors/fractional-ops/.venv/bin/python, if the current
-python lacks it). Writes run artifacts to $E2E_OUT (default: the session scratchpad e2e/run-<time>/) and prints PASS/FAIL
+python lacks it). Writes run artifacts to --out DIR or $E2E_OUT (default: <temp dir>/callrec-e2e/run-<date-time>/; the built Swift
+helpers go to $E2E_SCRATCH, default <temp dir>/callrec-e2e) and prints PASS/FAIL
 lines; exits non-zero on any FAIL. Results JSON: <out>/results.json.
 """
 import array
@@ -26,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -47,9 +49,9 @@ except ImportError:
 
 from script import LEAD, LINES, PREP_CARDS, PREP_TERMS, PTT_PHRASE, TAIL, US_LINE  # noqa: E402
 
-SCRATCH = os.environ.get("E2E_SCRATCH") or \
-    "/private/tmp/claude-501/-Users-nathangoldberg/0c2594ec-d4f1-4257-8865-a930cfca6bff/scratchpad/e2e"
-OUT = os.environ.get("E2E_OUT") or os.path.join(SCRATCH, time.strftime("run-%H%M%S"))
+SCRATCH = os.environ.get("E2E_SCRATCH") or os.path.join(tempfile.gettempdir(), "callrec-e2e")  # built helpers
+OUT = (sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv[:-1] else None) or os.environ.get("E2E_OUT") or \
+    os.path.join(SCRATCH, time.strftime("run-%Y%m%d-%H%M%S"))
 CFG = os.environ.get("CALLREC_CONFIG") or os.path.expanduser("~/.config/call-recorder/config.json")
 CALLREC = shutil.which("callrec") or os.path.expanduser("~/.local/bin/callrec")
 PANEL_LOG = os.path.join(OUT, "panel.jsonl")
@@ -801,7 +803,7 @@ def assess(sid):
         idx = library.build()
         html = open(idx).read()
         check("library renders the call (with its assist cards)", sid in html and bool(c) and
-              ("assist" in json.dumps(c).lower()), f"{idx}")
+              ("assist" in json.dumps(c).lower()), os.path.basename(idx))
     except Exception as e:
         check("library renders the call", False, repr(e))
     info["lat"] = lat

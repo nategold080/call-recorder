@@ -40,6 +40,8 @@ __attribute__((weak)) int vmic_status(void) { return 0; }
 // CATapDescription (macOS 14.2+), declared here so ARC applies init/ownership rules to the runtime-loaded class.
 @protocol TapDescription
 - (id)initMonoGlobalTapButExcludeProcesses:(NSArray *)processes;
+- (id)initExcludingProcesses:(NSArray *)processes andDeviceUID:(NSString *)uid withStream:(NSInteger)stream;
+- (void)setMono:(BOOL)b;
 - (void)setUUID:(NSUUID *)u;
 - (void)setName:(NSString *)n;
 - (void)setPrivate:(BOOL)b;
@@ -689,15 +691,15 @@ static void stop_sys(void) {
   aggID = tapID = 0; procID = NULL;
 }
 
-// Processes whose output the system-audio tap leaves out: our own app (the menu-bar app's push-to-ask forwarder plays
-// the raw mic into the "Call Recorder Mic" plug-in, and a global tap hears every process's output on every device, so
-// without this our own voice is in the "Them" track and in the echo reference), plus the pids given with
-// `--tap-exclude-pid` (from the config's tap_exclude_pids: the e2e harness's speaker that plays "our" voice into the
-// mic). Only processes with a Core Audio process object (those that have opened audio) can be excluded.
+// Processes whose output the system-audio tap leaves out: the pids given with `--tap-exclude-pid` (from the config's
+// tap_exclude_pids: the e2e harness's speaker that plays "our" voice into the mic). Only processes with a Core Audio
+// process object (those that have opened audio) can be excluded. (Our own menu-bar app is not excluded: the tap is of
+// the output device only, so the push-to-ask forwarder's feed into the Call Recorder Mic plug-in is never in it, and
+// excluding the forwarder's process made opening the Call Recorder Mic hang while recording.)
 static NSArray<NSNumber *> *tapExcludePids;
 static NSArray *tap_excluded_processes(void) {
   NSMutableArray *out = [NSMutableArray array];
-  NSString *me = NSBundle.mainBundle.bundleIdentifier ?: @"com.fractional-ops.callrecorder";
+  if (!tapExcludePids.count) return out;
   AudioObjectPropertyAddress a = addr(FCC("prs#"));  // kAudioHardwarePropertyProcessObjectList
   UInt32 sz = 0;
   if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &sz) || !sz) return out;
@@ -709,7 +711,7 @@ static NSArray *tap_excluded_processes(void) {
     UInt32 s = sizeof pid;
     AudioObjectPropertyAddress b = addr(FCC("ppid"));
     AudioObjectGetPropertyData(p[i], &b, 0, NULL, &s, &pid);
-    if ([device_str(p[i], FCC("pbid")) isEqual:me] || (pid > 0 && [tapExcludePids containsObject:@(pid)])) [out addObject:@(p[i])];
+    if (pid > 0 && [tapExcludePids containsObject:@(pid)]) [out addObject:@(p[i])];
   }
   return out;
 }
@@ -720,7 +722,20 @@ static NSString *start_sys(void) {
   if (!create || !C) return @"unsupported: system audio needs macOS 14.2 or later";
   NSArray *excl = tap_excluded_processes();
   info[@"tap_excluded"] = @(excl.count);
-  id<TapDescription> desc = [(id<TapDescription>)[C alloc] initMonoGlobalTapButExcludeProcesses:excl];
+  // What the output device plays (the speakers or headphones), not every process's output on every device: a global
+  // tap also hears the push-to-ask forwarder feeding the raw mic into the Call Recorder Mic plug-in, which put our own
+  // voice in the "Them" track and in the mic echo canceller's reference (it then cancelled our own speech).
+  NSString *outUID = device_str(default_output(), kAudioDevicePropertyDeviceUID);
+  id<TapDescription> desc;
+  if (outUID && [C instancesRespondToSelector:@selector(initExcludingProcesses:andDeviceUID:withStream:)]) {
+    desc = [(id<TapDescription>)[C alloc] initExcludingProcesses:excl andDeviceUID:outUID withStream:0];
+    // Stereo, as the device plays it (the Track downmixes): CATapDescription's mono mixdown of a device tap came out
+    // garbled (time-scrambled) in testing.
+    info[@"tap"] = @"output device";
+  } else {
+    desc = [(id<TapDescription>)[C alloc] initMonoGlobalTapButExcludeProcesses:excl];
+    info[@"tap"] = @"global";
+  }
   NSUUID *uuid = [NSUUID UUID];
   [desc setUUID:uuid];
   [desc setName:APP_NAME];
@@ -732,7 +747,7 @@ static NSString *start_sys(void) {
   if (!out) { stop_sys(); return @"no output device"; }
   NSDictionary *d = @{@"name": [APP_NAME stringByAppendingString:@" tap"], @"uid": NSUUID.UUID.UUIDString, @"master": out, @"private": @YES,
                       @"stacked": @NO, @"tapautostart": @YES, @"subdevices": @[@{@"uid": out}],
-                      @"taps": @[@{@"drift": @YES, @"uid": uuid.UUIDString}]};
+                      @"taps": @[@{@"drift": @(![info[@"tap"] isEqual:@"output device"]), @"uid": uuid.UUIDString}]};
   st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)d, &aggID);
   if (st) { stop_sys(); return [NSString stringWithFormat:@"aggregate device failed (%d)", (int)st]; }
   AudioStreamBasicDescription asbd = {0};
@@ -740,6 +755,8 @@ static NSString *start_sys(void) {
   AudioObjectPropertyAddress a = addr(FCC("tfmt"));
   if (AudioObjectGetPropertyData(tapID, &a, 0, NULL, &sz, &asbd) || !asbd.mSampleRate) { stop_sys(); return @"tap format unavailable"; }
   AVAudioFormat *fmt = [[AVAudioFormat alloc] initWithStreamDescription:&asbd];
+  info[@"tap_format"] = [NSString stringWithFormat:@"%.0f Hz, %u ch, flags %u, %u bytes/frame", asbd.mSampleRate,
+                         (unsigned)asbd.mChannelsPerFrame, (unsigned)asbd.mFormatFlags, (unsigned)asbd.mBytesPerFrame];
   Track *t = sysT;
   st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, dispatch_queue_create("sys", DISPATCH_QUEUE_SERIAL),
       ^(const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *inTime, AudioBufferList *o, const AudioTimeStamp *oTime) {
