@@ -21,7 +21,7 @@
 <target> is "personal", "<project>:<key>" (e.g. fractional-ops:acme.com) or a domain, email or company name that a
 registered project knows. <call> is an id from `list`, or "latest". A call that matches no project stays personal:
 kept on this Mac only. Data: ~/call-recorder/ (browse it in the call library); config: ~/.config/call-recorder/."""
-import difflib, fcntl, json, os, re, shutil, signal, subprocess, sys, time
+import difflib, fcntl, json, math, os, re, shutil, signal, subprocess, sys, time
 from datetime import datetime
 
 from . import core, google, integrations, library, participants
@@ -47,6 +47,20 @@ def helper_ok():
     return os.access(core.helper(), os.X_OK)
 
 
+def recorder_opts(c=None):
+    """Recorder flags from the config: mic echo cancellation (on by default), plus two testing aids that are off unless
+    set by hand or by the e2e harness: mic_keep_raw (also write the unprocessed mic, mic-raw.wav) and tap_exclude_pids
+    (processes left out of the system-audio track and the echo reference)."""
+    c = c or core.cfg()
+    out = ["--echo-cancel", "1" if c.get("mic_echo_cancel", True) else "0"]
+    if c.get("mic_keep_raw") or os.environ.get("CALLREC_KEEP_RAW_MIC"):
+        out.append("--keep-raw-mic")
+    for p in c.get("tap_exclude_pids") or []:
+        if str(p).isdigit():
+            out += ["--tap-exclude-pid", str(p)]
+    return out
+
+
 def launch(d, segment=1):
     """Start the recorder detached from this terminal. The app (both tracks) if built, else ffmpeg (mic only)."""
     if helper_ok():
@@ -55,7 +69,7 @@ def launch(d, segment=1):
         if os.path.exists(rj):        # keep the previous segment's audio gaps: recorder.<n>.json
             old = core.read_json(rj) or {}
             os.replace(rj, os.path.join(d, f"recorder.{old.get('segment') or max(1, segment - 1)}.json"))
-        args = ["record", "--dir", d] + (["--segment", str(segment)] if segment > 1 else [])
+        args = ["record", "--dir", d] + (["--segment", str(segment)] if segment > 1 else []) + recorder_opts()
         subprocess.run(["open", "-n", "-g", "-a", core.app_path(), "--stdout", log, "--stderr", log, "--args", *args], check=True)
         info = {}
         for _ in range(100):
@@ -782,6 +796,7 @@ def selftest():
         sys.exit("a call is being recorded; run the self-test later")
     if not helper_ok():
         sys.exit(f"{core.APP_NAME}.app not built: run native/build.sh")
+    os.environ["CALLREC_KEEP_RAW_MIC"] = "1"   # the mic check uses the raw mic: echo cancellation removes the phrase
     sid = start("personal", quiet=True, watch_end=False)
     print("Recording 5 seconds and speaking a test phrase through the speakers...")
     time.sleep(1.0)
@@ -794,7 +809,11 @@ def selftest():
     d = sdir(sid)
     res = {"ts": time.time(), "mic": info.get("mic"), "sys": info.get("sys"), "mic_permission": info.get("mic_permission"),
            "accessibility": info.get("accessibility", "unknown"),
-           "mic_peak": round(tr.peak(os.path.join(d, "mic.wav")), 3), "sys_peak": round(tr.peak(os.path.join(d, "sys.wav")), 3)}
+           "mic_peak": round(tr.peak(os.path.join(d, "mic-raw.wav" if os.path.exists(os.path.join(d, "mic-raw.wav")) else "mic.wav")), 3),
+           "sys_peak": round(tr.peak(os.path.join(d, "sys.wav")), 3), "mic_echo_cancel": info.get("mic_echo_cancel", "off")}
+    if os.path.exists(os.path.join(d, "mic-raw.wav")):   # the speaker echo of the phrase: raw mic vs the recorded track
+        raw, done = tr.rms(os.path.join(d, "mic-raw.wav")), tr.rms(os.path.join(d, "mic.wav"))
+        res["mic_echo_db"] = round(20 * math.log10(done / raw), 1) if raw > 0 and done > 0 else None
     ok_sys = res["sys"] == "ok" and res["sys_peak"] > 0.01
     ok_mic = res["mic"] == "ok" and res["mic_peak"] > 0.0005
     try:
@@ -814,6 +833,8 @@ def selftest():
     refresh_library()
     print(f"  system audio: {'ok' if ok_sys else 'SILENT'} (peak {res['sys_peak']})")
     print(f"  microphone:   {'ok' if ok_mic else 'SILENT'} (peak {res['mic_peak']}, permission {res['mic_permission']})")
+    print(f"  speaker echo in your track: cancellation {res['mic_echo_cancel']}"
+          + (f", {res['mic_echo_db']} dB vs the raw mic" if res.get("mic_echo_db") is not None else ""))
     print(f"  transcript:   {text[:160]}")
     print(f"  accessibility (mute markers, participant names): {res['accessibility']}" + ("" if res["accessibility"] == "granted" else
           f" (optional: System Settings > Privacy & Security > Accessibility: allow {core.APP_NAME})"))

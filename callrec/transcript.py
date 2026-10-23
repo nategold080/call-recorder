@@ -43,6 +43,20 @@ def wav_seconds(p):
         return 0
 
 
+def rms(path, start=0.0, end=None):
+    """RMS level, 0..1, of a 16-bit WAV between start and end seconds (the whole file by default)."""
+    try:
+        w = wave.open(path)
+    except (OSError, EOFError, wave.Error):
+        return 0.0
+    with w:
+        sr = w.getframerate()
+        w.setpos(min(w.getnframes(), int(start * sr)))
+        n = (w.getnframes() if end is None else min(w.getnframes(), int(end * sr))) - w.tell()
+        a = array.array("h", w.readframes(max(0, n))[: max(0, n) * 2])
+    return (sum(x * x for x in a) / len(a)) ** 0.5 / 32768 if a else 0.0
+
+
 def peak(path):
     """Loudest sample, 0..1 (cheap silence check so an empty track is never sent to whisper)."""
     try:

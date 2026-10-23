@@ -613,6 +613,18 @@ check("migrate: re-running is a no-op", cli.migrate(old_cfg=os.path.join(old, "c
                                                     old_models=os.path.join(old, "models"), new_audio=os.path.join(TMP, "new-calls"),
                                                     new_models=os.path.join(TMP, "new-models")) == [])
 
+# mic echo cancellation: recorder flags from the config, and the RMS helper the self-test and e2e use
+check("echo cancel: on by default", cli.recorder_opts({}) == ["--echo-cancel", "1"] and core.DEFAULTS["mic_echo_cancel"] is True)
+check("echo cancel: off, raw copy and tap exclusions pass through",
+      cli.recorder_opts({"mic_echo_cancel": False, "mic_keep_raw": True, "tap_exclude_pids": [123, "x", "45"]})
+      == ["--echo-cancel", "0", "--keep-raw-mic", "--tap-exclude-pid", "123", "--tap-exclude-pid", "45"])
+_w = os.path.join(TMP, "rms.wav")
+with wave.open(_w, "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+    w.writeframes(struct.pack("<16000h", *([0] * 16000)) + struct.pack("<16000h", *([16384, -16384] * 8000)))
+check("rms: silent second, then a half-scale square wave", tr.rms(_w, 0, 1) == 0 and abs(tr.rms(_w, 1, 2) - 0.5) < 1e-6
+      and abs(tr.rms(_w) - 0.5 ** 1.5) < 1e-6 and tr.rms(os.path.join(TMP, "missing.wav")) == 0)
+
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"\n{'ALL PASSED' if not FAILS else str(len(FAILS)) + ' FAILED'}")
 sys.exit(1 if FAILS else 0)

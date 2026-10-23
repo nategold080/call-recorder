@@ -1,9 +1,11 @@
 // callrec: the helper inside Nate's Call Recorder.app. install.sh builds it into ~/Applications (see native/build.sh).
 //
-//   callrec record --dir D [--segment N] [--no-sys] [--no-mic]
+//   callrec record --dir D [--segment N] [--no-sys] [--no-mic] [--echo-cancel 0|1] [--keep-raw-mic] [--tap-exclude-pid P]...
 //                                                   record D/mic.wav (us) + D/sys.wav (them), 16 kHz mono, until SIGTERM;
 //                                                   segment N>=2 (a resumed call) writes mic.N.wav, sys.N.wav, mute.N.json,
-//                                                   participants.N.json instead
+//                                                   participants.N.json instead. The mic is echo-cancelled against the
+//                                                   system audio unless --echo-cancel 0 (native/mic_aec.h); --keep-raw-mic
+//                                                   also writes the unprocessed mic to mic-raw[.N].wav
 //   callrec mic-users                               JSON: apps using the microphone right now (call detection)
 //   callrec permissions                             ask for Microphone + System Audio Recording + Accessibility, print the result
 //   callrec mute-state                              JSON: the call apps' mute button state right now (Accessibility probe)
@@ -24,6 +26,7 @@
 #import <objc/runtime.h>
 #import <sys/socket.h>
 #import <sys/un.h>
+#include "mic_aec.h"
 
 // The Call Recorder Mic forwarder (native/vmic_forward.m, push-to-ask). Weak stubs ("not installed") stand in until
 // build.sh links vmic_forward.m, whose strong definitions win at link time.
@@ -55,34 +58,7 @@ static BOOL write_json(NSDictionary *d, NSString *path) {
 }
 
 // ---------------------------------------------------------------- WAV track
-@interface Track : NSObject
-@property double t0;
-@property float peak;  // loudest sample since the last status write, 0..1
-- (instancetype)initWithPath:(NSString *)p t0:(double)t0;
-- (void)feed:(AVAudioPCMBuffer *)buf at:(double)hostSec;
-- (void)sync;
-- (void)flush;
-- (double)seconds;
-@end
-
-@implementation Track {
-  FILE *f;
-  uint64_t frames;
-  AVAudioConverter *conv;
-  AVAudioFormat *dst;
-  NSLock *lock;
-}
-- (instancetype)initWithPath:(NSString *)p t0:(double)t0 {
-  if (!(self = [super init])) return nil;
-  f = fopen(p.fileSystemRepresentation, "wb");
-  if (!f) return nil;
-  _t0 = t0;
-  lock = [NSLock new];
-  dst = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:SR channels:1 interleaved:YES];
-  [self header];
-  return self;
-}
-- (void)header {
+static void wav_header(FILE *f, uint64_t frames) {
   uint32_t data = (uint32_t)MIN(frames * 2, 0xFFFFFFF0ull);
   uint8_t h[44];
   uint32_t v;
@@ -95,12 +71,84 @@ static BOOL write_json(NSDictionary *d, NSString *path) {
   fwrite(h, 44, 1, f);
   fseek(f, 0, SEEK_END);
 }
+
+// The mic echo canceller (native/mic_aec.c), shared by both tracks: the sys track feeds its reference, the mic track
+// is written through it. NULL = the raw mic is written (setting off, no system audio, or set-up failed).
+static mic_aec *aec;
+
+@interface Track : NSObject
+@property double t0;
+@property float peak;  // loudest sample since the last status write, 0..1 (the mic track: before echo cancellation)
+@property int64_t offset;  // true clock index minus written-position of the last buffer, samples (diagnostics)
+@property BOOL isRef;  // the sys track: its samples are the echo canceller's far-end reference
+@property BOOL echoCancel;  // the mic track: written through the echo canceller (when it is set up)
+- (instancetype)initWithPath:(NSString *)p t0:(double)t0;
+- (BOOL)keepRawCopy:(NSString *)path;  // the mic track: also write the unprocessed mic there (A/B tests, debugging)
+- (void)feed:(AVAudioPCMBuffer *)buf at:(double)hostSec;
+- (void)pump;   // the mic track: write the frames whose echo reference has arrived since the last feed
+- (void)drain;  // ... and at the end, everything still pending
+- (void)sync;
+- (void)flush;
+- (double)seconds;
+@end
+
+@implementation Track {
+  FILE *f, *rawF;
+  uint64_t frames;   // samples fed: the track clock (what the WAV will hold once nothing is pending)
+  uint64_t written;  // samples in the file
+  AVAudioConverter *conv;
+  AVAudioFormat *dst;
+  NSLock *lock;
+  int16_t *scratch;
+  size_t scratchCap;
+}
+- (instancetype)initWithPath:(NSString *)p t0:(double)t0 {
+  if (!(self = [super init])) return nil;
+  f = fopen(p.fileSystemRepresentation, "wb");
+  if (!f) return nil;
+  _t0 = t0;
+  lock = [NSLock new];
+  dst = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:SR channels:1 interleaved:YES];
+  [self header];
+  return self;
+}
+- (void)dealloc { free(scratch); }
+- (BOOL)keepRawCopy:(NSString *)path {
+  [lock lock];
+  if (!rawF && (rawF = fopen(path.fileSystemRepresentation, "wb"))) wav_header(rawF, 0);
+  [lock unlock];
+  return rawF != NULL;
+}
+- (void)header {
+  wav_header(f, written);
+  if (rawF) wav_header(rawF, frames);
+}
+- (void)write:(const int16_t *)s n:(size_t)n {  // lock held
+  fwrite(s, 2, n, f);
+  written += n;
+}
+- (int16_t *)scratch:(size_t)n {
+  if (n > scratchCap) { free(scratch); scratch = malloc(n * sizeof *scratch); scratchCap = scratch ? n : 0; }
+  return scratch;
+}
+// Lock held: every sample of the track, in order, goes through here. at: the true clock index of s[0] from the
+// buffer's timestamp, or -1 for padding.
+- (void)put:(const int16_t *)s n:(size_t)n at:(int64_t)at {
+  if (_isRef && aec && at >= 0) mic_aec_ref(aec, at, s, n);
+  frames += n;
+  if (rawF) fwrite(s, 2, n, rawF);
+  if (_echoCancel && aec) {
+    size_t cap = n + mic_aec_pending(aec) + 1024;
+    int16_t *o = [self scratch:cap];
+    if (o) { [self write:o n:mic_aec_mic(aec, s, n, at, o, cap)]; return; }
+  }
+  [self write:s n:n];
+}
 - (void)zeros:(int64_t)n {
   static int16_t z[4096];
   while (n > 0) {
     size_t k = (size_t)MIN(n, 4096);
-    fwrite(z, 2, k, f);
-    frames += k;
+    [self put:z n:k at:-1];
     n -= k;
   }
 }
@@ -114,6 +162,7 @@ static BOOL write_json(NSDictionary *d, NSString *path) {
   // Keep both tracks on one wall clock: start-up delay and device switches become silence, never a shift.
   int64_t expect = (int64_t)((hostSec - _t0) * SR);
   if (expect - (int64_t)frames > SR * 0.3) [self zeros:expect - (int64_t)frames];
+  _offset = expect - (int64_t)frames;
   AVAudioPCMBuffer *out = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dst
                                                         frameCapacity:(AVAudioFrameCount)(buf.frameLength * SR / buf.format.sampleRate) + 64];
   __block BOOL fed = NO;
@@ -125,12 +174,27 @@ static BOOL write_json(NSDictionary *d, NSString *path) {
   float pk = _peak;
   for (AVAudioFrameCount i = 0; i < out.frameLength; i++) pk = MAX(pk, fabsf(smp[i] / 32768.f));
   _peak = pk;
-  fwrite(smp, 2, out.frameLength, f);
-  frames += out.frameLength;
+  [self put:smp n:out.frameLength at:expect];
   [lock unlock];
 }
-- (void)sync { [lock lock]; [self header]; fflush(f); [lock unlock]; }
-- (void)flush { [lock lock]; fflush(f); [lock unlock]; }
+- (void)pump {
+  if (!_echoCancel || !aec) return;
+  [lock lock];
+  size_t cap = mic_aec_pending(aec) + 1024;
+  int16_t *o = [self scratch:cap];
+  if (o) [self write:o n:mic_aec_mic(aec, NULL, 0, -1, o, cap)];
+  [lock unlock];
+}
+- (void)drain {
+  if (!_echoCancel || !aec) return;
+  [lock lock];
+  size_t cap = mic_aec_pending(aec) + 1024;
+  int16_t *o = [self scratch:cap];
+  if (o) [self write:o n:mic_aec_drain(aec, o, cap)];
+  [lock unlock];
+}
+- (void)sync { [lock lock]; [self header]; fflush(f); if (rawF) fflush(rawF); [lock unlock]; }
+- (void)flush { [lock lock]; fflush(f); if (rawF) fflush(rawF); [lock unlock]; }
 - (double)seconds { return frames / SR; }
 @end
 
@@ -576,6 +640,14 @@ static void poll_mute(NSArray *users) {
 static void save_info(void) {
   if (micT) { info[@"mic_seconds"] = @(round(micT.seconds * 10) / 10); info[@"mic_peak"] = @(round(micT.peak * 1000) / 1000); micT.peak = 0; }
   if (sysT) { info[@"sys_seconds"] = @(round(sysT.seconds * 10) / 10); info[@"sys_peak"] = @(round(sysT.peak * 1000) / 1000); sysT.peak = 0; }
+  if (aec) {  // how the echo canceller is doing: attenuation of the mic while the far end plays (incl. our own talk)
+    mic_aec_stats a = mic_aec_get_stats(aec);
+    info[@"mic_echo_stats"] = @{@"frames": @(a.frames), @"ref_active": @(a.ref_active), @"ref_missing": @(a.ref_missing),
+                                @"mic_skew_ms": @(a.mic_skew / 16), @"ref_jump_ms": @(a.ref_skew / 16),
+                                @"delay_ms": @(a.delay / 16.0), @"delay_conf": @(round(a.delay_conf)), @"realigned": @(a.realigned),
+                                @"track_offsets_ms": @[@(micT.offset / 16), @(sysT.offset / 16)],
+                                @"attenuation_db": @(a.out_energy > 0 ? round(100 * log10(a.in_energy / a.out_energy)) / 10 : 0)};
+  }
   info[@"inputs"] = mic_users();  // per-process input state minus ourselves: the callrec watcher stops us when the call ends
   info[@"accessibility"] = ax_trusted() ? @"granted" : @"not granted";  // for mute markers (mute.json)
   info[@"updated"] = @([[NSDate date] timeIntervalSince1970]);
@@ -617,11 +689,38 @@ static void stop_sys(void) {
   aggID = tapID = 0; procID = NULL;
 }
 
+// Processes whose output the system-audio tap leaves out: our own app (the menu-bar app's push-to-ask forwarder plays
+// the raw mic into the "Call Recorder Mic" plug-in, and a global tap hears every process's output on every device, so
+// without this our own voice is in the "Them" track and in the echo reference), plus the pids given with
+// `--tap-exclude-pid` (from the config's tap_exclude_pids: the e2e harness's speaker that plays "our" voice into the
+// mic). Only processes with a Core Audio process object (those that have opened audio) can be excluded.
+static NSArray<NSNumber *> *tapExcludePids;
+static NSArray *tap_excluded_processes(void) {
+  NSMutableArray *out = [NSMutableArray array];
+  NSString *me = NSBundle.mainBundle.bundleIdentifier ?: @"com.fractional-ops.callrecorder";
+  AudioObjectPropertyAddress a = addr(FCC("prs#"));  // kAudioHardwarePropertyProcessObjectList
+  UInt32 sz = 0;
+  if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &sz) || !sz) return out;
+  NSMutableData *ids = [NSMutableData dataWithLength:sz];
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &sz, ids.mutableBytes)) return out;
+  AudioObjectID *p = ids.mutableBytes;
+  for (UInt32 i = 0; i < sz / sizeof(AudioObjectID); i++) {
+    pid_t pid = 0;
+    UInt32 s = sizeof pid;
+    AudioObjectPropertyAddress b = addr(FCC("ppid"));
+    AudioObjectGetPropertyData(p[i], &b, 0, NULL, &s, &pid);
+    if ([device_str(p[i], FCC("pbid")) isEqual:me] || (pid > 0 && [tapExcludePids containsObject:@(pid)])) [out addObject:@(p[i])];
+  }
+  return out;
+}
+
 static NSString *start_sys(void) {
   OSStatus (*create)(id, AudioObjectID *) = dlsym(RTLD_DEFAULT, "AudioHardwareCreateProcessTap");
   Class C = NSClassFromString(@"CATapDescription");
   if (!create || !C) return @"unsupported: system audio needs macOS 14.2 or later";
-  id<TapDescription> desc = [(id<TapDescription>)[C alloc] initMonoGlobalTapButExcludeProcesses:@[]];
+  NSArray *excl = tap_excluded_processes();
+  info[@"tap_excluded"] = @(excl.count);
+  id<TapDescription> desc = [(id<TapDescription>)[C alloc] initMonoGlobalTapButExcludeProcesses:excl];
   NSUUID *uuid = [NSUUID UUID];
   [desc setUUID:uuid];
   [desc setName:APP_NAME];
@@ -737,10 +836,13 @@ static void device_changed(BOOL isMic) {
   restart_track(isMic, track_clock(), 1, gen);
 }
 
+static void save_echo_delay(void);
 static void finish(int code) {
   for (int k = 0; k < 2; k++) restartGen[k]++;  // no retries after this
   if (engine) [engine stop];
   stop_sys();
+  [micT drain];
+  save_echo_delay();
   [micT sync]; [sysT sync];
   NSMutableDictionary *open = [muteSpans.lastObject[@"end"] isKindOfClass:NSNull.class] ? muteSpans.lastObject : nil;
   if (open) { open[@"end"] = @(round((host_now() - recT0) * 10) / 10); save_mute(); }
@@ -755,7 +857,47 @@ static void finish(int code) {
   exit(code);
 }
 
-static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
+typedef struct { BOOL echoCancel, rawCopy; } RecOpts;
+// The echo delay measured on each output device (keyed by its UID), so the next recording starts aligned:
+// ~/.cache/call-recorder/echo-delay.json {uid: samples}.
+static NSString *echo_delay_path(void) {
+  return [NSHomeDirectory() stringByAppendingPathComponent:@".cache/call-recorder/echo-delay.json"];
+}
+static NSString *echoOutUID;
+static NSDictionary *read_echo_delays(void) {
+  NSData *j = [NSData dataWithContentsOfFile:echo_delay_path()];
+  id d = j ? [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] : nil;
+  return [d isKindOfClass:NSDictionary.class] ? d : @{};
+}
+static void save_echo_delay(void) {
+  if (!aec || !echoOutUID) return;
+  mic_aec_stats st = mic_aec_get_stats(aec);
+  if (!st.delay && !st.realigned && st.delay_conf < 12) return;  // nothing measured this time
+  NSMutableDictionary *d = [read_echo_delays() mutableCopy];
+  if ([d[echoOutUID] isEqual:@(st.delay)]) return;
+  d[echoOutUID] = @(st.delay);
+  [[NSFileManager defaultManager] createDirectoryAtPath:echo_delay_path().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  write_json(d, echo_delay_path());
+}
+// Mic echo cancellation (docs/LIVE_ASSIST.md): only with system audio running (it is the reference). Any failure
+// records the raw mic instead, and recorder.json says why ("mic_echo_cancel").
+static void setup_echo_cancel(RecOpts o, BOOL sysOK) {
+  if (!o.echoCancel) { info[@"mic_echo_cancel"] = @"off"; return; }
+  if (!sysOK) { info[@"mic_echo_cancel"] = @"fallback: raw mic (no system audio to cancel against)"; emsg(info[@"mic_echo_cancel"]); return; }
+  // 10 ms frames, a 256 ms echo tail, 100 ms of reference look-ahead until the echo delay is measured, at most 250 ms
+  // waiting for the reference; residual-echo suppression with the noise suppression capped at 3 dB.
+  aec = mic_aec_new((int)SR, 160, 4096, 1600, 4000, 3);
+  if ([NSProcessInfo.processInfo.environment[@"CALLREC_TEST"] isEqual:@"1"] && NSProcessInfo.processInfo.environment[@"CALLREC_FAIL_AEC"]) {
+    mic_aec_free(aec); aec = NULL;  // test hook: the set-up failure path
+  }
+  info[@"mic_echo_cancel"] = aec ? @"on" : @"fallback: raw mic (echo canceller set-up failed)";
+  echoOutUID = device_str(default_output(), kAudioDevicePropertyDeviceUID);
+  NSDictionary *known = read_echo_delays();
+  if (aec && echoOutUID && [known[echoOutUID] isKindOfClass:NSNumber.class]) mic_aec_set_lag(aec, [known[echoOutUID] longLongValue]);
+  if (!aec) emsg(info[@"mic_echo_cancel"]);
+}
+
+static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment, RecOpts opts) {
   [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES
                                              attributes:@{NSFilePosixPermissions: @0700} error:nil];
   NSString *sfx = segment >= 2 ? [NSString stringWithFormat:@".%d", segment] : @"";  // a resumed call: segment files
@@ -776,8 +918,10 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
             @"mic_permission": mic_status(), @"sys_permission": tcc_status(@"kTCCServiceAudioCapture")} mutableCopy];
   if (sys) {
     sysT = [[Track alloc] initWithPath:file(@"sys", @"wav") t0:t0];
+    sysT.isRef = YES;
     NSString *err = start_sys();
     info[@"sys"] = err ?: @"ok";
+    if (mic) setup_echo_cancel(opts, !err);
     if (err) {
       emsg(err);
       if (![err hasPrefix:@"unsupported"]) restart_failed(NO, 0, 1, restartGen[0], err);  // keep trying; a gap from 0
@@ -789,8 +933,11 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
       device_changed(NO);
     });
   }
+  if (mic && !sys) setup_echo_cancel(opts, NO);
   if (mic) {
     micT = [[Track alloc] initWithPath:file(@"mic", @"wav") t0:t0];
+    micT.echoCancel = aec != NULL;
+    if (opts.rawCopy && aec && ![micT keepRawCopy:file(@"mic-raw", @"wav")]) emsg(@"could not open mic-raw.wav");
     void (^go)(void) = ^{
       NSString *err = start_mic();
       info[@"mic"] = err ?: @"ok";
@@ -834,7 +981,8 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
     [sources addObject:src];
   }
   // Live assist tails the growing wavs, so samples reach disk every 100 ms (the header still follows once a second).
-  [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tm) { [micT flush]; [sysT flush]; }];
+  // The echo-cancelled mic waits for its reference (the sys track), so the pump writes what became ready since.
+  [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tm) { [micT pump]; [micT flush]; [sysT flush]; }];
   [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *tm) {
     [micT sync]; [sysT sync];
     save_info();  // every second: the callrec watcher stops us within ~1 s of the call app letting go of the mic
@@ -2589,6 +2737,10 @@ static BOOL pid_alive(id v) {
   as.state = [self flag:@"auto_stop" default:YES];
   as.toolTip = @"Stops as soon as the call app lets go of the microphone (auto_stop in config.json).";
   add(set, @"Summarize Calls with Claude", @selector(toggleSummary), nil).state = [self flag:@"summary" default:YES];
+  NSMenuItem *ec = add(set, @"Cancel Speaker Echo in My Track", @selector(toggleEchoCancel), nil);
+  ec.state = [self flag:@"mic_echo_cancel" default:YES];
+  ec.toolTip = @"On laptop speakers the other side's voice comes back into your mic. This removes it from your recorded "
+               @"track (the call itself is unchanged). Applies from the next recording (mic_echo_cancel in config.json).";
   [set addItem:NSMenuItem.separatorItem];
   add(set, @"Live Assist by Default", @selector(toggleAssistDefault), nil).state = [self flag:@"assist_default" default:YES];
   add(set, @"Bare Arrow Keys While Assist Is Armed", @selector(toggleBareArrows), nil).state = [self flag:@"assist_bare_arrows" default:NO];
@@ -2712,6 +2864,7 @@ static BOOL pid_alive(id v) {
 - (void)toggleDetect { [self setCfg:@"detect" to:@(![self flag:@"detect" default:YES])]; }
 - (void)toggleAuto { [self setCfg:@"auto_record" to:@(![self flag:@"auto_record" default:NO])]; }
 - (void)toggleSummary { [self setCfg:@"summary" to:@(![self flag:@"summary" default:YES])]; }
+- (void)toggleEchoCancel { [self setCfg:@"mic_echo_cancel" to:@(![self flag:@"mic_echo_cancel" default:YES])]; }
 - (void)toggleAutoStop { [self setCfg:@"auto_stop" to:@(![self flag:@"auto_stop" default:YES])]; }
 - (void)toggleAssistDefault { [self setCfg:@"assist_default" to:@(![self flag:@"assist_default" default:YES])]; }
 - (void)toggleFiller { [self setCfg:@"assist_filler" to:@(![self flag:@"assist_filler" default:YES])]; }
@@ -2923,8 +3076,14 @@ int main(int argc, const char *argv[]) {
       if (i == NSNotFound || i + 1 >= a.count) { emsg(@"usage: callrec record --dir D [--segment N] [--no-sys] [--no-mic]"); return 2; }
       NSUInteger si = [a indexOfObject:@"--segment"];
       int seg = (si != NSNotFound && si + 1 < a.count) ? [a[si + 1] intValue] : 1;
+      NSUInteger ei = [a indexOfObject:@"--echo-cancel"];
+      RecOpts o = {.echoCancel = ei == NSNotFound || ei + 1 >= a.count || [a[ei + 1] intValue] != 0, .rawCopy = [a containsObject:@"--keep-raw-mic"]};
+      NSMutableArray *ex = [NSMutableArray array];
+      for (NSUInteger k = 0; k + 1 < a.count; k++)
+        if ([a[k] isEqual:@"--tap-exclude-pid"] && [a[k + 1] intValue] > 0) [ex addObject:@([a[k + 1] intValue])];
+      tapExcludePids = ex;
       [NSApplication sharedApplication];  // a run loop + an app identity for the permission prompts
-      return cmd_record([a[i + 1] stringByExpandingTildeInPath], ![a containsObject:@"--no-mic"], ![a containsObject:@"--no-sys"], seg);
+      return cmd_record([a[i + 1] stringByExpandingTildeInPath], ![a containsObject:@"--no-mic"], ![a containsObject:@"--no-sys"], seg, o);
     }
     if ([cmd isEqual:@"menubar"]) {
       NSApplication *app = [NSApplication sharedApplication];
