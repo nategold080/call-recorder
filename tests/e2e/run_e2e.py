@@ -3,8 +3,13 @@
 Two headful Playwright Chromium processes call each other over WebRTC (tests/e2e/call.html, signaling served here).
 THEM's mic is a fake device fed from a `say -v Samantha` WAV (tests/e2e/script.py). US plays THEM out of the speakers
 (the recorder's system-audio tap hears it as "Them") and sends the "Call Recorder Mic" (the push-to-ask virtual mic).
-The hotkeys are synthesized as HID key events (tests/e2e/keys.swift). Push-to-ask: hold ⌃⌥Space while `say` speaks
-into the real Mac mic through the speakers. Everything is a personal call (nothing goes to a hub).
+The hotkeys are synthesized as HID key events (tests/e2e/keys.swift). Push-to-ask: hold ⌃⌥Space while the push-to-ask
+question plays through the speakers into the real Mac mic. "Our" voice (that question and US_LINE) is played by
+tests/e2e/speaker.swift, a process the recorder leaves out of the system-audio tap (tap_exclude_pids), so it reaches
+the mic like Nate talking but is not "Them" and not part of the echo reference. The recorder also keeps the raw mic
+(mic_keep_raw: mic-raw.wav), so mic echo cancellation is measured A/B on the same audio: Them speech left in the mic
+track, Them lines whisper transcribes from it, and our line's word accuracy. Everything is a personal call (nothing
+goes to a hub).
 
     python3 tests/e2e/run_e2e.py [--keep] [--sid SID]    (--sid: re-run only the assertions on an existing call)
 
@@ -40,7 +45,7 @@ except ImportError:
         os.execv(py, [py] + sys.argv)
     sys.exit("playwright missing: pip install playwright && playwright install chromium (or set E2E_PY)")
 
-from script import LEAD, LINES, PREP_CARDS, PREP_TERMS, PTT_PHRASE, TAIL  # noqa: E402
+from script import LEAD, LINES, PREP_CARDS, PREP_TERMS, PTT_PHRASE, TAIL, US_LINE  # noqa: E402
 
 SCRATCH = os.environ.get("E2E_SCRATCH") or \
     "/private/tmp/claude-501/-Users-nathangoldberg/0c2594ec-d4f1-4257-8865-a930cfca6bff/scratchpad/e2e"
@@ -191,6 +196,45 @@ def build_keys():
         sh("swiftc", "-O", src, "-o", KEYS_BIN, check=True)
 
 
+SPEAKER_BIN = os.path.join(SCRATCH, "speaker")
+
+
+def build_speaker():
+    src = os.path.join(HERE, "speaker.swift")
+    if not os.path.exists(SPEAKER_BIN) or os.path.getmtime(SPEAKER_BIN) < os.path.getmtime(src):
+        sh("swiftc", "-O", src, "-o", SPEAKER_BIN, check=True)
+
+
+class Speaker:
+    """Our voice through the speakers, from one process the system-audio tap leaves out (tests/e2e/speaker.swift)."""
+
+    def __init__(self):
+        self.p = subprocess.Popen([SPEAKER_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        line = self.p.stdout.readline().split()
+        if not line or line[0] != "ready":
+            raise RuntimeError(f"speaker helper did not start: {line}")
+        self.pid = int(line[1])
+
+    def play(self, path):
+        self.p.stdin.write(path + "\n")
+        self.p.stdin.flush()
+        r = self.p.stdout.readline().split()
+        return (float(r[1]), float(r[2])) if r and r[0] == "done" else (None, None)
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(5)
+        except Exception:
+            self.p.kill()
+
+
+def phrase_wav(d, name, text):
+    p = os.path.join(d, name)
+    sh("say", "-o", p, "--file-format=WAVE", "--data-format=LEI16@48000", text, check=True)
+    return p
+
+
 def key(action, name):
     log(f"key {action} ⌃⌥{name}")
     sh(KEYS_BIN, action, str(KC[name]))
@@ -286,6 +330,7 @@ def run_call():
     if not st.startswith("Not recording"):
         sys.exit(f"a recording is running; not starting the e2e call:\n{st}")
     build_keys()
+    build_speaker()
     try:
         pers = personal_off_phase()
     except Exception as e:
@@ -300,7 +345,9 @@ def run_call():
         callrec("prep", "add-card", q, a, "--call", "next", "--no-define")
     for t, d in PREP_TERMS:
         callrec("prep", "add-term", t, d, "--call", "next", "--no-define")
-    old_cfg = set_cfg(assist_default=True, assist_panel_log=PANEL_LOG)
+    spk = Speaker()
+    ptt_wav, us_wav = phrase_wav(OUT, "ptt.wav", PTT_PHRASE), phrase_wav(OUT, "us.wav", US_LINE)
+    old_cfg = set_cfg(assist_default=True, assist_panel_log=PANEL_LOG, mic_keep_raw=True, tap_exclude_pids=[spk.pid])
 
     vol0 = volume()
     volume(40)
@@ -369,15 +416,17 @@ def run_call():
                     acts["right1"] = key("tap", "right"); time.sleep(1.0)
                     acts["fmt1"] = key("tap", "f"); time.sleep(1.5)
                     acts["fmt2"] = key("tap", "f")
+                elif act == "us":
+                    wait_until(at(seg["end"] + 1.5))
+                    log("us: our line through the speakers")
+                    acts["us_start"], acts["us_end"] = spk.play(us_wav)
                 elif act == "ptt":
                     wait_until(at(seg["end"] + 5.0))   # a clear pause first, so whisper keeps the line apart
                     log("key hold ⌃⌥space")
                     holder = subprocess.Popen([KEYS_BIN, "hold", str(KC["space"])], stdin=subprocess.PIPE, text=True)
                     acts["ptt_down"] = time.time()
                     time.sleep(0.5)
-                    acts["say_start"] = time.time()
-                    sh("say", PTT_PHRASE)
-                    acts["say_end"] = time.time()
+                    acts["say_start"], acts["say_end"] = spk.play(ptt_wav)
                     time.sleep(0.6)
                     holder.stdin.write("\n"); holder.stdin.flush(); holder.wait(5)
                     acts["ptt_up"] = time.time()
@@ -410,6 +459,7 @@ def run_call():
             except Exception:
                 pass
         volume(vol0)
+        spk.close()
         set_cfg(**{k: v for k, v in old_cfg.items() if k != "assist_panel_log"})
         if sid and callrec("status").startswith("Recording"):
             log("recording still running after the call: stopping it")
@@ -446,6 +496,78 @@ def jl(path):
             except ValueError:
                 pass
     return out
+
+
+def wav_of(cdir, name):
+    """<cdir>/<name>.wav, or its m4a decoded into OUT (processing compresses the tracks)."""
+    w = os.path.join(cdir, name + ".wav")
+    if os.path.exists(w):
+        return w
+    if os.path.exists(os.path.join(cdir, name + ".m4a")):
+        w = os.path.join(OUT, name + ".wav")
+        sh("ffmpeg", "-y", "-loglevel", "error", "-i", os.path.join(cdir, name + ".m4a"), "-ar", "16000", "-ac", "1", w)
+        return w
+    return None
+
+
+def heard(segs, text, a, b):
+    """Share of `text`'s words that whisper segments overlapping [a, b] (seconds) contain, in order."""
+    got = " ".join(t for s, e, t in segs if e >= a and s <= b)
+    want = words(text)
+    m = difflib.SequenceMatcher(None, want, words(got), autojunk=False)
+    return sum(blk.size for blk in m.get_matching_blocks()) / max(1, len(want))
+
+
+def aec_checks(cdir, info, tl):
+    """Mic echo cancellation, A/B on the same call: mic-raw.wav (what the mic heard) vs mic.wav (what was recorded)."""
+    from callrec import transcript as ctr
+    rj = json.load(open(os.path.join(cdir, "recorder.json"))) if os.path.exists(os.path.join(cdir, "recorder.json")) else {}
+    st = rj.get("mic_echo_stats") or {}
+    check("aec: the recorder echo-cancelled the mic (recorder.json)", rj.get("mic_echo_cancel") == "on",
+          f"{rj.get('mic_echo_cancel')}; delay {st.get('delay_ms')} ms (conf {st.get('delay_conf')}), tap excluded {rj.get('tap_excluded')}")
+    raw, done, sysw = os.path.join(cdir, "mic-raw.wav"), wav_of(cdir, "mic"), wav_of(cdir, "sys")
+    meta = json.load(open(os.path.join(cdir, "meta.json")))
+    T0, acts = info.get("T0"), info.get("acts") or {}
+    if not (os.path.exists(raw) and done and T0 and rj.get("started")):
+        check("aec: raw and processed mic tracks to compare", False, f"raw {os.path.exists(raw)} processed {done} T0 {T0}")
+        return
+    off = T0 - rj["started"]           # prospect-file seconds -> track seconds
+    wins = [(seg["key"], seg["start"] + off + 0.4, seg["end"] + off - 0.2) for seg in tl]
+    lvl = lambda p, ws: math.sqrt(sum(ctr.rms(p, a, b) ** 2 * (b - a) for _, a, b in ws) / sum(b - a for _, a, b in ws))  # noqa: E731
+    db = lambda x, y: 20 * math.log10(x / y) if x > 0 and y > 0 else float("nan")  # noqa: E731
+    r_raw, r_aec, r_sys = lvl(raw, wins), lvl(done, wins), lvl(sysw, wins) if sysw else 0
+    later = wins[1:]
+    att, att_later = db(r_raw, r_aec), db(lvl(raw, later), lvl(done, later))
+    # whisper on both tracks: which Them lines does it transcribe from the mic?
+    segs_aec = ctr.load_segs(os.path.join(cdir, "mic.json"))
+    segs_raw = ctr.transcribe([raw], lambda m: None).get(raw) or []
+    them_text = {ln["key"]: ln["text"] for ln in LINES}
+    dup = lambda segs: [k for k, a, b in wins if heard(segs, them_text[k], a - 1, b + 2) >= 0.5]  # noqa: E731
+    d_raw, d_aec = dup(segs_raw), dup(segs_aec)
+    us = {}
+    if acts.get("us_start"):
+        a, b = acts["us_start"] - rj["started"], acts["us_end"] - rj["started"]
+        us = {"acc_raw": round(heard(segs_raw, US_LINE, a - 1, b + 3), 2), "acc_aec": round(heard(segs_aec, US_LINE, a - 1, b + 3), 2),
+              "level_db": round(db(ctr.rms(done, a + 0.3, b - 0.2), ctr.rms(raw, a + 0.3, b - 0.2)), 1)}
+    info["aec"] = {"them_rms_raw": round(r_raw, 5), "them_rms_aec": round(r_aec, 5), "them_rms_sys": round(r_sys, 4),
+                   "attenuation_db": round(att, 1), "attenuation_after_first_line_db": round(att_later, 1),
+                   "dup_lines_raw": len(d_raw), "dup_lines_aec": len(d_aec), "dup_aec": d_aec, "us": us,
+                   "delay_ms": st.get("delay_ms"), "them_lines": len(wins)}
+    # what the push-to-ask forwarder sends the call (the raw mic, before the call app's own echo cancellation)
+    rms = json.load(open(os.path.join(OUT, "us-sent-rms.json"))) if os.path.exists(os.path.join(OUT, "us-sent-rms.json")) else []
+    if rms and acts.get("us_start"):
+        ws = [(T0 + seg["start"] + 0.4, T0 + seg["end"] - 0.2) for seg in tl]
+        them_b = [r[1] for r in rms if any(a <= r[0] <= b for a, b in ws)]
+        us_b = [r[1] for r in rms if acts["us_start"] + 0.3 <= r[0] <= acts["us_end"] - 0.2]
+        mean = lambda xs: math.sqrt(sum(x * x for x in xs) / len(xs)) if xs else 0  # noqa: E731
+        info["aec"]["forwarder_them_rms"], info["aec"]["forwarder_us_rms"] = round(mean(them_b), 5), round(mean(us_b), 5)
+    check("aec: Them speech left in the mic track >= 10 dB below the raw mic", att >= 10,
+          f"raw {r_raw:.4f} -> {r_aec:.4f} RMS over {len(wins)} lines: {att:.1f} dB ({att_later:.1f} dB after the first line); Them track {r_sys:.3f}")
+    check("aec: whisper transcribes at most 2 Them lines from the mic track (and fewer than from the raw mic)",
+          len(d_aec) <= 2 and len(d_aec) < max(1, len(d_raw)), f"raw mic {len(d_raw)}/{len(wins)}, echo-cancelled {len(d_aec)} {d_aec}")
+    check("aec: our own line survives (word accuracy >= 0.8)", us.get("acc_aec", 0) >= 0.8,
+          f"echo-cancelled {us.get('acc_aec')} (raw {us.get('acc_raw')}), level {us.get('level_db')} dB vs raw")
+    check("aec: our own line's level kept (within 3 dB of the raw mic)", us.get("level_db", -99) >= -3, f"{us.get('level_db')} dB")
 
 
 def assess(sid):
@@ -638,6 +760,10 @@ def assess(sid):
             check("ptt: the real mic heard the phrase during the hold", r > 3e-3, f"mic track RMS {r:.2e}")
     else:
         check("ptt: US-sent RMS timeline recorded", False, f"{len(rms)} blocks")
+    try:
+        aec_checks(cdir, info, tl)
+    except Exception as e:
+        check("aec checks ran", False, repr(e))
     po = json.load(open(os.path.join(OUT, "personal_off.json"))) if os.path.exists(os.path.join(OUT, "personal_off.json")) else {}
     check("personal call with assist off: no engine, nothing sent to OpenAI or Claude live",
           po.get("sid") and po.get("status", "").startswith("assist off") and not po.get("procs") and not po.get("llm_events"),
@@ -702,6 +828,16 @@ def write_results_md(path, runs, fixes, notes=()):
                 ", ".join(f"{k} {v}" for k, v in (info.get("lat") or {}).items()), ""]
         if info.get("rms"):
             out += ["US-sent audio RMS: " + ", ".join(f"{k} {v:.2e}" for k, v in info["rms"].items()), ""]
+        if info.get("aec"):
+            a = info["aec"]
+            out += [f"Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech in the mic RMS "
+                    f"{a['them_rms_raw']} -> {a['them_rms_aec']} ({a['attenuation_db']} dB; "
+                    f"{a['attenuation_after_first_line_db']} dB after the first line); Them lines whisper transcribed from "
+                    f"the mic {a['dup_lines_raw']}/{a['them_lines']} -> {a['dup_lines_aec']}/{a['them_lines']}; our line word "
+                    f"accuracy {a['us'].get('acc_raw')} -> {a['us'].get('acc_aec')}, level {a['us'].get('level_db')} dB; "
+                    f"echo delay {a.get('delay_ms')} ms"
+                    + (f"; push-to-ask forwarder (raw mic) sent Them bleed {a['forwarder_them_rms']} vs our line "
+                       f"{a['forwarder_us_rms']} RMS" if "forwarder_them_rms" in a else ""), ""]
         out += ["| check | result | detail |", "|---|---|---|"]
         out += [f"| {r['name']} | {r['status']} | {r['detail'][:140].replace('|', '/')} |" for r in res]
         out.append("")

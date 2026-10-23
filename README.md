@@ -238,6 +238,7 @@ Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_
 | `auto_stop` | `true` | Stop when the call app releases the mic (after 1 s) |
 | `resume_window_min` | `15` | Minutes in which a new call resumes the last recording |
 | `summary` | `true` | Write a summary after transcription |
+| `mic_echo_cancel` | `true` | Cancel the speakers' echo of the other side from your recorded mic track (menu: Cancel Speaker Echo in My Track; see [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md#echo-cancellation)) |
 | `summary_model` | `sonnet` | Claude model for the summary |
 | `assist_default` | `true` | Turn Live Assist on for each recording |
 | `assist_format` | `sentences` | Answer format: `sentences` or `bullets` (menu: Bullet-Point Answers) |
@@ -268,7 +269,8 @@ edit `native/callrec.m` itself (`native/build.sh`).
 - `~/.config/call-recorder/config.json`: `audio_dir`, `model`, `language`, `detect` (offer to record),
   `auto_record`, `auto_stop`, `resume_window_min`, `summary`, `summary_model`, `name` (your speaker label),
   `projects`, `google_credentials`. Most are toggled from the menu's Settings.
-- `~/call-recorder/<id>/`: one folder per call: `mic.wav`/`sys.wav` (compressed to `.m4a` after transcription;
+- `~/call-recorder/<id>/`: one folder per call: `mic.wav`/`sys.wav` (`mic.wav` is echo-cancelled against `sys.wav`
+  unless `mic_echo_cancel` is off; compressed to `.m4a` after transcription;
   resumed segments are `mic.2.wav`, ...), Whisper JSON, `mute.json`, `participants.json`, `notes.jsonl`,
   `summary.md`, `transcript.md`, `meta.json`, `watch.log`. `~/call-recorder/index.html` is the call library.
 - Models: `~/.cache/call-recorder/models`.

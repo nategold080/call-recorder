@@ -331,3 +331,45 @@ becomes a question to the assistant.
 - **Mute markers.** Meet's mic button reads "Turn off microphone" while live and "Turn on microphone" while muted
   (`mute_from_label` in native/callrec.m; tests/test_mute_ax.py replays a fake AX sequence). In call
   synthetic example
+
+## Echo cancellation
+
+On laptop speakers the other side's voice comes out of the speakers and back into the raw mic, so without this it
+lands in our track and the transcript a second time. The recorder cancels it from the recorded mic track (`mic.wav`,
+which live assist also reads); the call itself and the "Them" track are untouched.
+- **How.** `native/mic_aec.{h,c}` runs SpeexDSP's MDF echo canceller (vendored, BSD, `native/speexdsp/`) on 10 ms
+  frames with a 256 ms tail, plus its residual-echo suppressor (noise suppression capped at 3 dB, no AGC). The
+  far-end reference is the system-audio tap, which is exactly what the speakers play. Both streams are placed on the
+  tracks' clock by their capture timestamps; the echo delay is then measured by GCC-PHAT (2 s windows, once a second
+  while the far end plays) and the reference is aligned so the direct path sits 30 ms into the filter. The measured
+  delay is remembered per output device (`~/.cache/call-recorder/echo-delay.json`), so the next call starts aligned.
+  On this MacBook Pro's speakers the echo delay is about 14 ms.
+- **Own processes left out of the tap.** A global tap hears every process's output on every device, including the
+  menu-bar app's push-to-ask forwarder, which plays the raw mic into the Call Recorder Mic plug-in. So the tap now
+  excludes our own bundle's processes; before this, our own voice was in the "Them" track and would have been in the
+  echo reference (the canceller then removed our own speech). `recorder.json` `tap_excluded` counts them.
+- **Why not Apple's voice processing (VPIO).** Tried first, as a standalone AUVoiceProcessingIO capture with speech
+  played by another process: it cancelled only about 4 dB in the first runs (its echo reference is its own output,
+  not other apps' audio; later runs varied), and while it ran, ffmpeg recording the same mic at the same time got near
+  silence (the mic muted for other clients or the speech ducked; the test could not tell which). Either would hurt
+  the push-to-ask forwarder or the call, so VPIO is not used.
+- **Setting.** `mic_echo_cancel` (default `true`; menu: Settings > Cancel Speaker Echo in My Track), read when a
+  recording starts. With no system audio (not granted, macOS < 14.2, or the tap failed at start), or if the canceller
+  can't be set up, the raw mic is recorded and `recorder.json` says why: `mic_echo_cancel` is `on`, `off`, or
+  `fallback: raw mic (...)`. `mic_echo_stats` has the frames processed, the attenuation while the far end plays,
+  the measured `delay_ms` and confidence, and how often the alignment moved.
+- **Latency.** A mic frame waits until the reference 30 ms past its echo's source has arrived (at most 250 ms, then it
+  is processed against silence). The 100 ms flush timer writes what became ready, so the mic track reaches disk at
+  most about 100 ms later than the raw mic would; push-to-ask latency in the e2e run stayed within its 2.5 s limit.
+- **Push-to-ask forwarder: raw mic.** The forwarder keeps sending the raw mic: the call app runs its own echo
+  canceller against its own playout, which needs the real echo path to converge (the echo-cancelled signal would
+  give it a residual to chase and double suppression artifacts), the forwarder runs at about 10 ms latency in the
+  menu-bar app while the canceller lives in the recorder process and adds its reference wait, and push-to-ask must
+  work when nothing is recording. The e2e run reports how much Them bleed the forwarder sends (before the call app's
+  own canceller) next to our own line.
+- **Testing aids.** `mic_keep_raw: true` (or `CALLREC_KEEP_RAW_MIC=1` for `callrec start`) also writes the unprocessed
+  mic to `mic-raw.wav` (the self-test uses it for its mic check and prints the echo reduction); `tap_exclude_pids`
+  leaves given processes out of the tap (the e2e speaker that plays "our" voice). `native/tests/aec_sim` re-runs the
+  canceller offline on a recorded `mic-raw.wav` + `sys.wav` pair, and `--selftest` checks it on synthetic echo.
+- synthetic example
+  many Them lines whisper transcribes from it, and our own line's word accuracy and level.
