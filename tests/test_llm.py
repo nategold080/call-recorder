@@ -167,6 +167,78 @@ def test_session_cancel_undrainable_recycles():
         shutil.rmtree(d)
 
 
+NEVER = r'''#!/usr/bin/env python3
+import sys, time
+for line in sys.stdin:
+    time.sleep(60)
+'''
+
+
+def test_stall_does_not_block_next_ask():
+    d = tempfile.mkdtemp()
+    try:
+        s = ClaudeSession(exe=mkfake(d), context="C")
+        t = time.time()
+        try:
+            s.ask("HANG now", timeout=1)
+            raise AssertionError("expected LLMError")
+        except LLMError:
+            pass
+        assert time.time() - t < 2, time.time() - t
+        assert s.ask("fresh", timeout=10) == "reply 2 to fresh"
+        s.close()
+    finally:
+        shutil.rmtree(d)
+
+
+def test_busy_lock_fails_fast():
+    d = tempfile.mkdtemp()
+    try:
+        s = ClaudeSession(exe=mkfake(d), context="C")
+        s.ask("warm", timeout=10)
+        errs = []
+
+        def stuck():
+            try:
+                s.ask("HANG now", timeout=3)
+            except LLMError as e:
+                errs.append(e)
+        th = threading.Thread(target=stuck)
+        th.start()
+        time.sleep(0.3)
+        t = time.time()
+        try:
+            s.ask("second", timeout=0.5)
+            raise AssertionError("expected LLMError")
+        except LLMError as e:
+            assert "busy" in str(e), e
+        assert time.time() - t < 1, time.time() - t
+        th.join(6)
+        assert errs
+        s.close()
+    finally:
+        shutil.rmtree(d)
+
+
+def test_warmup_never_finishes():
+    d = tempfile.mkdtemp()
+    try:
+        exe = os.path.join(d, "claude")
+        open(exe, "w").write(NEVER)
+        os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+        s = ClaudeSession(exe=exe, context="C")
+        t = time.time()
+        try:
+            s.ask("x", timeout=1)
+            raise AssertionError("expected LLMError")
+        except LLMError:
+            pass
+        assert time.time() - t < 1.5, time.time() - t
+        s.close()
+    finally:
+        shutil.rmtree(d)
+
+
 def test_session_missing_exe():
     try:
         ClaudeSession(exe="/nonexistent/claude").ask("x", timeout=2)

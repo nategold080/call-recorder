@@ -10,6 +10,7 @@ BIND_WAIT = 6.0          # ... and waits at most this long (real seconds) for it
 BROWSE = 10.0            # a card does not steal the view this long after left/right
 HISTORY_S = 180.0        # transcript fed to the answer prompt
 RECENT_Q_S = 45.0        # DOWN answers the latest sys question no older than this, else the last sys utterance
+FILLER_AFTER_FINAL = 0.8  # a bound ↓: the filler shows no sooner than this after the final question arrives
 FILLER_HOLD = 0.6        # an answer's first text waits until the filler has been visible this long
 TITLE_MAX = 160
 SPEC_MIN_WORDS = 5       # a partial without "?" must have this many words and be stable to start an answer
@@ -170,6 +171,9 @@ FIGURE = re.compile(r"(?:[$€£]\s?" + _NUM + r"(?:\s?(?:k|m|mm|bn|million|bill
                     r"|\b" + _NUM + r"(?:\s?(?:-|to|or)\s?" + _NUM + r")?\s?" + _UNIT + r"\b(?!\w)"
                     r"|\b" + _NUM + r"\s?%)", re.I)
 PRICE_Q = re.compile(r"\b(?:cost|price|pricing|priced|charge|fee|fees|budget|how much|rate|quote|expensive|cheap)\b", re.I)
+TOPICS = (PRICE_Q,
+          re.compile(r"\b(?:how long|timeline|time ?frame|when (?:can|could|would|will)|implementation|implement|roll ?out|"
+                     r"onboard(?:ing)?|kick ?off|go live|launch|deadline)\b", re.I))
 SAFE_PRICE = "synthetic test line"
 SAFE_FIGURE = "That depends on your setup, so we'd scope it with you first and then give you a firm answer."
 
@@ -234,6 +238,8 @@ class Job:
         self.gen, self.trigger, self.t_trigger, self.resolve = gen, trigger, t_trigger, resolve
         self.utterance, self.filler_at = utterance, filler_at
         self.q, self.kid, self.hint, self.filler_text = "", None, "", None
+        self.bound = False                  # a ↓ bound to the utterance in progress
+        self.waiting = False                # bound to a question still being spoken: nothing shows until its final
         self.held = None
         self.hidden, self.pending = False, None
         self.cancel = threading.Event()
@@ -413,14 +419,15 @@ class Engine:
         return True
 
     # ------------------------------------------------------------ acknowledgement
-    def _ack(self, title):
+    def _ack(self, title, state=None):
         """Show at once that a question was heard: the panel puts `title` in the question band and pulsing dots in
-        the answer area until the next card replaces it (or ack_clear). Never while you browse history."""
+        the answer area until the next card replaces it (or ack_clear). Never while you browse history. `state`
+        "waiting_question": a ↓ bound to a question still being spoken; the title stays empty until the final."""
         if self._browsing():
             return None
         self.ack_n += 1
         self.ack = (f"k_{self.ack_n}", self.clock() + ACK_TIMEOUT, self._title(title))
-        self._emit({"type": "ack", "id": self.ack[0], "title": self.ack[2]})
+        self._emit(dict({"type": "ack", "id": self.ack[0], "title": self.ack[2]}, **({"state": state} if state else {})))
         return self.ack[0]
 
     def _ack_clear(self, kid=None):
@@ -674,10 +681,11 @@ class Engine:
                 if self.sys_open and self.last_partial_t is not None and now - self.last_partial_t <= BIND_STALE:
                     # Them is still speaking (speech started or a partial came, no final yet): bind to that utterance
                     # and answer its full final text. A final already in is simply the latest utterance (no wait).
+                    # Nothing about the half-said question shows (no partial title, no filler) until the final.
                     seq0, hint = self.sys_seq, self.last_partial
                     self._ask(lambda: self._await_final(seq0), "down")
-                    self.job.hint = hint
-                    self.job.kid = self._ack(hint or "…")
+                    self.job.hint, self.job.waiting, self.job.bound = hint, True, True
+                    self.job.kid = self._ack("", state="waiting_question")
                 else:
                     q = self._gather()
                     self._ask(lambda: q, "down", utterance=q)
@@ -769,7 +777,10 @@ class Engine:
             self._write_ptt(a, b)
             if b - a < 0.3:
                 return ""
-            return (self.stt.decode_span("mic", a, b) or "").strip()
+            d0 = time.time()
+            text = (self.stt.decode_span("mic", a, b) or "").strip()
+            self._event("ptt_decode", ms=round((time.time() - d0) * 1000), span=round(b - a, 2), chars=len(text))
+            return text
         self._ask(resolve, "ptt", t_trigger=t1)
 
     def _write_ptt(self, a, b):
@@ -833,6 +844,9 @@ class Engine:
         if not q and job.trigger == "ptt":
             return
         with self.lock:
+            job.waiting = False
+            if job.filler_at is not None and job.bound:
+                job.filler_at = max(job.filler_at, self.clock() + FILLER_AFTER_FINAL)
             if job.utterance is None:
                 job.utterance = q
             e = job.entry
@@ -987,10 +1001,30 @@ class Engine:
         else:
             self._update_shown(e)
 
-    def known_text(self):
-        """What answers may take figures from: the session context, prep cards and terms, and everything said."""
-        parts = [getattr(self, "context", "") or ""]
-        parts += [f"{c.get('q', '')} {c.get('a', '')}" for c in self.cards.values()]
+    def card_relevant(self, card, question, utterance=""):
+        """A prep card's figures may back an answer only when that card is the one matched for this utterance (it was
+        shown for it), or the question is on the card's topic (word overlap, or the same topic family)."""
+        cid = card.get("id")
+        if any(e.get("kind") == "CARD" and e.get("id") == cid and utterance and e.get("utterance") == utterance
+               for e in self.hist):
+            return True
+        from . import route
+        for text in (question, utterance):
+            if text and route.lexical_match([card], text, threshold=0.5, min_words=1):
+                return True
+            if text and any(t.search(text) and t.search(card.get("q") or "") for t in TOPICS):
+                return True
+        return False
+
+    def known_text(self, question="", utterance=""):
+        """What an answer may take figures from: the session context minus prep-card answers, the terms, everything
+        said on the call, and the answers of the prep cards relevant to this question (card_relevant)."""
+        ctx = getattr(self, "context", "") or ""
+        for c in self.cards.values():
+            if c.get("a"):
+                ctx = ctx.replace(c["a"], "")
+        parts = [ctx]
+        parts += [f"{c.get('q', '')} {c.get('a', '')}" for c in self.cards.values() if self.card_relevant(c, question, utterance)]
         parts += [f"{t.get('q', '')} {t.get('a', '')}" for t in self.terms.values()]
         parts += [x for _, _, x in self.lines]
         return "\n".join(parts)
@@ -999,7 +1033,8 @@ class Engine:
         """guard_figures on (source, body); logs what was cut once, on the final text."""
         if not r:
             return r
-        body, bad = guard_figures(r[1], self.known_text(), job.q or job.utterance or "", final=final)
+        q = job.q or job.utterance or ""
+        body, bad = guard_figures(r[1], self.known_text(q, job.utterance or ""), q, final=final)
         if bad and final:
             self._event("figures_cut", figures=bad, trigger=job.trigger, utterance=job.utterance or "")
         return (r[0], body) if body.strip() else None
@@ -1027,7 +1062,8 @@ class Engine:
         with self.lock:
             now = self.clock()
             job = self.job
-            if job and job.filler_at is not None and now >= job.filler_at and job.entry is None and not job.cancel.is_set():
+            if (job and job.filler_at is not None and now >= job.filler_at and job.entry is None and not job.cancel.is_set()
+                    and not job.waiting):
                 f = job.filler_text or (self.fillers.pick(job.utterance or None) if self.fillers else "One moment...")
                 e = self._new_entry("FILLER", f"f_{job.gen}", "", self._title(job.utterance or job.hint), f, "filler",
                                     job.t_trigger, job.utterance or "")
@@ -1292,6 +1328,45 @@ def run(sid, llm=None, router=None):
             pass
 
 
+def engine_lock(path=None):
+    """One engine at a time (they share the panel socket): an exclusive flock held for the life of the process.
+    Returns the open lock file (keep it referenced) or None when another engine holds it."""
+    path = path or os.path.join(os.path.dirname(sock_path()), "assist.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    f.seek(0); f.truncate(); f.write(str(os.getpid())); f.flush()
+    _LOCKS.append(f)
+    return f
+
+
+_LOCKS = []
+
+
+def matched(m):
+    """A call matched to a project integration (live assist by default applies only to these)."""
+    from .. import core
+    m = m or {}
+    return bool(m.get("integration") and m.get("key") and m["key"] not in core.PERSONAL)
+
+
+def wait_identified(sid, timeout=20.0, sleep=time.sleep, now=time.time):
+    """meta.json once cli.start has identified the call (it writes `candidates`, or a target was given), the
+    recording stopped, or `timeout` passed."""
+    from .. import core
+    end = now() + timeout
+    while True:
+        m = core.meta(sid) or {}
+        r = core.state().get("recording") or {}
+        if "candidates" in m or m.get("integration") or m.get("key") or r.get("id") != sid or now() >= end:
+            return m
+        sleep(0.25)
+
+
 def running():
     from .. import core
     a = core.state().get("assist")
@@ -1305,7 +1380,25 @@ def main(argv):
     if cmd == "run":
         if not a:
             sys.exit("usage: callrec assist run <sid>")
+        lk = engine_lock()
+        if lk is None:
+            print(f"assist already running ({(running() or {}).get('sid', 'another engine')}); not starting a second one",
+                  file=sys.stderr)
+            return 1
         return run(a[0])
+    if cmd == "auto":   # the default-on path (cli.start): only for a call matched to a project integration
+        if not a:
+            sys.exit("usage: callrec assist auto <sid>")
+        sid = a[0]
+        m = wait_identified(sid)
+        if not matched(m):
+            print(f"assist stays off for {sid}: personal or unmatched call (turn it on from the menu or `callrec assist on`)")
+            return 0
+        lk = engine_lock()
+        if lk is None:
+            print("assist already running; not starting a second one", file=sys.stderr)
+            return 1
+        return run(sid)
     if cmd == "on":
         sid = a[0] if a else (core.recording() or {}).get("id") or sys.exit("callrec assist on: not recording")
         if running():
@@ -1327,4 +1420,4 @@ def main(argv):
         r = running()
         print(json.dumps(r) if r else "assist off")
         return 0
-    sys.exit("usage: callrec assist run <sid> | on [sid] | off | status")
+    sys.exit("usage: callrec assist run <sid> | auto <sid> | on [sid] | off | status")

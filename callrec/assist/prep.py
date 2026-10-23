@@ -151,7 +151,8 @@ def scopes_for_call(sid):
     out = [f"call:{sid}"] if sid else []
     if integ and key and key not in core.PERSONAL:
         out.append(f"company:{integ}:{key}")
-    out.append("project:" + (integ or default_project()))
+    # Only the matched project's cards: a personal or not-yet-matched call never loads another project's prep.
+    out.append("project:" + (integ if integ and key not in core.PERSONAL else "personal"))
     return out
 
 

@@ -23,7 +23,7 @@ LINES = [
     dict(key="long", text="When we think about rolling this out across our three regional offices, each with its own "
          "accounting system and its own approval workflow, how long would a typical implementation take from "
          "kickoff to having everyone trained?", gap=12, exp="down", press=0.45, act="history"),
-    dict(key="quiet", text="Take your time, I'm just pulling up my notes.", gap=16, exp="none", act="ptt"),
+    dict(key="quiet", text="Take your time, I'm just pulling up my notes.", gap=19, exp="none", act="ptt"),
     dict(key="bye", text="Okay, that all sounds good. Thanks, talk soon.", gap=8, exp="none"),
 ]
 

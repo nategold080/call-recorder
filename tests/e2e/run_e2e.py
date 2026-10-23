@@ -254,6 +254,11 @@ def run_call():
         sid = m.group(1) if m else json.loads(open(os.path.expanduser("~/call-recorder/state.json")).read())["recording"]["id"]
         info["sid"] = sid
         cdir = os.path.join(os.path.expanduser("~/call-recorder"), sid)
+        # a personal call starts with assist off (default-on is for matched project calls): turn it on, as Nate would
+        time.sleep(2)
+        info["assist_default_on_personal"] = not callrec("assist", "status").startswith("assist off")
+        if callrec("assist", "status").startswith("assist off"):
+            log(callrec("assist", "on", sid))
         # wait for the engine (socket up, panel armed) and give its sessions time to warm
         t_end = time.time() + 60
         while time.time() < t_end:
@@ -302,6 +307,7 @@ def run_call():
                     acts["fmt1"] = key("tap", "f"); time.sleep(1.5)
                     acts["fmt2"] = key("tap", "f")
                 elif act == "ptt":
+                    wait_until(at(seg["end"] + 5.0))   # a clear pause first, so whisper keeps the line apart
                     acts["ptt_down"] = key("down", "space")
                     time.sleep(0.5)
                     acts["say_start"] = time.time()
@@ -458,6 +464,15 @@ def assess(sid):
                     lat[k + "_after_end"] = round(after_end, 2)
                     check(f"{k}: answer first text <= 2.5 s after the question ended", after_end <= 2.5, f"{after_end:.2f} s")
     lat_all = [(c.get("kind"), c.get("trigger"), c.get("lat_first")) for c in cards]
+    # ↓ mid-sentence: nothing about the half-said question shows until its final (an empty waiting ack is fine)
+    if acts.get("down_press") and T0:
+        seg = tl[[x["key"] for x in tl].index("long")]
+        final_by = T0 + seg["end"] + 0.4
+        before = [p for p in panel if p.get("ev") == "render" and acts["down_press"] <= p.get("t", 0) < final_by]
+        pre_id = next((p.get("id") for p in reversed(panel) if p.get("ev") == "render" and p.get("t", 0) < acts["down_press"]), None)
+        bad = [p for p in before if (p.get("ack") and p.get("title")) or (not p.get("ack") and p.get("id") and p.get("id") != pre_id)]
+        check("long: no partial card, title or answer before the question's final", not bad,
+              "; ".join(f"{p.get('kind') or 'ack'}:{p.get('title', '')[:40]}" for p in bad[:4]))
     # no invented figures: every price/amount/percentage/duration in a generated answer is in the prep or the call
     from callrec.assist.engine import ungrounded_figures
     known = "\n".join(f"{q} {a}" for q, a in PREP_CARDS + PREP_TERMS) + "\n" + "\n".join(ln["text"] for ln in LINES) + \
@@ -510,13 +525,15 @@ def assess(sid):
     ok = check("ptt: answered", bool(pc), "")
     if ok:
         t = pc[0].get("text", "")
+        lat["ptt"] = pc[0].get("lat_first")
+        check("ptt: answer first text <= 2.5 s after release", (lat["ptt"] or 99) <= 2.5, f"{lat['ptt']} s")
         check("ptt: answer heard the question", sim(pc[0].get("title"), PTT_PHRASE) >= 0.6, pc[0].get("title"))
         check("ptt: answer is one sayable line", 3 <= len(words(t)) <= 60 and not re.search(r"(^|\n)\s*([-•*]|\d+\.)\s", t)
               and "**" not in t and "Personal question" not in t, t[:160])
     tr = open(os.path.join(cdir, "transcript.md")).read() if os.path.exists(os.path.join(cdir, "transcript.md")) else ""
     check("ptt: transcript marks it 'to assistant'", "(to assistant)" in tr, "")
     sys_echo = by.get("ptt_phrase", [])
-    sys_echo = [c for c in sys_echo if c.get("trigger") != "ptt"]
+    sys_echo = [c for c in sys_echo if c.get("trigger") not in ("ptt", "filler")]
     check("ptt: the spoken question did not also fire from the call side", not sys_echo,
           "; ".join(f"{c['kind']}/{c.get('trigger')}" for c in sys_echo), warn=True)
     rms = json.load(open(os.path.join(OUT, "us-sent-rms.json"))) if os.path.exists(os.path.join(OUT, "us-sent-rms.json")) else []
@@ -546,6 +563,8 @@ def assess(sid):
             check("ptt: the real mic heard the phrase during the hold", r > 3e-3, f"mic track RMS {r:.2e}")
     else:
         check("ptt: US-sent RMS timeline recorded", False, f"{len(rms)} blocks")
+    check("personal call: live assist did not start by itself", info.get("assist_default_on_personal") is False,
+          f"on by itself: {info.get('assist_default_on_personal')}")
     # auto-stop
     meta = json.load(open(os.path.join(cdir, "meta.json")))
     dt = (meta.get("stopped") or 0) - (info.get("us_close") or 0)

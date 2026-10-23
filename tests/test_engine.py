@@ -783,11 +783,16 @@ def test_033329_down_mid_sentence_binds_to_full_question():
     eng.stt.p = "How about?"
     clk.adv(0.5)
     eng.on_cmd({"cmd": "down"})
-    assert out[-1]["type"] == "ack" and out[-1]["title"] == "How about?"   # dots at once
+    # dots at once, but no half-said question in the band
+    assert out[-1]["type"] == "ack" and out[-1]["title"] == "" and out[-1]["state"] == "waiting_question"
     time.sleep(0.1)
     assert not llm.prompts                                                  # waiting for the final text
+    n0 = len(out)
+    clk.adv(2); eng.tick()                                                  # past the filler delay: still nothing
+    partial(eng, clk, "synthetic test line")
+    clk.adv(0.5); eng.tick()
+    assert not [m for m in out[n0:] if m["type"] in ("card", "ack")], out[n0:]   # no partial card, title or filler
     full = "synthetic test line"
-    clk.adv(2)
     utt(eng, clk, full)
     eng.join(); clk.adv(1); eng.tick()
     assert llm.prompts and llm.prompts[-1].endswith("Question to answer: " + full)
@@ -886,6 +891,43 @@ def test_answer_never_states_an_invented_price():
     eng3.on_cmd({"cmd": "down"})
     assert eng3.join()
     assert cards(out3)[-1]["text"] == "With 40 users, we'd start small."
+
+
+def test_figure_from_a_card_only_on_its_topic():
+    reply = "[docs] Pilots are $2,000 a month."
+    # pricing question: the pricing card's figure may be used
+    eng, clk, out = mk(llm=FakeLLM(reply))
+    eng.cards = {"c_p": {"id": "c_p", "kind": "card", "q": "How much does it cost?", "a": "Pilots are $2,000 a month."}}
+    eng.context = "Prepared cards:\nQ: How much does it cost?\nA: Pilots are $2,000 a month."
+    utt(eng, clk, "How should I explain our pricing?")
+    eng.on_cmd({"cmd": "down"}); assert eng.join()
+    assert cards(out)[-1]["text"] == "Pilots are $2,000 a month."
+    # an unrelated question: the same figure is not grounded by the card
+    eng2, clk2, out2 = mk(llm=FakeLLM("[general] Most teams spend $2,000 a month on tooling. Start small."))
+    eng2.cards = dict(eng.cards)
+    eng2.context = eng.context
+    utt(eng2, clk2, "synthetic test line")
+    eng2.on_cmd({"cmd": "down"}); assert eng2.join()
+    assert cards(out2)[-1]["text"] == "Start small."
+
+
+def test_one_engine_per_machine_lock():
+    import tempfile
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "assist.lock")
+    a = E.engine_lock(path)
+    assert a is not None and E.engine_lock(path) is None        # a second engine is refused
+    E._LOCKS.remove(a); a.close()
+    b = E.engine_lock(path)
+    assert b is not None                                         # free again once the first one exits
+    E._LOCKS.remove(b); b.close()
+
+
+def test_assist_default_only_for_matched_calls():
+    assert E.matched({"integration": "fractional-ops", "key": "acme.com"})
+    assert not E.matched({"integration": None, "key": "personal"})
+    assert not E.matched({"candidates": []})
+    assert not E.matched({"integration": "fractional-ops", "key": "personal"})
 
 
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_engine.py

@@ -171,7 +171,14 @@ class ClaudeSession:
                 or p.tokens >= self.max_tokens * 0.8)
 
     def ask(self, prompt, on_delta=None, cancel=None, timeout=60.0):
-        with self._lock:
+        deadline = time.time() + timeout
+
+        def left():
+            return max(0.0, deadline - time.time())
+
+        if not self._lock.acquire(timeout=left()):
+            raise LLMError("claude busy")
+        try:
             if self._closed:
                 raise LLMError("session closed")
             p = self._cur.proc if self._cur.ev.is_set() else None
@@ -179,25 +186,28 @@ class ClaudeSession:
                     or (p and not p.alive())):
                 self._swap()
             try:
-                p = self._cur.get(self.start_timeout)
+                p = self._cur.get(left())
             except LLMError:
-                self._swap()  # one retry with a fresh process
-                p = self._cur.get(self.start_timeout)
+                failed_fast = self._cur.ev.is_set()
+                self._swap()  # fresh process in the background for a later ask
+                if not failed_fast or left() <= 0:
+                    raise
+                p = self._cur.get(left())  # one retry within the remaining budget
             try:
-                text, clean, cancelled = p.run_turn(prompt, on_delta, cancel, timeout)
+                text, clean, cancelled = p.run_turn(prompt, on_delta, cancel, left())
             except LLMError:
-                self._bad = True
+                self._swap()
                 raise
             self._turns += 1
-            if not clean:  # could not drain (cancel) or timed out: this process is unusable, replace it
-                self._bad = True
-                if self._next is None:
-                    self._next = _Slot(self)
+            if not clean:  # could not drain (cancel) or timed out: this process is unusable, replace it now
+                self._swap()
                 if not cancelled:
                     raise LLMError("claude timed out")
             elif self._next is None and self._near_limit(p):
                 self._next = _Slot(self)
             return text
+        finally:
+            self._lock.release()
 
     def close(self):
         self._closed = True
