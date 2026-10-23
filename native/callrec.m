@@ -796,6 +796,42 @@ PANEL_COLOR(hud_bg, rgba(0x2A2B30, 0.92), rgba(0xE4E5E8, 0.94))
 }
 @end
 
+// Thinking: three dots pulsing in turn while an answer is on its way. A 20 fps NSTimer that runs only while shown;
+// drawn in drawRect (no sublayers) so it also renders in previews.
+@interface AssistDots : NSView
+@property double phase;
+@end
+@implementation AssistDots {
+  NSTimer *timer;
+  double t0;
+}
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+- (void)setHidden:(BOOL)h {
+  [super setHidden:h];
+  if (h) { [timer invalidate]; timer = nil; return; }
+  if (timer) return;
+  t0 = host_now();
+  __weak AssistDots *w = self;
+  timer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
+    AssistDots *s = w;
+    if (!s) { [t invalidate]; return; }
+    s.phase = (host_now() - s->t0) * 2 * M_PI / 1.2;  // one wave across the dots every 1.2 s
+    s.needsDisplay = YES;
+  }];
+  [NSRunLoop.currentRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+- (void)drawRect:(NSRect)dirty {
+  const CGFloat d = 8, gap = 8;
+  NSRect b = self.bounds;
+  CGFloat x = floor(NSMidX(b) - (3 * d + 2 * gap) / 2), y = floor(NSMidY(b) - d / 2);
+  for (int i = 0; i < 3; i++) {
+    double a = 0.25 + 0.75 * MAX(0, sin(_phase - i * 0.9));
+    [[answer_color() colorWithAlphaComponent:a * 0.6] set];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x + i * (d + gap), y, d, d)] fill];
+  }
+}
+@end
+
 static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
   NSTextField *t = [NSTextField labelWithString:@""];
   t.font = [NSFont systemFontOfSize:size weight:w];
@@ -803,6 +839,7 @@ static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
   return t;
 }
 
+#define COMPACT_SIZE NSMakeSize(380, 96)  // the base before you ever resize the panel: one short card
 static NSString *const PTT_OFF = @"Push-to-ask is off. Select Call Recorder Mic in Meet.";
 static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Settings › Privacy & Security)";
 
@@ -833,7 +870,10 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   NSScrollView *scroll;
   NSTextView *answer;
   CGFloat bulletW;  // bullets: natural width of the longest line (0: not bullets), the block is centered on it
-  NSSize userSize;  // the size you dragged it to: its width is kept, its height is the most the panel grows to
+  NSDictionary *ack;    // {"type":"ack","id","title"}: a question being answered; shown over the card until one arrives
+  NSUInteger ackToken;  // bumps per ack: the 10 s backup clear only drops the ack it was set for
+  AssistDots *dots;
+  NSSize baseSize;  // the size you last dragged it to (else compact): the width is kept, the height is the floor
   BOOL fitting;     // a programmatic resize is in flight (its resize notifications must not re-fit)
   CGFloat fitH;     // the height last fitted to (0: none yet)
   NSString *fitId;  // the card that height was fitted for: a streaming card only grows, a new one may shrink
@@ -865,7 +905,7 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   _armed = YES;
   gen++;
   sockPath = sock;
-  card = nil; tapWarn = hint = nil;
+  card = nil; ack = nil; tapWarn = hint = nil;
   mode = @"manual"; _format = [cfg[@"assist_format"] isEqual:@"bullets"] ? @"bullets" : @"sentences";
   pos = total = 0;
   [self buildPanel];
@@ -996,7 +1036,21 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     pos = num(m[@"pos"], pos); total = num(m[@"total"], total);
   } else if ([type isEqual:@"card"]) {
     card = m;
+    ack = nil;  // any card replaces the thinking state, in place
     pos = num(m[@"pos"], pos); total = num(m[@"total"], total);
+  } else if ([type isEqual:@"ack"]) {
+    ack = m;
+    NSUInteger t = ++ackToken;
+    // The engine clears it after 10 s; this is the backup if that never arrives.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      if (t == self->ackToken && self->ack) { self->ack = nil; [self render]; }
+    });
+    if (_armed && !panel.visible) [panel orderFrontRegardless];
+  } else if ([type isEqual:@"ack_clear"]) {
+    if (!ack) return;
+    NSString *aid = S(ack[@"id"]), *cid = S(m[@"id"]);
+    if (aid && cid && ![aid isEqual:cid]) return;  // a stale clear for an ack already replaced
+    ack = nil;  // back to the previous card, or the idle line if there was none
   } else if ([type isEqual:@"warn"]) {
     if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:3];  // passing, never a standing strip
   } else if ([type isEqual:@"bye"]) {
@@ -1208,46 +1262,54 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   hud.layer.masksToBounds = YES;
   hud.lineBreakMode = NSLineBreakByTruncatingTail;
   hud.hidden = YES;
-  for (NSView *x in @[question, autoDot, scroll, strip, ask, hud]) [bg addSubview:x];
+  dots = [[AssistDots alloc] initWithFrame:NSZeroRect];
+  dots.hidden = YES;
+  for (NSView *x in @[question, autoDot, scroll, dots, strip, ask, hud]) [bg addSubview:x];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(layout) name:NSWindowDidResizeNotification object:panel];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(panelResignedKey) name:NSWindowDidResignKeyNotification object:panel];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(userResized) name:NSWindowDidEndLiveResizeNotification object:panel];
-  // First run: top right, under the menu bar. Then wherever you left it (the autosaved frame), as wide as you made it,
-  // and only as tall as the card needs, up to the height you gave it (saved separately: the autosaved height is the
-  // fitted one). The width from before auto-height counts as yours.
+  // First run: top right, under the menu bar, at the compact size. Then wherever you left it (the autosaved frame
+  // keeps the position), at your base size: the one you last dragged it to (LiveAssistPanelBase; the older
+  // LiveAssistPanelSize was also only ever written by your drags, so it carries over). Auto-growth is never saved as yours.
   NSRect s = NSScreen.mainScreen.visibleFrame;
   BOOL restored = [panel setFrameUsingName:@"LiveAssistPanel"];
   if (!restored) [panel setFrameTopLeftPoint:NSMakePoint(NSMaxX(s) - 380 - 16, NSMaxY(s) - 8)];
-  NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"LiveAssistPanelSize"];
-  userSize = saved ? NSSizeFromString(saved) : NSMakeSize(restored ? NSWidth(panel.frame) : 380, 300);
-  userSize.width = MAX(300, userSize.width);
-  userSize.height = MAX(120, userSize.height);
+  NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+  NSString *saved = [ud stringForKey:@"LiveAssistPanelBase"] ?: [ud stringForKey:@"LiveAssistPanelSize"];
+  baseSize = saved ? NSSizeFromString(saved) : COMPACT_SIZE;
+  baseSize.width = MAX(panel.minSize.width, baseSize.width);
+  baseSize.height = MAX(panel.minSize.height, baseSize.height);
+  NSRect f = panel.frame;
+  [panel setFrame:NSMakeRect(NSMinX(f), NSMaxY(f) - baseSize.height, baseSize.width, baseSize.height) display:NO];
   [panel setFrameAutosaveName:@"LiveAssistPanel"];
 }
 
-// You dragged an edge: that size is yours (the width stays, the height is the new ceiling), then the panel re-fits.
+// You dragged an edge (only a live resize ends here; fitting the card never does): that size is the new base. The
+// width stays, and the height is the floor the panel returns to whenever the card is shorter.
 - (void)userResized {
-  userSize = panel.frame.size;
-  [NSUserDefaults.standardUserDefaults setObject:NSStringFromSize(userSize) forKey:@"LiveAssistPanelSize"];
+  baseSize = panel.frame.size;
+  [NSUserDefaults.standardUserDefaults setObject:NSStringFromSize(baseSize) forKey:@"LiveAssistPanelBase"];
   fitH = 0;
   [self layout];
 }
 
-// Fits the panel's height to what it shows, between a one-line card and your height (then the answer scrolls). The
-// top edge stays put. Growing snaps, so streamed words land below a still question; shrinking eases. A streaming card
-// never shrinks the panel (no bounce as the "…" comes and goes); a new card or a finished one may.
+// Fits the panel's height to what it shows: never below your base height, growing (same width) for a long card up
+// to 70% of the screen's visible height, then the answer scrolls. The top edge stays put. Growing snaps, so streamed
+// words land below a still question; shrinking eases, and stops at the base. A streaming card never shrinks the panel
+// (no bounce as the "…" comes and goes); a new card or a finished one may.
 - (void)fitTo:(CGFloat)need {
   if (fitting || panel.inLiveResize) return;
   NSRect f = panel.frame;
-  NSScreen *sc = panel.screen ?: NSScreen.mainScreen;
-  CGFloat room = NSMaxY(f) - NSMinY(sc.visibleFrame);
-  CGFloat maxH = MAX(72, MIN(userSize.height, room > 120 ? room : userSize.height));
-  CGFloat h = ceil(MIN(maxH, MAX(72, need)));
-  BOOL streaming = [card[@"streaming"] respondsToSelector:@selector(boolValue)] && [card[@"streaming"] boolValue];
-  NSString *cid = S(card[@"id"]) ?: @"";
+  NSRect vis = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
+  CGFloat room = NSMaxY(f) - NSMinY(vis);  // below the top edge, on screen
+  CGFloat maxH = MAX(baseSize.height, MIN(floor(NSHeight(vis) * 0.7), room));
+  CGFloat h = ceil(MIN(maxH, MAX(baseSize.height, need)));
+  NSDictionary *c = ack ? nil : card;
+  BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
+  NSString *cid = ack ? [@"ack:" stringByAppendingString:S(ack[@"id"]) ?: @""] : S(c[@"id"]) ?: @"";
   if (streaming && [cid isEqual:fitId ?: @""] && h < NSHeight(f)) h = NSHeight(f);
   fitId = cid;
-  CGFloat w = userSize.width;
+  CGFloat w = baseSize.width;
   if (fabs(h - NSHeight(f)) < 0.5 && fabs(w - NSWidth(f)) < 0.5) { fitH = h; return; }
   if (fabs(h - fitH) < 0.5 && fabs(w - NSWidth(f)) < 0.5 && h < NSHeight(f)) return;  // that shrink is already easing
   fitH = h;
@@ -1321,6 +1383,11 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [answer sizeToFit];
   [answer.layoutManager ensureLayoutForTextContainer:answer.textContainer];
   CGFloat ah = ceil([answer.layoutManager usedRectForTextContainer:answer.textContainer].size.height) + 2 * answer.textContainerInset.height;
+  if (!dots.hidden) {  // where the answer's first line will land, so the card replaces the dots without a jump
+    const CGFloat dh = 28;
+    dots.frame = NSMakeRect(pad, MAX(y, top - dh), W - 2 * pad, dh);
+    ah = dh;
+  }
   CGFloat need = y + ah + (band ? bandH + 1 + 8 : 10) + 2;
   [panel invalidateShadow];
   [self fitTo:need];
@@ -1354,13 +1421,17 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 
 - (void)render {
   if (!panel) return;
-  NSString *title = S(card[@"title"]), *body = S(card[@"text"]);
-  BOOL term = [S(card[@"kind"]) isEqual:@"TERM"];  // the term itself is the heading, bigger than any question
+  // Thinking: the question on the band (no band at all when it is still empty) and the pulsing dots below it, until
+  // the answer card replaces them in the same spot.
+  NSDictionary *c = ack ? nil : card;
+  NSString *title = ack ? S(ack[@"title"]) : S(c[@"title"]), *body = S(c[@"text"]);
+  BOOL term = [S(c[@"kind"]) isEqual:@"TERM"];  // the term itself is the heading, bigger than any question
   question.hidden = !title.length;
   question.stringValue = title ?: @"";
   question.font = [NSFont systemFontOfSize:term ? 22 : 16 weight:NSFontWeightBold];
   question.maximumNumberOfLines = term ? 2 : 3;
-  autoDot.hidden = ![mode isEqual:@"auto"];
+  autoDot.hidden = ![mode isEqual:@"auto"] || (ack && !title.length);
+  dots.hidden = !ack;
 
   // Bullets: one per line ("a • b" and "- a - b" from the model both arrive inline sometimes).
   BOOL bulleted = body && [body rangeOfString:@"^\\s*(•|- )|\\n\\s*- |\\s•\\s" options:NSRegularExpressionSearch].location != NSNotFound;
@@ -1369,7 +1440,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     body = [body stringByReplacingOccurrencesOfString:@"(^|\\n)\\s*- " withString:@"$1• " options:NSRegularExpressionSearch range:NSMakeRange(0, body.length)];
     body = [body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   }
-  BOOL streaming = [card[@"streaming"] respondsToSelector:@selector(boolValue)] && [card[@"streaming"] boolValue];
+  BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
   // The answer is the thing to read at a glance: bigger than the question, regular weight, near-black in light mode.
   NSFont *af = [NSFont systemFontOfSize:bulleted ? 18 : 19];
   NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
@@ -1384,7 +1455,9 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     if (streaming) bulletW += [@" …" sizeWithAttributes:fa].width;
   }
   NSMutableAttributedString *s = [NSMutableAttributedString new];
-  if (!card) {
+  if (ack) {
+    // empty: the dots show in the answer's place
+  } else if (!card) {
     [s appendAttributedString:[[NSAttributedString alloc] initWithString:
       (conn ? @"Listening. ⌃⌥↓ answers the last question, ⌃⌥↑ turns AUTO on, hold ⌃⌥Space to ask out loud."
             : @"Connecting to live assist…") attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13], NSForegroundColorAttributeName: NSColor.secondaryLabelColor, NSParagraphStyleAttributeName: ps}]];
@@ -1412,7 +1485,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [self layout];
 
   // A new card starts at the top; a streaming one follows its newest words.
-  NSString *cid = S(card[@"id"]) ?: @"";
+  NSString *cid = S(c[@"id"]) ?: @"";
   if (streaming) [answer scrollRangeToVisible:NSMakeRange(answer.string.length, 0)];
   else if (![cid isEqual:cardId ?: @""]) [answer scrollPoint:NSZeroPoint];
   cardId = cid;
