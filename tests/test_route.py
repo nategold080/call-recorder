@@ -45,6 +45,8 @@ def test_spotter_spelled_out_acronym():
     assert s.spot("Our EBITDA is flat") == ["t-e"]
     assert s.spot("a, i think so") == []          # two-letter acronyms are never matched spelled out
     assert s.spot("e-b-i-t-d") == []
+    assert s.spot("REBITDA has been flat this year.") == ["t-e"]   # "Our EBITDA" glued together by live whisper
+    assert s.spot("rai") == []                                     # not for short acronyms
 
 
 def test_spotter_order_and_punct():

@@ -223,6 +223,8 @@ class TermSpotter:
         if len(ws) == 1 and ws[0].isalpha() and ws[0].isupper() and 3 <= len(ws[0]) <= 8:
             # an acronym the transcriber may spell out: "E-B-I-T-D-A", "E.B.I.T.D.A.", "E B I T D A"
             p += "|" + r"[\s.\-]+".join(re.escape(c) for c in ws[0].lower()) + r"\.?"
+            if len(ws[0]) >= 5:  # synthetic example
+                p += "|" + r"[a-z]{1,2}" + re.escape(ws[0].lower()) + "s?"
         return p
 
     def spot(self, text):
