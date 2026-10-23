@@ -181,6 +181,29 @@ def test_auto_hidden_answer_error_is_quiet():
     assert not [m for m in out if m["type"] in ("ack", "card")]
 
 
+def test_auto_skipped_question_never_touches_the_panel():
+    """A personal / non-business question in AUTO: not an ack, a "...", a clear, a card or a filler, even with a card up
+    and a slow gate (the previous card must not flicker)."""
+    class SlowLabels:
+        def __init__(self, lab):
+            self.lab = lab
+
+        def label(self, text, recent=()):
+            time.sleep(0.15)
+            return self.lab
+    for lab in ("personal_question", "unclear", "small_talk", "statement_or_reaction"):
+        eng, clk, out = mk(llm=FakeLLM(), classifier=SlowLabels(lab))
+        eng.on_cmd({"cmd": "up"})
+        utt(eng, clk, "How long would the integration take?"); eng.join()   # an earlier answer card is up
+        out.clear(); eng.tick(); clk.adv(5); eng.tick()
+        eng.on_stt({"type": "partial", "track": "sys", "text": "What got you into this?", "wall": clk()})
+        utt(eng, clk, "What got you into this?")
+        time.sleep(0.05)
+        assert eng.ack is None                               # while the gate is still deciding
+        eng.join(); clk.adv(3); eng.tick()
+        assert not [m for m in out if m["type"] in ("ack", "ack_clear", "card")], (lab, out)
+
+
 # ---------------------------------------------------------------- answer jobs
 def test_answer_error_and_mid_turn_exit():
     eng, clk, out = mk(llm=RaisingLLM())
