@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Nate's Call Recorder into ~/Applications/Nate's Call Recorder.app (ad-hoc signed). Safe to re-run: it rebuilds only
+# Builds Nate's Call Recorder into ~/Applications/Nate's Call Recorder.app (signed with the local "Call Recorder Local Signing" certificate, see signing.sh). Safe to re-run: it rebuilds only
 # when callrec.m, the icons or this script change, because every rebuild makes macOS ask for Microphone / System Audio
 # (and Accessibility) again. The bundle id stays com.fractional-ops.callrecorder so existing permissions carry over.
 #   native/build.sh [--force]
@@ -40,6 +40,15 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 echo "$HASH" > "$APP/Contents/Resources/build-hash"
-codesign --force --sign - --identifier com.fractional-ops.callrecorder "$APP" >/dev/null 2>&1
+# Sign with the stable local identity so TCC grants survive rebuilds; ad hoc (new cdhash every build) only as a fallback.
+SIGN_ID="Call Recorder Local Signing"
+./signing.sh >/dev/null 2>&1 || true
+if ! security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then
+  echo "WARNING: signing identity \"$SIGN_ID\" unavailable: signing ad hoc, so macOS will ask for permissions again after this build" >&2
+  SIGN_ID=-
+fi
+codesign --force --sign "$SIGN_ID" --identifier com.fractional-ops.callrecorder "$BIN" >/dev/null 2>&1
+codesign --force --sign "$SIGN_ID" --identifier com.fractional-ops.callrecorder "$APP" >/dev/null 2>&1 \
+  || { echo "codesign failed"; exit 1; }
 touch "$APP"   # so Finder and the Dock pick up the new icon
 echo "built $APP"

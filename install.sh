@@ -99,6 +99,7 @@ fi
 # Stop the running menu-bar app before rebuilding it (menubar below starts the new build).
 launchctl bootout "gui/$(id -u)/com.fractional-ops.callrecorder" 2>/dev/null || true
 pkill -f "$NAME.app/Contents/MacOS/callrec menubar" 2>/dev/null || true
+native/signing.sh || echo "note: no local signing certificate; the app will be signed ad hoc"
 native/build.sh
 
 step "callrec command ($SHIM_DIR/callrec)"

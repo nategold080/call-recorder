@@ -22,6 +22,9 @@ About 15 minutes, once, on your own Mac. The repo is private: Nate must add your
    `gh repo clone nategold080/call-recorder ~/git-mirrors/call-recorder && ~/git-mirrors/call-recorder/install.sh`.
    It downloads about 2.1 GB of models (large-v3-turbo 1.6 GB, small.en 0.5 GB, Silero VAD) once; use `--small-model`
    on a slow Mac.
+   The first build creates a local self-signed code-signing certificate ("Call Recorder Local Signing") in your login
+   keychain; you may see one keychain "Always Allow" prompt on the first sign. Click it. Signing every build with it
+   keeps the macOS permissions across updates.
 3. **Accept the permission prompts** when the 5-second self-test runs: **Microphone**, **System Audio Recording**
    (System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only) and
    **Accessibility** (add Nate's Call Recorder by hand; it is optional but gives mute markers and participant names).
@@ -61,8 +64,8 @@ System Settings > Privacy & Security:
 - **Microphone**: allow Nate's Call Recorder (your side of the call).
 - **Screen & System Audio Recording**: allow it under **System Audio Recording Only** (the other side).
 - **Accessibility** (optional): lets it read the call app's mute button (lines you said while muted are marked
-  `(muted)`) and the participant names shown in the call window. The app is ad-hoc signed, so macOS drops this grant
-  on every rebuild: remove the old entry and add the app again after running `install.sh`.
+  `(muted)`) and the participant names shown in the call window. The app is signed with a stable local certificate,
+  so this grant survives rebuilds. If you are coming from an older ad-hoc-signed build, re-add the app here one last time.
 
 `callrec selftest` checks the microphone, system audio and Accessibility, and says what to fix.
 
