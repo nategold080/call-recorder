@@ -11,6 +11,7 @@
 - (void)buildPanel;
 - (void)handle:(NSDictionary *)m;
 - (void)userResized;
+- (void)showOffHint;
 @end
 
 static void snap(Assist *a, NSString *dir, NSString *name, NSString *appearance) {
@@ -69,15 +70,30 @@ int main(int argc, const char *argv[]) {
     snap(a, dir, [pre stringByAppendingString:@"-e-hint-dark"], NSAppearanceNameDarkAqua);
     [a handle:@{@"type": @"hint", @"text": @"Auto on"}];
     snap(a, dir, [pre stringByAppendingString:@"-e-hint-auto-dark"], NSAppearanceNameDarkAqua);
-    // (f) you drag it bigger, then a short answer: it stays at your size
+    // v8: idle compact; a short answer at a user-set wide width; a long answer; the assist-off hint
     NSPanel *p = [a valueForKey:@"panel"];
-    NSRect f = p.frame;
-    [a setValue:@YES forKey:@"fitting"];  // stands in for inLiveResize: the drag's own resizes must not re-fit
-    [p setFrame:NSMakeRect(NSMinX(f), NSMaxY(f) - 260, 460, 260) display:NO];
-    [a setValue:@NO forKey:@"fitting"];
-    [a userResized];
-    [a handle:@{@"type": @"card", @"id": @"c5", @"kind": @"CARD", @"source": @"prepared", @"title": @"Do you integrate with Dentrix?", @"text": @"Yes, read and write, through the Dentrix API.", @"streaming": @NO, @"pos": @5, @"total": @5}];
-    snap(a, dir, [pre stringByAppendingString:@"-f-short-after-resize"], NSAppearanceNameAqua);
+    NSString *v8 = @"panelv8";
+    Assist *i = [Assist new];
+    [i buildPanel];
+    [i setValue:@YES forKey:@"_armed"];  // armed, no connection yet: the idle line
+    [i handle:@{@"type": @"state", @"mode": @"manual", @"format": @"sentences", @"pos": @0, @"total": @0}];
+    snap(i, dir, [v8 stringByAppendingString:@"-idle-compact"], NSAppearanceNameAqua);
+    NSPanel *ip = [i valueForKey:@"panel"];
+    NSRect f = ip.frame;
+    [i setValue:@YES forKey:@"fitting"];  // stands in for inLiveResize: the drag's own resizes must not re-fit
+    [ip setFrame:NSMakeRect(NSMinX(f), NSMaxY(f) - 300, 520, 300) display:NO];  // you drag it big and wide
+    [i setValue:@NO forKey:@"fitting"];
+    [i userResized];
+    [i handle:@{@"type": @"card", @"id": @"c5", @"kind": @"CARD", @"source": @"prepared", @"title": @"Do you integrate with Dentrix?", @"text": @"Yes, read and write, through the Dentrix API.", @"streaming": @NO, @"pos": @1, @"total": @1}];
+    snap(i, dir, [v8 stringByAppendingString:@"-short-wide-pref"], NSAppearanceNameAqua);
+    [i handle:@{@"type": @"card", @"id": @"c6", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text": veryLong, @"streaming": @NO, @"pos": @2, @"total": @2}];
+    snap(i, dir, [v8 stringByAppendingString:@"-long"], NSAppearanceNameAqua);
+    [i handle:@{@"type": @"card", @"id": @"c7", @"kind": @"CARD", @"source": @"prepared", @"title": @"Price?", @"text": @"$299 a month.", @"streaming": @NO, @"pos": @3, @"total": @3}];
+    snap(i, dir, [v8 stringByAppendingString:@"-short-after-long"], NSAppearanceNameAqua);
+    Assist *o = [Assist new];
+    [o showOffHint];
+    snap(o, dir, [v8 stringByAppendingString:@"-off-hint"], NSAppearanceNameAqua);
+    (void)p;
     for (NSString *k in @[@"LiveAssistPanelBase", @"LiveAssistPanelSize", @"NSWindow Frame LiveAssistPanel"]) [ud removeObjectForKey:k];
   }
   return 0;

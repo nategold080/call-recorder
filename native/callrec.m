@@ -826,6 +826,8 @@ enum { HK_DOWN = 1, HK_UP, HK_LEFT, HK_RIGHT, HK_FORMAT, HK_ASK, HK_PTT };
 @interface Assist : NSObject <NSTextFieldDelegate>
 @property(readonly) BOOL armed;
 @property(readonly) NSString *format;
+@property BOOL standby;  // recording without live assist: the hotkeys only say how to turn it on
+- (void)resetPanel;
 - (void)updateArmed:(BOOL)armed sock:(NSString *)sock cfg:(NSDictionary *)cfg;
 - (void)hotkey:(UInt32)hid down:(BOOL)down;
 - (BOOL)askFocused;
@@ -969,7 +971,8 @@ static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
   return t;
 }
 
-#define COMPACT_SIZE NSMakeSize(380, 96)  // the base before you ever resize the panel: one short card
+#define COMPACT_SIZE NSMakeSize(380, 84)  // idle / the floor: about one question line plus one answer line
+#define OFF_HINT @"Turn on Live Assist (menu) to use this"
 static NSString *const PTT_OFF = @"Push-to-ask is off. Select Call Recorder Mic in Meet.";
 static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Settings › Privacy & Security)";
 
@@ -1005,7 +1008,8 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   NSDictionary *ack;    // {"type":"ack","id","title"}: a question being answered; shown over the card until one arrives
   NSUInteger ackToken;  // bumps per ack: the 10 s backup clear only drops the ack it was set for
   AssistDots *dots;
-  NSSize baseSize;  // the size you last dragged it to (else compact): the floor in both directions
+  NSSize baseSize;  // width: the width you last dragged it to (else compact's); height is always fitted to the card
+  NSUInteger offToken;  // bumps per "Live Assist is off" hint: only the last one's timer hides the panel
   BOOL fitting;     // a programmatic resize is in flight (its resize notifications must not re-fit)
   NSSize fitSize;   // the size last fitted to (0: none yet)
   NSString *fitId;  // the card that height was fitted for: a streaming card only grows, a new one may shrink
@@ -1024,7 +1028,11 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
 
 - (void)updateArmed:(BOOL)armed sock:(NSString *)sock cfg:(NSDictionary *)c {
   cfg = c;
-  if (!armed || !sock) { if (_armed) [self disarm]; return; }
+  if (!armed || !sock) {
+    if (_armed) [self disarm];
+    if (_standby) [self syncHotkeys]; else [self unregisterHotkeys];
+    return;
+  }
   if (_armed && ![sock isEqual:sockPath]) [self disarm];
   if (!_armed) [self armWith:sock];
   [self syncHotkeys];
@@ -1233,12 +1241,40 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 }
 
 - (void)hotkey:(UInt32)hid down:(BOOL)down {
-  if (!_armed) return;
+  if (!_armed) { if (_standby && down) [self showOffHint]; return; }
   if (hid == HK_PTT) { down ? [self pttDown] : [self pttUp]; return; }
   if (!down) return;
   if (hid == HK_ASK) { [self focusAsk]; return; }
   NSString *cmd = hid == HK_DOWN ? @"down" : hid == HK_UP ? @"up" : hid == HK_LEFT ? @"left" : hid == HK_RIGHT ? @"right" : hid == HK_FORMAT ? @"format" : nil;
   if (cmd) [self send:@{@"cmd": cmd}];
+}
+
+// A hotkey while live assist is off: the panel appears just long enough to say how to turn it on, even if hidden.
+- (void)showOffHint {
+  [self buildPanel];
+  card = nil; ack = nil; hint = nil; tapWarn = nil;
+  [self render];
+  [panel orderFrontRegardless];
+  NSUInteger t = ++offToken;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (t == self->offToken && !self->_armed) [self->panel orderOut:nil];
+  });
+}
+
+// Menu: Reset Panel Size & Position. Forgets the dragged width and where it sat; back to the compact top right.
+- (void)resetPanel {
+  NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+  for (NSString *k in @[@"LiveAssistPanelBase", @"LiveAssistPanelSize"]) [ud removeObjectForKey:k];
+  baseSize = COMPACT_SIZE;
+  if (!panel) { [ud removeObjectForKey:@"NSWindow Frame LiveAssistPanel"]; return; }
+  NSRect s = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
+  fitSize = NSZeroSize;
+  fitId = nil;
+  fitting = YES;
+  [panel setFrame:NSMakeRect(NSMaxX(s) - baseSize.width - 16, NSMaxY(s) - 8 - baseSize.height, baseSize.width, baseSize.height) display:YES];
+  fitting = NO;
+  [self layout];
+  [panel saveFrameUsingName:@"LiveAssistPanel"];
 }
 
 // Push-to-ask works only through Call Recorder Mic (it mutes your words to the call while you ask). Without it as the
@@ -1413,14 +1449,14 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSString *saved = [ud stringForKey:@"LiveAssistPanelBase"] ?: [ud stringForKey:@"LiveAssistPanelSize"];
   baseSize = saved ? NSSizeFromString(saved) : COMPACT_SIZE;
   baseSize.width = MAX(panel.minSize.width, baseSize.width);
-  baseSize.height = MAX(panel.minSize.height, baseSize.height);
+  baseSize.height = COMPACT_SIZE.height;
   NSRect f = panel.frame;
   [panel setFrame:NSMakeRect(NSMinX(f), NSMaxY(f) - baseSize.height, baseSize.width, baseSize.height) display:NO];
   [panel setFrameAutosaveName:@"LiveAssistPanel"];
 }
 
-// You dragged an edge (only a live resize ends here; fitting the card never does): that size is the new base. The
-// width stays, and the height is the floor the panel returns to whenever the card is shorter.
+// You dragged an edge (only a live resize ends here; fitting the card never does): that width is your preferred one.
+// The height is never kept: it always refits to the card.
 - (void)userResized {
   baseSize = panel.frame.size;
   [NSUserDefaults.standardUserDefaults setObject:NSStringFromSize(baseSize) forKey:@"LiveAssistPanelBase"];
@@ -1428,30 +1464,32 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [self layout];
 }
 
-// Fits the panel to what it shows, in both directions, never below your base size. A card that doesn't fit the base
-// first widens the panel (centered on where it is, kept on screen) up to 45% of the screen's visible width, only as
-// much as it needs; then it grows taller (top edge fixed) up to 70% of the visible height; then the answer scrolls.
-// A short card returns to the base. Growing snaps, so streamed words land below a still question; shrinking eases.
+// Fits the panel to what it shows. WIDTH: your last dragged width is the preferred one; a card that would be tall
+// there widens the panel (centered, kept on screen) just enough, up to 45% of the screen, and a short one returns to
+// it. HEIGHT: always the card's own, from the compact minimum up to 70% of the screen, then the answer scrolls; a
+// stale tall height is never kept. Growing snaps, so streamed words land below a still question; shrinking eases.
 // A streaming card never shrinks the panel (no bounce as the "…" comes and goes); a new card or a finished one may.
 - (void)fit {
   if (fitting || panel.inLiveResize) return;
   NSRect f = panel.frame;
   NSRect vis = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
   CGFloat room = NSMaxY(f) - NSMinY(vis);  // below the top edge, on screen
-  CGFloat maxH = MAX(baseSize.height, MIN(floor(NSHeight(vis) * 0.7), room));
+  CGFloat minH = COMPACT_SIZE.height;
+  CGFloat maxH = MAX(minH, MIN(floor(NSHeight(vis) * 0.7), room));
   CGFloat maxW = MAX(baseSize.width, MIN(floor(NSWidth(vis) * 0.45), NSWidth(vis)));
+  CGFloat comfy = MIN(maxH, MAX(minH, floor(NSHeight(vis) * 0.3)));  // taller than this at your width: widen first
   CGFloat w = baseSize.width, need = [self needForWidth:w];
-  if (need > baseSize.height + 0.5 && maxW > w + 0.5) {
+  if (need > comfy + 0.5 && maxW > w + 0.5) {
     CGFloat atMax = [self needForWidth:maxW];
-    if (atMax > baseSize.height + 0.5) { w = maxW; need = atMax; }
-    else {  // the narrowest width at which it fits the base height
+    if (atMax > comfy + 0.5) { w = maxW; need = atMax; }
+    else {  // the narrowest width at which it fits comfortably
       CGFloat lo = w, hi = maxW;
-      while (hi - lo > 4) { CGFloat mid = floor((lo + hi) / 2); if ([self needForWidth:mid] <= baseSize.height + 0.5) hi = mid; else lo = mid; }
+      while (hi - lo > 4) { CGFloat mid = floor((lo + hi) / 2); if ([self needForWidth:mid] <= comfy + 0.5) hi = mid; else lo = mid; }
       w = ceil(hi);
       need = [self needForWidth:w];
     }
   }
-  CGFloat h = ceil(MIN(maxH, MAX(baseSize.height, need)));
+  CGFloat h = ceil(MIN(maxH, MAX(minH, need)));
   w = ceil(w);
   NSDictionary *c = ack ? nil : card;
   BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
@@ -1638,7 +1676,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     // empty: the dots show in the answer's place
   } else if (!card) {
     [s appendAttributedString:[[NSAttributedString alloc] initWithString:
-      (conn ? @"Listening. ⌃⌥↓ answers the last question, ⌃⌥↑ turns AUTO on, hold ⌃⌥Space to ask out loud."
+      (!_armed ? OFF_HINT : conn ? @"Listening. ⌃⌥↓ answers the last question, ⌃⌥↑ turns AUTO on, hold ⌃⌥Space to ask out loud."
             : @"Connecting to live assist…") attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13], NSForegroundColorAttributeName: NSColor.secondaryLabelColor, NSParagraphStyleAttributeName: ps}]];
   } else {
     if (body) [s appendAttributedString:[[NSAttributedString alloc] initWithString:body attributes:@{NSFontAttributeName: af, NSForegroundColorAttributeName: answer_color(), NSParagraphStyleAttributeName: ps}]];
@@ -1820,6 +1858,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   }
   // Live assist is armed while a recording runs and its engine is up: panel, socket, hotkeys (all torn down otherwise).
   NSDictionary *as = r ? self.assistState : nil;
+  assist.standby = r != nil && as == nil;
   [assist updateArmed:as != nil sock:[S(as[@"sock"]) stringByExpandingTildeInPath] cfg:cfg];
   // The call ended and callrec stopped the recording at once (state.ended is written in the same update that clears
   // state.recording). If nothing identified who it was with, ask, exactly as a manual stop does.
@@ -1939,6 +1978,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   add(set, @"Filler Phrase When Answer Is Slow", @selector(toggleFiller), nil).state = [self flag:@"assist_filler" default:YES];
   if (vmic_status() == 0) add(set, @"Install Call Recorder Mic…", @selector(installMic), nil);
   [set addItem:NSMenuItem.separatorItem];
+  add(set, @"Reset Panel Size & Position", @selector(resetAssistPanel), nil);
   add(set, @"Show Recordings in Finder", @selector(openFolder), nil);
   [m addItemWithTitle:@"Settings" action:nil keyEquivalent:@""].submenu = set;
   add(m, [NSString stringWithFormat:@"About %@", APP_NAME], @selector(about), nil);
@@ -2047,6 +2087,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (void)openLibrary { [self openCallId:nil]; }
 - (void)openCall:(NSMenuItem *)i { [self openCallId:i.representedObject]; }
 - (void)viewLast { [self hidePanel]; [self openCallId:S(D(state[@"last"])[@"id"])]; }
+- (void)resetAssistPanel { [assist resetPanel]; }
 - (void)openFolder { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:self.audioDir]]; }
 - (void)toggleDetect { [self setCfg:@"detect" to:@(![self flag:@"detect" default:YES])]; }
 - (void)toggleAuto { [self setCfg:@"auto_record" to:@(![self flag:@"auto_record" default:NO])]; }
