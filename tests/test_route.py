@@ -38,6 +38,15 @@ def test_spotter_hyphen_plural_alias():
     assert s.spot("said it") == [] and s.spot("") == []
 
 
+def test_spotter_spelled_out_acronym():
+    s = TermSpotter([{"id": "t-e", "q": "EBITDA"}, {"id": "t-ai", "q": "AI"}])
+    assert s.spot("E-B-I-T-D-A has been flat this year") == ["t-e"]   # live whisper spelled it out (e2e 095119)
+    assert s.spot("our e.b.i.t.d.a. is flat") == ["t-e"] and s.spot("E B I T D A") == ["t-e"]
+    assert s.spot("Our EBITDA is flat") == ["t-e"]
+    assert s.spot("a, i think so") == []          # two-letter acronyms are never matched spelled out
+    assert s.spot("e-b-i-t-d") == []
+
+
 def test_spotter_order_and_punct():
     s = TermSpotter(TERMS)
     assert s.spot("Taxonomy first, then RAG. (AI)") == ["t-cat", "t-rag", "t-ai"]
