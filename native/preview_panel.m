@@ -45,26 +45,39 @@ int main(int argc, const char *argv[]) {
     snap(a, dir, [pre stringByAppendingString:@"-a-ack-dark"], NSAppearanceNameDarkAqua);
     [a handle:@{@"type": @"ack", @"id": @"k_2", @"title": @""}];
     snap(a, dir, [pre stringByAppendingString:@"-a-ack-notitle"], NSAppearanceNameAqua);
-    // (b) a long answer: grows past the compact base, same width
+    // (b) a long answer: widens first (centered, up to 45% of the screen), then grows taller (up to 70%), then scrolls
     NSString *longText = @"Calls that ring past four seconds roll to the AI receptionist, which books, reschedules and answers pricing "
       "from your own docs. Anything it can't answer becomes a text to the on-call manager with the caller's name, number and "
       "a one-line summary, so nobody waits on hold. Most practices see voicemail drop by about two thirds in the first month, "
       "and the front desk handles only the calls that need a person. Setup takes an afternoon: we import your FAQ, your "
       "calendar and your transfer rules, then run a week in shadow mode before it answers anything live.";
-    [a handle:@{@"type": @"card", @"id": @"c1", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text": longText, @"streaming": @NO, @"pos": @2, @"total": @2}];
-    snap(a, dir, [pre stringByAppendingString:@"-b-long-light"], NSAppearanceNameAqua);
-    snap(a, dir, [pre stringByAppendingString:@"-b-long-dark"], NSAppearanceNameDarkAqua);
-    // (c) you drag it bigger, then a short answer: it stays at your size
+    NSString *veryLong = [NSString stringWithFormat:@"%@ %@ %@", longText, longText, longText];
+    [a handle:@{@"type": @"card", @"id": @"c1", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text": veryLong, @"streaming": @NO, @"pos": @2, @"total": @2}];
+    snap(a, dir, [pre stringByAppendingString:@"-b-long-wide-tall-light"], NSAppearanceNameAqua);
+    snap(a, dir, [pre stringByAppendingString:@"-b-long-wide-tall-dark"], NSAppearanceNameDarkAqua);
+    // (c) a medium answer: only widens (fits the base height at a wider width)
+    [a handle:@{@"type": @"card", @"id": @"c2", @"kind": @"ANSWER", @"source": @"our docs", @"title": @"Do you integrate with Dentrix?",
+                @"text": @"Yes, read and write, through the Dentrix API, including appointments and recalls.", @"streaming": @NO, @"pos": @3, @"total": @3}];
+    snap(a, dir, [pre stringByAppendingString:@"-c-medium-wide"], NSAppearanceNameAqua);
+    // (d) a short answer: back at the base
+    [a handle:@{@"type": @"card", @"id": @"c3", @"kind": @"CARD", @"source": @"prepared", @"title": @"Price?", @"text": @"$299 a month.", @"streaming": @NO, @"pos": @4, @"total": @4}];
+    snap(a, dir, [pre stringByAppendingString:@"-d-short-base"], NSAppearanceNameAqua);
+    // (e) the engine's hint on ←: "3 / 7", over the top of the card
+    [a handle:@{@"type": @"card", @"id": @"c4", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text": longText, @"streaming": @NO, @"pos": @3, @"total": @7}];
+    [a handle:@{@"type": @"hint", @"text": @"3 / 7"}];
+    snap(a, dir, [pre stringByAppendingString:@"-e-hint-light"], NSAppearanceNameAqua);
+    snap(a, dir, [pre stringByAppendingString:@"-e-hint-dark"], NSAppearanceNameDarkAqua);
+    [a handle:@{@"type": @"hint", @"text": @"Auto on"}];
+    snap(a, dir, [pre stringByAppendingString:@"-e-hint-auto-dark"], NSAppearanceNameDarkAqua);
+    // (f) you drag it bigger, then a short answer: it stays at your size
     NSPanel *p = [a valueForKey:@"panel"];
     NSRect f = p.frame;
     [a setValue:@YES forKey:@"fitting"];  // stands in for inLiveResize: the drag's own resizes must not re-fit
     [p setFrame:NSMakeRect(NSMinX(f), NSMaxY(f) - 260, 460, 260) display:NO];
     [a setValue:@NO forKey:@"fitting"];
     [a userResized];
-    [a handle:@{@"type": @"card", @"id": @"c2", @"kind": @"CARD", @"source": @"prepared", @"title": @"Do you integrate with Dentrix?", @"text": @"Yes, read and write, through the Dentrix API.", @"streaming": @NO, @"pos": @3, @"total": @3}];
-    snap(a, dir, [pre stringByAppendingString:@"-c-short-after-resize"], NSAppearanceNameAqua);
-    [a handle:@{@"type": @"card", @"id": @"c3", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text": longText, @"streaming": @NO, @"pos": @4, @"total": @4}];
-    snap(a, dir, [pre stringByAppendingString:@"-c-long-after-resize"], NSAppearanceNameAqua);
+    [a handle:@{@"type": @"card", @"id": @"c5", @"kind": @"CARD", @"source": @"prepared", @"title": @"Do you integrate with Dentrix?", @"text": @"Yes, read and write, through the Dentrix API.", @"streaming": @NO, @"pos": @5, @"total": @5}];
+    snap(a, dir, [pre stringByAppendingString:@"-f-short-after-resize"], NSAppearanceNameAqua);
     for (NSString *k in @[@"LiveAssistPanelBase", @"LiveAssistPanelSize", @"NSWindow Frame LiveAssistPanel"]) [ud removeObjectForKey:k];
   }
   return 0;

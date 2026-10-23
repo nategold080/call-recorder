@@ -254,12 +254,57 @@ static int ax_read_mute(NSString *app, AXUIElementRef e) {
   return -1;
 }
 
-// Breadth-first search of the app's windows and menu bar for its mute control (bounded: big web pages are large).
+static BOOL is_browser(NSString *app) { return app && mute_bundles()[app] && ![app isEqual:@"Zoom"] && ![app isEqual:@"FaceTime"]; }
+static BOOL ax_menu_role(NSString *role) {
+  return [@[@"AXMenuBar", @"AXMenuBarItem", @"AXMenu", @"AXMenuItem"] containsObject:role ?: @""];
+}
+// A Google Meet page: Chrome/Arc/Edge/Brave/Safari expose each shown tab as an AXWebArea titled after the page
+// ("Meet - abc-defg-hij", "Meet") with its address in AXURL (a URL object in Chromium, sometimes a string).
+static BOOL meet_web_area(AXUIElementRef e) {
+  NSString *title = ax_attr_str(e, kAXTitleAttribute), *desc = ax_attr_str(e, kAXDescriptionAttribute);
+  if ([title hasPrefix:@"Meet"] || [desc hasPrefix:@"Meet"]) return YES;
+  CFTypeRef v = NULL;
+  if (AXUIElementCopyAttributeValue(e, kAXURLAttribute, &v) != kAXErrorSuccess || !v) return NO;
+  id o = (__bridge_transfer id)v;
+  NSString *url = [o isKindOfClass:NSURL.class] ? [o absoluteString] : [o isKindOfClass:NSString.class] ? o : nil;
+  return [url containsString:@"meet.google.com"];
+}
+// Where to look in `app`'s tree. Browsers: only the Google Meet page(s), never the menu bar, tab strip, toolbar or
+// other pages (empty when no Meet page is shown). Native apps (Zoom, FaceTime): the whole app.
+static NSArray *ax_roots(NSString *app, AXUIElementRef appEl) {
+  if (!is_browser(app)) return @[(__bridge id)appEl];
+  NSMutableArray *found = [NSMutableArray array];
+  NSMutableArray *queue = [NSMutableArray array];
+  CFTypeRef wins = NULL;  // windows only: the app's other child is the menu bar
+  if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins) {
+    if (CFGetTypeID(wins) == CFArrayGetTypeID()) [queue addObjectsFromArray:(__bridge NSArray *)wins];
+    CFRelease(wins);
+  }
+  for (NSUInteger i = 0; i < queue.count && i < 4000; i++) {
+    AXUIElementRef e = (__bridge AXUIElementRef)queue[i];
+    NSString *role = ax_attr_str(e, kAXRoleAttribute);
+    if (ax_menu_role(role)) continue;
+    if ([role isEqual:@"AXWebArea"]) {  // a page: never descend (a page's own frames are inside it)
+      if (meet_web_area(e)) [found addObject:(__bridge id)e];
+      continue;
+    }
+    CFTypeRef kids = NULL;
+    if (AXUIElementCopyAttributeValue(e, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids) {
+      if (CFGetTypeID(kids) == CFArrayGetTypeID()) [queue addObjectsFromArray:(__bridge NSArray *)kids];
+      CFRelease(kids);
+    }
+  }
+  return found;
+}
+
+// Breadth-first search for the mute control (bounded: big web pages are large). Browsers: inside the Meet page only.
+// Zoom / FaceTime: the windows and the menu bar (their menu items say "Mute audio" too).
 static AXUIElementRef ax_find_mute(NSString *app, AXUIElementRef root, int *state) {
-  NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)root];
+  NSArray *roots = ax_roots(app, root);
+  NSMutableArray *queue = [NSMutableArray arrayWithArray:roots];
   for (NSUInteger i = 0; i < queue.count && i < 12000; i++) {
     AXUIElementRef e = (__bridge AXUIElementRef)queue[i];
-    if (i) {
+    if (i >= roots.count) {
       int m = ax_read_mute(app, e);
       if (m >= 0) { *state = m; return (AXUIElementRef)CFRetain(e); }
     }
@@ -333,6 +378,62 @@ static BOOL video_like(AXUIElementRef e) {
   return [role isEqual:(__bridge NSString *)kAXImageRole] || [rd.lowercaseString containsString:@"video"];
 }
 
+// Strings that can't be a name, dropped here to keep the file small: no letters ("3:09"), markup/JSON, Chrome's tab
+// and control chrome, app and menu names, and the meeting apps' own button and panel labels (callrec/participants.py
+// does the real filtering).
+static BOOL ui_string(NSString *t) {
+  if ([t rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet].location == NSNotFound) return YES;
+  if ([t hasPrefix:@"{"] || [t hasPrefix:@"<"] || [t hasPrefix:@"http"]) return YES;
+  for (NSString *k in @[@"Memory usage", @"(⌘", @"(ctrl", @"(⌃"]) if ([t containsString:k]) return YES;
+  static NSSet *exact;
+  static NSArray *prefixes;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    exact = [NSSet setWithArray:@[
+      @"apple", @"chrome", @"google chrome", @"safari", @"arc", @"brave", @"brave browser", @"microsoft edge", @"edge",
+      @"zoom", @"zoom.us", @"zoom workplace", @"meet", @"google meet", @"facetime", @"finder",
+      @"file", @"edit", @"view", @"history", @"bookmarks", @"profiles", @"tab", @"window", @"help", @"develop",
+      @"people", @"participants", @"chat", @"activities", @"host controls", @"meeting details", @"meeting tools",
+      @"captions", @"reactions", @"reaction", @"settings", @"more options", @"more actions", @"close", @"back",
+      @"leave call", @"leave", @"end", @"end call", @"present now", @"raise hand", @"lower hand", @"share screen",
+      @"start video", @"stop video", @"mute", @"unmute", @"mute audio", @"unmute audio", @"record", @"apps",
+      @"security", @"invite", @"you", @"me", @"pin", @"unpin", @"spotlight", @"gallery view", @"speaker view",
+      @"contributors", @"in the meeting", @"in call", @"waiting room", @"search for people", @"add people",
+      @"backgrounds and effects", @"switch account", @"main menu", @"new tab", @"address and search bar", @"reload",
+      @"downloads", @"extensions", @"bookmark this tab", @"side panel", @"call controls", @"meeting", @"presentation"]];
+    prefixes = @[@"turn on ", @"turn off ", @"your microphone", @"your camera", @"you're ", @"you are ",
+                 @"more options for", @"pin ", @"unpin ", @"mute ", @"unmute ", @"remove ", @"open ", @"show ", @"hide ",
+                 @"send a ", @"search ", @"meeting ", @"click to ", @"press ", @"use ", @"chat with", @"close "];
+  });
+  NSString *l = t.lowercaseString;
+  if ([exact containsObject:l]) return YES;
+  for (NSString *k in prefixes) if ([l hasPrefix:k]) return YES;
+  return NO;
+}
+
+// Subtrees that hold controls, not people: menus, toolbars, tab strips, scroll bars.
+static BOOL ax_chrome_role(NSString *role) {
+  return ax_menu_role(role) || [@[@"AXToolbar", @"AXTabGroup", @"AXScrollBar", @"AXSplitter"] containsObject:role ?: @""];
+}
+
+// Where to read names. Browsers: the Meet page (ax_roots). Zoom: only its meeting windows ("Zoom Meeting",
+// "Zoom Webinar") and its participants window, never the menu bar or the home window.
+static NSArray *names_roots(NSString *app, AXUIElementRef appEl) {
+  if (![app isEqual:@"Zoom"]) return ax_roots(app, appEl);
+  NSMutableArray *found = [NSMutableArray array];
+  CFTypeRef wins = NULL;
+  if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins) {
+    if (CFGetTypeID(wins) == CFArrayGetTypeID())
+      for (id w in (__bridge NSArray *)wins) {
+        NSString *title = ax_attr_str((__bridge AXUIElementRef)w, kAXTitleAttribute).lowercaseString ?: @"";
+        if ([title hasPrefix:@"zoom meeting"] || [title hasPrefix:@"zoom webinar"] || [title hasPrefix:@"participants"])
+          [found addObject:w];
+      }
+    CFRelease(wins);
+  }
+  return found;
+}
+
 // [{text, role, ctx}] from one walk of the app's AX tree (bounded by node count and ~2 s), nil if it can't be read.
 static NSArray *ax_candidates(NSString *app) {
   if (!names_app(app) || !ax_trusted()) return nil;
@@ -341,7 +442,9 @@ static NSArray *ax_candidates(NSString *app) {
   AXUIElementRef root = AXUIElementCreateApplication(ra.processIdentifier);
   AXUIElementSetMessagingTimeout(root, 0.5);
   AXUIElementSetAttributeValue(root, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-  NSMutableArray *queue = [NSMutableArray arrayWithObject:@[(__bridge id)root, @"page"]];
+  NSMutableArray *queue = [NSMutableArray array];
+  NSArray *roots = names_roots(app, root);  // the Meet page / Zoom's meeting windows only (none: nothing to collect)
+  for (id r in roots) [queue addObject:@[r, @"page"]];
   CFRelease(root);  // the queue holds it
   NSMutableArray *out = [NSMutableArray array];
   NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
@@ -350,17 +453,18 @@ static NSArray *ax_candidates(NSString *app) {
     AXUIElementRef e = (__bridge AXUIElementRef)queue[i][0];
     NSString *ctx = queue[i][1];
     NSString *role = ax_attr_str(e, kAXRoleAttribute) ?: @"";
+    if (ax_chrome_role(role)) continue;  // menus, toolbars, tab strips: app commands, never people
     NSString *desc = ax_attr_str(e, kAXDescriptionAttribute), *title = ax_attr_str(e, kAXTitleAttribute);
     NSString *kidCtx = ctx;
     if ((desc && panel_label(desc)) || (title && panel_label(title))) kidCtx = @"panel";
-    if (i) {
+    if (i >= roots.count) {
       NSMutableArray *texts = [NSMutableArray array];
       if (desc) [texts addObject:desc];
       if (title) [texts addObject:title];
       if ([role isEqual:(__bridge NSString *)kAXStaticTextRole]) { NSString *v = ax_attr_str(e, kAXValueAttribute); if (v) [texts addObject:v]; }
       for (NSString *x in texts) {
         NSString *t = [x stringByTrimmingCharactersInSet:ws];
-        if (t.length && t.length <= 60) [out addObject:@{@"text": t, @"role": role, @"ctx": ctx}];
+        if (t.length && t.length <= 60 && !ui_string(t)) [out addObject:@{@"text": t, @"role": role, @"ctx": ctx}];
       }
     }
     CFTypeRef kids = NULL;
@@ -773,7 +877,7 @@ PANEL_COLOR(warn_bg, rgba(0xFFF0DD, 1), [NSColor.systemOrangeColor colorWithAlph
 PANEL_COLOR(hint_fg, rgba(0x0A4FB8, 1), NSColor.systemBlueColor)        // 6.9:1 on its light fill
 PANEL_COLOR(hint_bg, rgba(0xE6F0FF, 1), [NSColor.systemBlueColor colorWithAlphaComponent:0.16])
 PANEL_COLOR(hud_fg, rgba(0xFFFFFF, 1), rgba(0x111114, 1))
-PANEL_COLOR(hud_bg, rgba(0x2A2B30, 0.92), rgba(0xE4E5E8, 0.94))
+PANEL_COLOR(hud_bg, rgba(0x1F2024, 0.94), rgba(0xF2F3F5, 0.96))
 
 // The panel body: a rounded near-opaque card, with the question on a tinted band above a hairline divider.
 @interface AssistBG : NSView
@@ -832,6 +936,32 @@ PANEL_COLOR(hud_bg, rgba(0x2A2B30, 0.92), rgba(0xE4E5E8, 0.94))
 }
 @end
 
+// The hint pill: a short line ("3 / 7", "Auto on") centered at the top of the card for a moment. High contrast
+// in both modes (near-black pill on a white card, light pill on a dark one) with a hairline edge and a soft shadow.
+@interface AssistPill : NSView
+@property(copy) NSString *text;
+@end
+@implementation AssistPill
+- (NSDictionary *)attrs {
+  return @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], NSForegroundColorAttributeName: hud_fg()};
+}
+- (NSSize)fittingSize { NSSize t = [_text ?: @"" sizeWithAttributes:[self attrs]]; return NSMakeSize(ceil(t.width) + 28, 28); }
+- (BOOL)isOpaque { return NO; }
+- (void)viewDidChangeEffectiveAppearance { self.needsDisplay = YES; }
+- (void)drawRect:(NSRect)dirty {
+  NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
+  NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:b xRadius:NSHeight(b) / 2 yRadius:NSHeight(b) / 2];
+  [hud_bg() set];
+  [pill fill];
+  [[NSColor.labelColor colorWithAlphaComponent:0.18] set];
+  pill.lineWidth = 1;
+  [pill stroke];
+  NSDictionary *a = [self attrs];
+  NSSize t = [_text ?: @"" sizeWithAttributes:a];
+  [_text ?: @"" drawAtPoint:NSMakePoint(floor((NSWidth(self.bounds) - t.width) / 2), floor((NSHeight(self.bounds) - t.height) / 2)) withAttributes:a];
+}
+@end
+
 static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
   NSTextField *t = [NSTextField labelWithString:@""];
   t.font = [NSFont systemFontOfSize:size weight:w];
@@ -866,16 +996,18 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   NSUInteger hudToken;
   AssistPanel *panel;
   AssistBG *bg;
-  NSTextField *question, *autoDot, *strip, *ask, *hud;
+  NSTextField *question, *autoDot, *strip, *ask;
+  AssistPill *hud;
+  BOOL engineHints;  // the engine sends its own {"type":"hint"} lines: the local nav flash stays quiet
   NSScrollView *scroll;
   NSTextView *answer;
   CGFloat bulletW;  // bullets: natural width of the longest line (0: not bullets), the block is centered on it
   NSDictionary *ack;    // {"type":"ack","id","title"}: a question being answered; shown over the card until one arrives
   NSUInteger ackToken;  // bumps per ack: the 10 s backup clear only drops the ack it was set for
   AssistDots *dots;
-  NSSize baseSize;  // the size you last dragged it to (else compact): the width is kept, the height is the floor
+  NSSize baseSize;  // the size you last dragged it to (else compact): the floor in both directions
   BOOL fitting;     // a programmatic resize is in flight (its resize notifications must not re-fit)
-  CGFloat fitH;     // the height last fitted to (0: none yet)
+  NSSize fitSize;   // the size last fitted to (0: none yet)
   NSString *fitId;  // the card that height was fitted for: a streaming card only grows, a new one may shrink
 }
 
@@ -962,6 +1094,7 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
       self->connecting = NO;
       self->conn = c;
       self->navBase = NO;
+      self->engineHints = NO;
       [self send:@{@"cmd": @"hello"}];
       [NSThread detachNewThreadWithBlock:^{ [self readLoop:c gen:g]; }];
     });
@@ -1051,6 +1184,10 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     NSString *aid = S(ack[@"id"]), *cid = S(m[@"id"]);
     if (aid && cid && ![aid isEqual:cid]) return;  // a stale clear for an ack already replaced
     ack = nil;  // back to the previous card, or the idle line if there was none
+  } else if ([type isEqual:@"hint"]) {
+    engineHints = YES;
+    if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:1.5];
+    return;
   } else if ([type isEqual:@"warn"]) {
     if (S(m[@"text"]).length) [self flashText:m[@"text"] seconds:3];  // passing, never a standing strip
   } else if ([type isEqual:@"bye"]) {
@@ -1059,7 +1196,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   BOOL arrived = [type isEqual:@"card"] && total > wasTotal && pos == total;  // a new card, not navigation
   BOOL changed = ![[self navKey] isEqual:was];
   [self render];
-  if (navBase && changed && !arrived) [self flashNav];
+  if (navBase && changed && !arrived && !engineHints) [self flashNav];
   if ([type isEqual:@"state"]) navBase = YES;
 }
 
@@ -1190,7 +1327,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 // ---- panel
 // Question on a tinted band, divider, then the answer (scrolls when long), all centered. No chrome: an AUTO dot
 // is the only marker; position, mode and format flash briefly when they change. A TERM card's term is a big heading.
-// The height follows the card (see fitTo:); the width is yours.
+// The size follows the card (see fit), never below the size you last dragged it to.
 - (void)buildPanel {
   if (panel) return;
   NSRect r = NSMakeRect(0, 0, 380, 170);
@@ -1253,14 +1390,12 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   ask.bezelStyle = NSTextFieldRoundedBezel;
   ask.delegate = self;
   ask.hidden = YES;
-  hud = small_label(11, NSFontWeightSemibold, hud_fg());
-  hud.alignment = NSTextAlignmentCenter;
-  hud.drawsBackground = YES;
-  hud.backgroundColor = hud_bg();
+  hud = [[AssistPill alloc] initWithFrame:NSZeroRect];
   hud.wantsLayer = YES;
-  hud.layer.cornerRadius = 9;
-  hud.layer.masksToBounds = YES;
-  hud.lineBreakMode = NSLineBreakByTruncatingTail;
+  hud.shadow = [NSShadow new];
+  hud.layer.shadowOpacity = 0.25;
+  hud.layer.shadowRadius = 4;
+  hud.layer.shadowOffset = CGSizeMake(0, -1);
   hud.hidden = YES;
   dots = [[AssistDots alloc] initWithFrame:NSZeroRect];
   dots.hidden = YES;
@@ -1289,33 +1424,50 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (void)userResized {
   baseSize = panel.frame.size;
   [NSUserDefaults.standardUserDefaults setObject:NSStringFromSize(baseSize) forKey:@"LiveAssistPanelBase"];
-  fitH = 0;
+  fitSize = NSZeroSize;
   [self layout];
 }
 
-// Fits the panel's height to what it shows: never below your base height, growing (same width) for a long card up
-// to 70% of the screen's visible height, then the answer scrolls. The top edge stays put. Growing snaps, so streamed
-// words land below a still question; shrinking eases, and stops at the base. A streaming card never shrinks the panel
-// (no bounce as the "…" comes and goes); a new card or a finished one may.
-- (void)fitTo:(CGFloat)need {
+// Fits the panel to what it shows, in both directions, never below your base size. A card that doesn't fit the base
+// first widens the panel (centered on where it is, kept on screen) up to 45% of the screen's visible width, only as
+// much as it needs; then it grows taller (top edge fixed) up to 70% of the visible height; then the answer scrolls.
+// A short card returns to the base. Growing snaps, so streamed words land below a still question; shrinking eases.
+// A streaming card never shrinks the panel (no bounce as the "…" comes and goes); a new card or a finished one may.
+- (void)fit {
   if (fitting || panel.inLiveResize) return;
   NSRect f = panel.frame;
   NSRect vis = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
   CGFloat room = NSMaxY(f) - NSMinY(vis);  // below the top edge, on screen
   CGFloat maxH = MAX(baseSize.height, MIN(floor(NSHeight(vis) * 0.7), room));
+  CGFloat maxW = MAX(baseSize.width, MIN(floor(NSWidth(vis) * 0.45), NSWidth(vis)));
+  CGFloat w = baseSize.width, need = [self needForWidth:w];
+  if (need > baseSize.height + 0.5 && maxW > w + 0.5) {
+    CGFloat atMax = [self needForWidth:maxW];
+    if (atMax > baseSize.height + 0.5) { w = maxW; need = atMax; }
+    else {  // the narrowest width at which it fits the base height
+      CGFloat lo = w, hi = maxW;
+      while (hi - lo > 4) { CGFloat mid = floor((lo + hi) / 2); if ([self needForWidth:mid] <= baseSize.height + 0.5) hi = mid; else lo = mid; }
+      w = ceil(hi);
+      need = [self needForWidth:w];
+    }
+  }
   CGFloat h = ceil(MIN(maxH, MAX(baseSize.height, need)));
+  w = ceil(w);
   NSDictionary *c = ack ? nil : card;
   BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
   NSString *cid = ack ? [@"ack:" stringByAppendingString:S(ack[@"id"]) ?: @""] : S(c[@"id"]) ?: @"";
-  if (streaming && [cid isEqual:fitId ?: @""] && h < NSHeight(f)) h = NSHeight(f);
+  if (streaming && [cid isEqual:fitId ?: @""]) { h = MAX(h, NSHeight(f)); w = MAX(w, NSWidth(f)); }
   fitId = cid;
-  CGFloat w = baseSize.width;
-  if (fabs(h - NSHeight(f)) < 0.5 && fabs(w - NSWidth(f)) < 0.5) { fitH = h; return; }
-  if (fabs(h - fitH) < 0.5 && fabs(w - NSWidth(f)) < 0.5 && h < NSHeight(f)) return;  // that shrink is already easing
-  fitH = h;
-  NSRect to = NSMakeRect(NSMinX(f), NSMaxY(f) - h, w, h);
+  BOOL same = fabs(h - NSHeight(f)) < 0.5 && fabs(w - NSWidth(f)) < 0.5;
+  if (same) { fitSize = NSMakeSize(w, h); return; }
+  BOOL shrink = h <= NSHeight(f) + 0.5 && w <= NSWidth(f) + 0.5;
+  if (shrink && fabs(h - fitSize.height) < 0.5 && fabs(w - fitSize.width) < 0.5) return;  // that shrink is already easing
+  fitSize = NSMakeSize(w, h);
+  CGFloat x = round(NSMidX(f) - w / 2);
+  x = MAX(NSMinX(vis), MIN(x, NSMaxX(vis) - w));
+  NSRect to = NSMakeRect(x, NSMaxY(f) - h, w, h);
   fitting = YES;
-  if (h < NSHeight(f) && panel.visible) {
+  if (shrink && panel.visible) {
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
       ctx.duration = 0.16;
       [self->panel.animator setFrame:to display:YES];
@@ -1325,6 +1477,42 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   }
   fitting = NO;
   [self layout];
+}
+
+// The question band's height at panel width W (0: no band), and the qw/line it was measured with.
+- (CGFloat)bandHeightForWidth:(CGFloat)W qw:(CGFloat *)qwOut qh:(CGFloat *)qhOut {
+  const CGFloat pad = 12, bandPad = 10;
+  NSFont *qf = question.font;
+  CGFloat line = ceil(qf.ascender - qf.descender + qf.leading);
+  [autoDot sizeToFit];
+  CGFloat dw = NSWidth(autoDot.frame);
+  if (question.hidden && autoDot.hidden) return 0;
+  CGFloat side = pad + dw + 6, qw = MAX(40, W - 2 * side), qh = line;
+  if (!question.hidden) {
+    NSInteger lines = MAX(1, question.maximumNumberOfLines);
+    qh = MIN(lines * line, MAX(line, ceil([question.cell cellSizeForBounds:NSMakeRect(0, 0, qw, CGFLOAT_MAX)].height)));
+  }
+  if (qwOut) *qwOut = qw;
+  if (qhOut) *qhOut = qh;
+  return qh + 2 * bandPad;
+}
+
+// The panel height that shows everything at panel width W without scrolling (mirrors -layout).
+- (CGFloat)needForWidth:(CGFloat)W {
+  const CGFloat pad = 12;
+  CGFloat y = 8;
+  if (!ask.hidden) y += 22 + 6;
+  if (!strip.hidden) y += ceil([strip sizeThatFits:NSMakeSize(W - 2 * pad, CGFLOAT_MAX)].height) + 2 + 6;
+  CGFloat bandH = [self bandHeightForWidth:W qw:NULL qh:NULL];
+  CGFloat ah;
+  if (!dots.hidden) ah = 28;
+  else {
+    CGFloat aw = W - 2 * pad, tw = bulletW > 0 ? MIN(aw, aw - 2 * floor(MAX(0, aw - ceil(bulletW)) / 2)) : aw;
+    NSRect r = [answer.textStorage boundingRectWithSize:NSMakeSize(MAX(1, tw), CGFLOAT_MAX)
+                                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+    ah = ceil(NSHeight(r)) + 4 + 2;
+  }
+  return y + ah + (bandH > 0 ? bandH + 1 + 8 : 10) + 2;
 }
 
 // Clicking back into the call app: the panel may not take the keyboard again until the next ⌃⌥A.
@@ -1338,12 +1526,12 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSRect b = bg.bounds;
   const CGFloat pad = 12, W = NSWidth(b), H = NSHeight(b);
   CGFloat y = 8;
-  // The hud gets its own row under the answer (the card grows a little for it), so it never covers a short answer.
+  // The hint pill floats over the top of the card, centered; it takes no room of its own, so it never resizes the panel.
   if (!hud.hidden) {
-    [hud sizeToFit];
-    CGFloat hw = MIN(W - 2 * pad, NSWidth(hud.frame) + 16);
-    hud.frame = NSMakeRect(floor((W - hw) / 2), y, hw, 18);
-    y += 18 + 4;
+    NSSize ps = hud.fittingSize;
+    CGFloat hw = MIN(W - 2 * pad, ps.width);
+    hud.frame = NSMakeRect(floor((W - hw) / 2), H - 8 - ps.height, hw, ps.height);
+    hud.needsDisplay = YES;
   }
   if (!ask.hidden) {
     ask.frame = NSMakeRect(pad, y, W - 2 * pad, 22);
@@ -1361,17 +1549,11 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   [autoDot sizeToFit];
   CGFloat dw = NSWidth(autoDot.frame);
   autoDot.frame = NSMakeRect(W - pad - dw, H - bandPad - line / 2 - NSHeight(autoDot.frame) / 2, dw, NSHeight(autoDot.frame));
-  BOOL band = !question.hidden || !autoDot.hidden;
-  CGFloat bandH = 0;
-  if (band) {
-    CGFloat side = pad + dw + 6, qw = MAX(40, W - 2 * side), qh = line;
-    if (!question.hidden) {
-      NSInteger lines = MAX(1, question.maximumNumberOfLines);
-      qh = MIN(lines * line, MAX(line, ceil([question.cell cellSizeForBounds:NSMakeRect(0, 0, qw, CGFLOAT_MAX)].height)));
-      question.frame = NSMakeRect(side, H - bandPad - qh, qw, qh);
-      question.preferredMaxLayoutWidth = qw;
-    }
-    bandH = qh + 2 * bandPad;
+  CGFloat qw = 0, qh = 0, bandH = [self bandHeightForWidth:W qw:&qw qh:&qh];
+  BOOL band = bandH > 0;
+  if (band && !question.hidden) {
+    question.frame = NSMakeRect(pad + dw + 6, H - bandPad - qh, qw, qh);
+    question.preferredMaxLayoutWidth = qw;
   }
   if (bg.bandH != bandH) { bg.bandH = bandH; bg.needsDisplay = YES; }
   CGFloat top = band ? H - bandH - 1 - 8 : H - 10;
@@ -1382,15 +1564,12 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   answer.frame = NSMakeRect(0, 0, aw, NSHeight(answer.frame));
   [answer sizeToFit];
   [answer.layoutManager ensureLayoutForTextContainer:answer.textContainer];
-  CGFloat ah = ceil([answer.layoutManager usedRectForTextContainer:answer.textContainer].size.height) + 2 * answer.textContainerInset.height;
   if (!dots.hidden) {  // where the answer's first line will land, so the card replaces the dots without a jump
     const CGFloat dh = 28;
     dots.frame = NSMakeRect(pad, MAX(y, top - dh), W - 2 * pad, dh);
-    ah = dh;
   }
-  CGFloat need = y + ah + (band ? bandH + 1 + 8 : 10) + 2;
   [panel invalidateShadow];
-  [self fitTo:need];
+  [self fit];
 }
 
 // Position, mode and format: shown for about a second when they change, then faded out.
@@ -1399,13 +1578,13 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (total > 0) [parts addObject:[NSString stringWithFormat:@"%ld/%ld", (long)pos, (long)total]];
   [parts addObject:[mode isEqual:@"auto"] ? @"AUTO" : @"Manual"];
   [parts addObject:[_format isEqual:@"bullets"] ? @"Bullets" : @"Sentences"];
-  [self flashText:[parts componentsJoinedByString:@"  ·  "] seconds:1.2];
+  [self flashText:[parts componentsJoinedByString:@"  ·  "] seconds:1.5];
 }
 
-// The hud: one short line over the bottom of the card, shown for a moment, then faded out.
+// The hint pill: one short line over the top of the card, shown for a moment, then faded out.
 - (void)flashText:(NSString *)text seconds:(double)secs {
   if (!panel) return;
-  hud.stringValue = text;
+  hud.text = text;
   NSUInteger t = ++hudToken;
   hud.hidden = NO;
   hud.alphaValue = 1;
