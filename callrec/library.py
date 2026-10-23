@@ -115,12 +115,59 @@ def parse_call(d):
     elif not company or company == "not set":
         company = "Unfiled"
     cid = os.path.basename(d.rstrip("/"))
+    project = meta.get("project") or head.get("project", "")
     return {
         "id": cid, "company": company, "date": head.get("date", ""),
         "started": meta.get("started") or 0, "duration": head.get("duration", ""),
         "participants": head.get("participants", ""), "me": head.get("recorded by", "") or "Me",
-        "summary": summary, "lines": lines, "path": d,
+        "project": project if isinstance(project, str) else "", "integration": meta.get("integration") or "",
+        "filed": meta.get("filed") or "", "followup": _followup(meta.get("followup")), "summary": summary, "lines": lines, "path": d,
     }
+
+
+def _followup(f):
+    """meta.json "followup" ({"draft": path, "subject"?, "to"?, "at"}) -> {"draft", "subject"} for the page, or None.
+    The draft is never sent by the recorder; the page only shows where it is."""
+    if not isinstance(f, dict) or not isinstance(f.get("draft"), str) or not f["draft"]:
+        return None
+    return {"draft": f["draft"], "subject": f.get("subject") if isinstance(f.get("subject"), str) else ""}
+
+
+def _manifests():
+    """{integration name: (repo path, .callrecorder.json dict)} for the projects registered in the config."""
+    out = {}
+    try:
+        projects = json.load(open(CONFIG)).get("projects") or []
+    except (OSError, ValueError, AttributeError):
+        projects = []
+    for p in projects if isinstance(projects, list) else []:
+        root = os.path.abspath(os.path.expanduser(str(p)))
+        try:
+            m = json.load(open(os.path.join(root, ".callrecorder.json")))
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict):
+            out.setdefault(m.get("name") or os.path.basename(root.rstrip("/")), (root, m))
+    return out
+
+
+def hub_link(call, manifests=None):
+    """The "Open in hub" URL for a filed call, or "": the manifest's "hub_url" template ({ref}) if it has one, else the
+    record as a local file (<repo>/hub/<ref> or <repo>/<ref>) if it exists on this Mac."""
+    ref, integ = call.get("filed") or "", call.get("integration") or ""
+    if not ref or not integ:
+        return ""
+    root, m = (_manifests() if manifests is None else manifests).get(integ) or (None, {})
+    if not root:
+        return ""
+    tpl = m.get("hub_url")
+    if isinstance(tpl, str) and "{ref}" in tpl and tpl.startswith(("https://", "http://", "file://")):
+        return tpl.replace("{ref}", quote(ref.lstrip("/"), safe="/"))
+    for p in (os.path.join(root, "hub", ref), os.path.join(root, ref)):
+        p = os.path.normpath(p)
+        if p.startswith(root + os.sep) and os.path.isfile(p):
+            return url_for(p)
+    return ""
 
 
 def _secs(ts):
@@ -181,13 +228,26 @@ def build(adir=None, start=""):
     hands a file:// URL to a browser (`open`), so the call to open is baked into the page as well."""
     adir = os.path.abspath(adir or audio_dir())
     calls = load_calls(adir)
-    data = json.dumps(calls, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026") \
-        .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    mans = _manifests()
+    for c in calls:
+        c["hub"] = hub_link(c, mans)
+    # Fast first paint: the list data (no transcripts) is parsed first; each transcript is its own JSON block after the
+    # page script, parsed only when that call is opened or a search needs it.
+    index = [{k: v for k, v in c.items() if k != "lines"} for c in calls]
+    tx = "".join(f'<script type="application/json" id="tx-{i}">{_js(c["lines"])}</script>\n' for i, c in enumerate(calls))
     out = os.path.join(adir, "index.html")
     os.makedirs(adir, exist_ok=True)
+    parts = {"__START__": json.dumps(start or ""), "__DATA__": _js(index), "__TX__": tx}
+    page = re.sub(r"__(?:START|DATA|TX)__", lambda m: parts[m.group(0)], TEMPLATE)   # one pass: data never re-scanned
     with open(out, "w", encoding="utf-8") as f:
-        f.write(TEMPLATE.replace("__START__", json.dumps(start or "")).replace("__DATA__", data))
+        f.write(page)
     return out
+
+
+def _js(v):
+    """JSON safe inside a <script> block: no "<", ">", "&" or U+2028/9 can end it or confuse the parser."""
+    return json.dumps(v, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026") \
+        .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def browser():
@@ -232,8 +292,8 @@ TEMPLATE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Call Library</title>
 <style>
-:root{--bg:#fafafa;--panel:#fff;--fg:#0a0a0b;--ink2:#3f3f46;--mute:#71717a;--line:#e4e4e7;--sel:#f4f4f5;--me:#2563eb;--mebg:#eff4ff;--mebd:#d6e2fb;--thembg:#f4f4f5;--btn:#f4f4f5;--abg:#fafafa;--abd:#2563eb}
-@media(prefers-color-scheme:dark){:root{--bg:#0a0a0b;--panel:#111113;--fg:#f4f4f5;--ink2:#d4d4d8;--mute:#8e8e97;--line:#27272a;--sel:#1c1c1f;--me:#6b9bff;--mebg:#15203a;--mebd:#243558;--thembg:#1c1c1f;--btn:#1c1c1f;--abg:#111113;--abd:#6b9bff}.line.me .bub,.line.them .bub{color:var(--fg)}}
+:root{--bg:#fafafa;--panel:#fff;--fg:#0a0a0b;--ink2:#3f3f46;--mute:#71717a;--line:#e4e4e7;--sel:#f4f4f5;--me:#2563eb;--mebg:#eff4ff;--mebd:#d6e2fb;--thembg:#f4f4f5;--btn:#f4f4f5;--abg:#fafafa;--abd:#2563eb;--mark:#fde68a}
+@media(prefers-color-scheme:dark){:root{--bg:#0a0a0b;--panel:#111113;--fg:#f4f4f5;--ink2:#d4d4d8;--mute:#8e8e97;--line:#27272a;--sel:#1c1c1f;--me:#6b9bff;--mebg:#15203a;--mebd:#243558;--thembg:#1c1c1f;--btn:#1c1c1f;--abg:#111113;--abd:#6b9bff;--mark:#715a1a}.line.me .bub,.line.them .bub{color:var(--fg)}}
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;background:var(--bg);color:var(--fg);height:100vh;display:flex;-webkit-font-smoothing:antialiased}
 #side{width:340px;min-width:260px;border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column}
@@ -281,68 +341,136 @@ code{background:var(--btn);padding:2px 6px;border-radius:5px;word-break:break-al
 .form{display:grid;gap:6px;margin:8px 0}.form input,.form textarea,.form select,.btns select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
 .nav{display:flex;gap:6px;margin-top:8px}.nav button.on{background:var(--sel)}
 .empty{color:var(--mute);padding:40px;text-align:center}
+#fil{width:100%;margin-top:6px;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:13px}
+.item .sn{color:var(--ink2);font-size:12px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item .sn .ts{color:var(--mute);font-variant-numeric:tabular-nums;margin-right:4px}
+mark{background:var(--mark);color:inherit;border-radius:3px;padding:0 1px}mark.cur{outline:2px solid var(--me);outline-offset:0}
+a.btn{font:inherit;padding:5px 12px;border:1px solid var(--line);background:var(--btn);color:var(--fg);border-radius:8px;text-decoration:none;display:inline-block}
+.btns .mc{color:var(--mute);font-size:13px;align-self:center}
+.keys{color:var(--mute);font-size:11px;margin-top:6px}
 @media(max-width:700px){body{flex-direction:column;height:auto}#side{width:auto;max-height:45vh;border-right:0;border-bottom:1px solid var(--line)}#main{padding:16px}.line .ts{width:48px}}
 </style></head><body>
-<aside id="side"><header><h1>Call Library</h1><button id="tog" title="Hide sidebar ([)">&lsaquo;</button><div class="nav" style="margin:0 0 8px"><button id="bcalls">Calls</button><button id="bprep">Prep</button></div><input id="q" type="search" placeholder="Search company, summary, transcript"></header><div id="list"></div></aside>
+<aside id="side"><header><h1>Call Library</h1><button id="tog" title="Hide sidebar ([)">&lsaquo;</button><div class="nav" style="margin:0 0 8px"><button id="bcalls">Calls</button><button id="bprep">Prep</button></div><input id="q" type="search" placeholder="Search company, summary, transcript (/)" autocomplete="off"><select id="fil" aria-label="Filter by company or project"></select><div class="keys">j / k next and previous call &middot; / search &middot; Enter next match</div></header><div id="list"></div></aside>
 <button id="exp" title="Show sidebar ([)">&rsaquo;</button>
 <main id="main"><div class="wrap" id="view"></div></main>
+<script type="application/json" id="data">__DATA__</script>
 <script>
-const CALLS=__DATA__;
+const CALLS=JSON.parse(document.getElementById("data").textContent);
 let START=__START__;
 const $=s=>document.querySelector(s);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
-const hay=CALLS.map(c=>(c.company+" "+c.participants+" "+c.summary.join(" ")+" "+c.lines.map(l=>l[2]).join(" ")).toLowerCase());
-const first=c=>(c.summary.find(s=>/^[-*] /.test(s))||c.summary[0]||"").replace(/^[-*] /,"");
+const IDX=new Map(CALLS.map((c,i)=>[c.id,i]));
+const unb=t=>String(t||"").replace(/\*\*([^*]+)\*\*/g,"$1");
+const first=c=>unb((c.summary.find(s=>/^[-*] /.test(s))||c.summary[0]||"").replace(/^[-*] /,""));
 const when=c=>c.started>1e9?new Date(c.started*1000).toLocaleString([],{dateStyle:"medium",timeStyle:"short"}):(c.date||"unknown date");
+// Transcripts are separate JSON blocks after this script, parsed on demand (fast first paint with many calls).
+const TX=[];
+function lines(i){if(TX[i])return TX[i];const t=document.getElementById("tx-"+i);if(!t)return null;try{return TX[i]=JSON.parse(t.textContent)}catch(e){return TX[i]=[]}}
+const loading=()=>document.readyState==="loading";
+const HAY=[];
+function hay(i){if(HAY[i]!=null)return HAY[i];const c=CALLS[i],L=lines(i);
+  const h=(c.company+" "+(c.project||"")+" "+c.participants+" "+c.summary.join(" ")+" "+(L||[]).map(l=>l[2]).join(" ")).toLowerCase();
+  if(L)HAY[i]=h;return h}
+let Q=[],QRE=null;
+const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+function setQ(){Q=[...new Set($("#q").value.trim().toLowerCase().split(/\s+/).filter(Boolean))];QRE=Q.length?new RegExp(Q.map(esc).sort((a,b)=>b.length-a.length).join("|"),"gi"):null}
+function hl(p,t){t=String(t==null?"":t);if(!QRE){p.append(t);return}
+  QRE.lastIndex=0;let k=0,m;
+  while((m=QRE.exec(t))){if(!m[0].length){QRE.lastIndex++;continue}if(m.index>k)p.append(t.slice(k,m.index));p.append(el("mark",0,m[0]));k=m.index+m[0].length}
+  if(k<t.length)p.append(t.slice(k))}
+function rich(p,t){String(t).split(/(\*\*[^*]+\*\*)/).forEach(s=>{if(/^\*\*[^*]+\*\*$/.test(s)){const b=el("b");hl(b,s.slice(2,-2));p.append(b)}else if(s)hl(p,s)})}
+let FIL="";try{FIL=localStorage.getItem("callrec.filter")||""}catch(e){}
+function fillFilter(){
+  const F=$("#fil"),cos=[...new Set(CALLS.map(c=>c.company))].sort((a,b)=>a.localeCompare(b)),ps=[...new Set(CALLS.map(c=>c.project).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
+  const o=(v,t)=>{const x=el("option",0,t);x.value=v;return x};
+  F.append(o("","All calls"));
+  if(cos.length){const g=el("optgroup");g.label="Company";cos.forEach(v=>g.append(o("c:"+v,v)));F.append(g)}
+  if(ps.length){const g=el("optgroup");g.label="Project";ps.forEach(v=>g.append(o("p:"+v,v)));F.append(g)}
+  if(![...F.options].some(x=>x.value===FIL))FIL="";F.value=FIL;F.hidden=CALLS.length<2}
+const passF=c=>!FIL||(FIL.startsWith("c:")?c.company===FIL.slice(2):c.project===FIL.slice(2));
 let cur=decodeURIComponent(location.hash.slice(1));
+let VIS=[],SHOWN=0,ITEMS=new Map(),MARKS=[],MI=0;const CHUNK=80;
+function snippet(i){const L=lines(i);if(!L)return null;
+  const l=L.find(l=>l[1]!=="@assist"&&Q.some(w=>String(l[2]).toLowerCase().includes(w)))||L.find(l=>Q.some(w=>String(l[2]).toLowerCase().includes(w)));
+  if(!l)return null;const t=String(l[2]),at=Q.reduce((m,w)=>{const p=t.toLowerCase().indexOf(w);return p>=0&&(m<0||p<m)?p:m},-1),a=Math.max(0,at-40);
+  const d=el("div","sn");if(l[0])d.append(el("span","ts",l[0]));hl(d,(a?"…":"")+t.slice(a,a+160));return d}
+function item(i){const c=CALLS[i],d=el("div","item"+(c.id===cur?" sel":""));
+  d.append(el("div","t",c.company),el("div","m",when(c)+(c.duration?" · "+c.duration:"")+(c.project?" · "+c.project:"")),el("div","s",first(c)));
+  if(Q.length){const s=snippet(i);if(s)d.append(s)}
+  d.onclick=()=>{location.hash=encodeURIComponent(c.id)};ITEMS.set(c.id,d);return d}
+function more(n){const L=$("#list"),f=document.createDocumentFragment();n=Math.min(n,VIS.length);while(SHOWN<n)f.append(item(VIS[SHOWN++]));L.append(f)}
 function renderList(){
-  const q=$("#q").value.trim().toLowerCase(),L=$("#list");L.textContent="";
-  let n=0;
-  CALLS.forEach((c,i)=>{
-    if(q&&!hay[i].includes(q))return;n++;
-    const d=el("div","item"+(c.id===cur?" sel":""));
-    d.append(el("div","t",c.company),el("div","m",when(c)+(c.duration?" \u00b7 "+c.duration:"")),el("div","s",first(c)));
-    d.onclick=()=>{location.hash=encodeURIComponent(c.id)};
-    L.append(d);
-  });
-  if(!n)L.append(el("div","empty",CALLS.length?"No matches":"No calls yet"));
+  const L=$("#list");L.textContent="";SHOWN=0;ITEMS=new Map();
+  VIS=[];CALLS.forEach((c,i)=>{if(passF(c)&&(!Q.length||Q.every(w=>hay(i).includes(w))))VIS.push(i)});
+  if(!VIS.length){L.append(el("div","empty",CALLS.length?"No matches":"No calls yet"));return}
+  more(Math.max(CHUNK,VIS.indexOf(IDX.get(cur))+1));
 }
+$("#list").addEventListener("scroll",()=>{const L=$("#list");if(SHOWN<VIS.length&&L.scrollTop+L.clientHeight>L.scrollHeight-600)more(SHOWN+CHUNK)},{passive:true});
+function markSel(){
+  ITEMS.forEach((d,id)=>d.classList.toggle("sel",id===cur));
+  const p=VIS.indexOf(IDX.get(cur));if(p>=SHOWN)more(p+1);
+  const d=ITEMS.get(cur);if(d)d.scrollIntoView({block:"nearest"})}
+function step(dx){if(!VIS.length)return;const p=VIS.indexOf(IDX.get(cur)),n=p<0?0:Math.max(0,Math.min(VIS.length-1,p+dx));
+  if(p===n&&p>=0)return;location.hash=encodeURIComponent(CALLS[VIS[n]].id)}
+function jump(k){if(!MARKS.length)return;if(MARKS[MI])MARKS[MI].classList.remove("cur");MI=(k%MARKS.length+MARKS.length)%MARKS.length;
+  const m=MARKS[MI];m.classList.add("cur");m.scrollIntoView({block:"center"});const mc=$("#mc");if(mc)mc.textContent=MARKS.length===1?"1 match":(MI+1)+" of "+MARKS.length+" matches"}
 function isMe(c,name){const n=name.toLowerCase();return n==="me"||n==="you"||c.me.toLowerCase().split(/\s+/).includes(n)||n.split(/\s+/)[0]===c.me.toLowerCase()}
+async function copy(btn,text,label){try{await navigator.clipboard.writeText(text)}catch(e){const t=el("textarea");t.value=text;document.body.append(t);t.select();document.execCommand("copy");t.remove()}btn.textContent="Copied";setTimeout(()=>btn.textContent=label,1500)}
+function summaryText(c){
+  const head=(c.company==="Personal"?"Personal call":"Call with "+c.company)+" — "+when(c);
+  return [head,""].concat(c.summary.map(s=>unb(s.replace(/^## /,"")))).join("\n").trim()}
 function renderCall(){
-  const V=$("#view");V.textContent="";
-  const c=CALLS.find(x=>x.id===cur);
-  if(!c){V.append(el("div","empty","Select a call"));return}
-  V.append(el("h2",0,c.company),el("div","meta",[when(c),c.duration,c.participants].filter(Boolean).join(" \u00b7 ")));
+  const V=$("#view");V.textContent="";MARKS=[];MI=0;
+  const i=IDX.get(cur),c=CALLS[i];
+  if(!c){V.append(el("div","empty",VIS.length?"Select a call":""));return}
+  V.append(el("h2",0,c.company),el("div","meta",[when(c),c.duration,c.project,c.participants].filter(Boolean).join(" · ")));
   V.append(el("h3",0,"Summary"));
   const s=el("div","card");
   if(!c.summary.length)s.append(el("p",0,"No summary."));
   let ul=null;
   c.summary.forEach(t=>{
-    if(/^[-*] /.test(t)){if(!ul){ul=el("ul");s.append(ul)}ul.append(el("li",0,t.slice(2)))}
-    else{ul=null;s.append(el("p",0,t.replace(/^## /,"")))}
+    if(/^[-*] /.test(t)){if(!ul){ul=el("ul");s.append(ul)}const li=el("li");rich(li,t.slice(2));ul.append(li)}
+    else{ul=null;const p=el("p");rich(p,t.replace(/^## /,""));s.append(p)}
   });
   V.append(s);
-  const b=el("div","btns"),rv=el("button",0,"Reveal in Finder"),cp=el("button",0,"Copy transcript"),pa=el("code",0,c.path);
-  pa.hidden=true;
+  const b=el("div","btns"),rv=el("button",0,"Reveal in Finder"),cs=el("button",0,"Copy summary"),cp=el("button",0,"Copy transcript"),pa=el("code",0,c.path);
+  pa.hidden=true;cs.id="copysum";
   rv.onclick=()=>{pa.hidden=!pa.hidden};
-  const text=c.lines.map(l=>l[1]==="@assist"?"["+l[0]+"] Assist \u00b7 "+l[3]+": "+l[2]:"["+l[0]+"] "+l[1]+": "+l[2]).join("\n");
-  cp.onclick=async()=>{try{await navigator.clipboard.writeText(text)}catch(e){const t=el("textarea");t.value=text;document.body.append(t);t.select();document.execCommand("copy");t.remove()}cp.textContent="Copied";setTimeout(()=>cp.textContent="Copy transcript",1500)};
-  b.append(rv,cp);V.append(b,pa);
+  cs.onclick=()=>copy(cs,summaryText(c),"Copy summary");
+  cp.onclick=()=>copy(cp,(lines(i)||[]).map(l=>l[1]==="@assist"?"["+l[0]+"] Assist · "+l[3]+": "+l[2]:"["+l[0]+"] "+l[1]+": "+l[2]).join("\n"),"Copy transcript");
+  b.append(rv,cs,cp);
+  if(c.hub){const a=el("a","btn","Open in hub");a.href=c.hub;a.target="_blank";a.rel="noopener";a.title=c.filed;a.id="hublink";b.append(a)}
+  let fp=null;
+  if(c.followup){const fb=el("button",0,"Follow-up draft (not sent)");fb.id="fubtn";fp=el("div","meta");fp.hidden=true;fp.id="fupath";
+    if(c.followup.subject)fp.append(el("div",0,"Subject: "+c.followup.subject));
+    const a=el("a",0,c.followup.draft);a.href="file://"+c.followup.draft.split("/").map(encodeURIComponent).join("/");a.target="_blank";a.rel="noopener";
+    const cd=el("code");cd.append(a);fp.append(cd);fb.title="Drafted from the summary; nothing was sent";
+    fb.onclick=()=>{fp.hidden=!fp.hidden};b.append(fb)}
+  const mc=el("span","mc");mc.id="mc";b.append(mc);
+  V.append(b,pa);if(fp)V.append(fp);
   V.append(el("h3",0,"Transcript"));
-  c.lines.forEach(l=>{
+  const T=el("div");V.append(T);
+  const fill=()=>{const L=lines(i);
+    if(!L){if(loading()){T.append(el("div","empty","Loading transcript…"));document.addEventListener("DOMContentLoaded",()=>{if(cur===c.id){T.textContent="";fill()}},{once:true});return}}
+    transcript(T,c,L||[]);
+    if(Q.length){MARKS=[...V.querySelectorAll("mark")];mc.textContent=MARKS.length?MARKS.length+(MARKS.length===1?" match":" matches"):"No matches in this call";if(MARKS.length)jump(0)}};
+  fill();
+}
+function transcript(V,c,L){
+  L.forEach(l=>{
     if(l[1]==="@assist"){
       const r=el("div","ar"),t=el("span","tx");
       r.title="Click to expand";r.append(el("span","badge "+l[3],l[3]),el("span","lbl","Assist"),t);
-      if(l[4])t.append(el("b",0,l[4]+(l[5]?" \u2192 ":"")));
-      t.append(document.createTextNode(l[5]));
+      if(l[4]){const bb=el("b");hl(bb,l[4]+(l[5]?" → ":""));t.append(bb)}
+      hl(t,l[5]);
       r.onclick=()=>r.classList.toggle("open");V.append(r);return}
     const mt=/^(.*?)\s*\((to assistant|muted)\)$/.exec(l[1]),nm=mt?mt[1]:l[1],ptt=mt&&mt[2]==="to assistant",mu=mt&&mt[2]==="muted";
     const r=el("div","line "+(isMe(c,nm)?"me":"them")+(mu?" muted":"")),bb=el("div","bub"+(ptt?" ptt":""));
     const nb=el("b",0,nm);if(ptt)nb.append(el("span","tag ptt","To assistant"));if(mu)nb.append(el("span","tag","muted"));
-    bb.append(nb,el("span",0,l[2]));
+    const sp=el("span");hl(sp,l[2]);bb.append(nb,sp);
     r.append(el("div","ts",l[0]),bb);V.append(r);
   });
-  if(!c.lines.length)V.append(el("div","empty","No transcript."));
+  if(!L.length)V.append(el("div","empty","No transcript."));
 }
 const HTTP=location.protocol==="http:";
 let SCOPE="";
@@ -388,17 +516,40 @@ async function renderPrep(){
   V.append(fi);
 }
 function route(){
-  if(location.hash==="#prep"){renderList();renderPrep();return}
-  if(START&&!location.hash&&CALLS.some(c=>c.id===START))history.replaceState(null,"","#"+encodeURIComponent(START));
+  if(location.hash==="#prep"){cur="";markSel();renderPrep();return}
+  if(START&&!location.hash&&IDX.has(START))history.replaceState(null,"","#"+encodeURIComponent(START));
   START="";
-  cur=decodeURIComponent(location.hash.slice(1));if(!cur&&CALLS.length&&innerWidth>700)cur=CALLS[0].id;renderList();renderCall();$("#main").scrollTop=0}
+  cur=decodeURIComponent(location.hash.slice(1));if(!cur&&VIS.length&&innerWidth>700)cur=CALLS[VIS[0]].id;
+  markSel();renderCall();if(!MARKS.length)$("#main").scrollTop=0}
 function setCol(on,save){document.body.classList.toggle("nocol",on);if(save){try{localStorage.setItem("callrec.sidebar",on?"collapsed":"open")}catch(e){}}}
 try{setCol(localStorage.getItem("callrec.sidebar")==="collapsed")}catch(e){}
 $("#tog").onclick=()=>setCol(true,true);$("#exp").onclick=()=>setCol(false,true);
-addEventListener("keydown",e=>{if(e.key==="["&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!/^(INPUT|TEXTAREA|SELECT)$/.test((e.target||{}).tagName||"")){e.preventDefault();setCol(!document.body.classList.contains("nocol"),true)}});
+let qt=0;
+function onQ(){setQ();renderList();
+  if(location.hash==="#prep")return;
+  if(Q.length&&VIS.length&&!VIS.includes(IDX.get(cur))&&innerWidth>700){history.replaceState(null,"","#"+encodeURIComponent(CALLS[VIS[0]].id));cur=CALLS[VIS[0]].id}
+  markSel();renderCall()}
+$("#q").addEventListener("input",()=>{clearTimeout(qt);qt=setTimeout(()=>{if(loading())document.addEventListener("DOMContentLoaded",onQ,{once:true});else onQ()},CALLS.length>300?150:0)});
+$("#fil").onchange=()=>{FIL=$("#fil").value;try{localStorage.setItem("callrec.filter",FIL)}catch(e){}onQ()};
+addEventListener("keydown",e=>{
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  if(e.target===$("#q")){
+    if(e.key==="Enter"){e.preventDefault();clearTimeout(qt);if(!Q.length||Q.join(" ")!==$("#q").value.trim().toLowerCase().split(/\s+/).filter(Boolean).join(" "))onQ();else jump(MI+(e.shiftKey?-1:1))}
+    else if(e.key==="Escape"){e.preventDefault();$("#q").value="";onQ();$("#q").blur()}
+    return}
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test((e.target||{}).tagName||"")||(e.target||{}).isContentEditable)return;
+  if(e.key==="["){e.preventDefault();setCol(!document.body.classList.contains("nocol"),true);return}
+  if(location.hash==="#prep")return;
+  if(e.key==="j"||e.key==="ArrowDown"){e.preventDefault();step(1)}
+  else if(e.key==="k"||e.key==="ArrowUp"){e.preventDefault();step(-1)}
+  else if(e.key==="/"){e.preventDefault();$("#q").focus();$("#q").select()}
+  else if((e.key==="n"||e.key==="N")&&MARKS.length){e.preventDefault();jump(MI+(e.key==="n"?1:-1))}
+});
 $("#bprep").onclick=()=>{location.hash="prep"};$("#bcalls").onclick=()=>{location.hash=""};
-$("#q").oninput=renderList;addEventListener("hashchange",route);route();
-</script></body></html>
+addEventListener("hashchange",route);
+fillFilter();setQ();renderList();route();
+</script>
+__TX__</body></html>
 """
 
 if __name__ == "__main__":

@@ -205,3 +205,194 @@ def test_to_assistant_and_muted(tmp_path):
     assert c[3][1] == "Nate (muted)"
     html = open(cl.build(str(tmp_path))).read()
     assert "To assistant" in html and ".tag" in html and "muted" in html
+
+
+# ---------------------------------------------------------------- project filter, hub link, data blocks, controls
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_user_config(tmp_path, monkeypatch):
+    """Never read the real ~/.config/call-recorder/config.json (its registered projects) from a test."""
+    monkeypatch.setattr(cl, "CONFIG", str(tmp_path / "no-config.json"))
+
+
+def filed(root, cid, started, company="Acme", project="storage", ref="calls/nate/2026-10-23-1405-acme.com.md",
+          summary="- **Who:** Dana Ruiz (ops lead, Acme)\n- **They need:** a rent-roll review", text="hello there"):
+    d = root / cid
+    d.mkdir()
+    (d / "transcript.md").write_text(
+        f"# Call with {company}\n\n- company: {company}\n- date: 2026-10-23 10:00 EDT\n- duration: 5 min\n"
+        f"- participants: A, B\n- recorded by: Nate\n\n## Summary\n\n{summary}\n\n## Transcript\n\n"
+        f"[00:00:07] **Nate:** {text}\n\n[00:00:09] **Them:** We need a quote for the storage facility by Friday.\n")
+    (d / "meta.json").write_text(json.dumps({"id": cid, "started": started, "key": company.lower() + ".com", "label": company,
+                                             "project": project, "integration": "fractional-ops" if ref else None,
+                                             "filed": ref}))
+    return d
+
+
+def register(tmp_path, manifest, hub_files=()):
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    (repo / ".callrecorder.json").write_text(json.dumps(manifest))
+    for f in hub_files:
+        p = repo / f
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# record")
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"projects": [str(repo)]}))
+    cl.CONFIG = str(cfg)
+    return repo
+
+
+def test_project_and_integration_fields(tmp_path):
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    filed(calls, "c1", 1)
+    filed(calls, "c2", 2, company="Beta", project="", ref=None)
+    by = {c["id"]: c for c in cl.load_calls(str(calls))}
+    assert by["c1"]["project"] == "storage" and by["c1"]["integration"] == "fractional-ops"
+    assert by["c1"]["filed"].startswith("calls/nate/")
+    assert by["c2"]["project"] == "" and by["c2"]["integration"] == "" and by["c2"]["filed"] == ""
+    assert by["c1"]["followup"] is None
+
+
+def test_followup_draft_field(tmp_path):
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    d = filed(calls, "c1", 1)
+    m = json.loads((d / "meta.json").read_text())
+    m["followup"] = {"draft": "/x/outbox/replies/C1-20261023-1405.txt", "subject": "Next steps", "to": "a@b.c", "at": 5}
+    (d / "meta.json").write_text(json.dumps(m))
+    filed(calls, "c2", 2, company="Beta")
+    (calls / "c2" / "meta.json").write_text(json.dumps({"id": "c2", "started": 2, "followup": {"draft": 7}}))
+    by = {c["id"]: c for c in cl.load_calls(str(calls))}
+    assert by["c1"]["followup"] == {"draft": "/x/outbox/replies/C1-20261023-1405.txt", "subject": "Next steps"}
+    assert by["c2"]["followup"] is None
+    html = open(cl.build(str(calls))).read()
+    assert "Follow-up draft (not sent)" in html and '"a@b.c"' not in html
+
+
+def test_hub_link_template(tmp_path):
+    register(tmp_path, {"name": "fractional-ops", "hub_url": "https://github.com/x/fo/blob/main/hub/{ref}"})
+    c = {"filed": "calls/nate/2026-10-23 1405-acme.com.md", "integration": "fractional-ops"}
+    assert cl.hub_link(c) == "https://github.com/x/fo/blob/main/hub/calls/nate/2026-10-23%201405-acme.com.md"
+
+
+def test_hub_link_local_file_and_none(tmp_path):
+    repo = register(tmp_path, {"name": "fractional-ops"}, hub_files=["hub/calls/nate/a.md"])
+    assert cl.hub_link({"filed": "calls/nate/a.md", "integration": "fractional-ops"}) == \
+        cl.url_for(str(repo / "hub/calls/nate/a.md"))
+    assert cl.hub_link({"filed": "calls/nate/missing.md", "integration": "fractional-ops"}) == ""
+    assert cl.hub_link({"filed": "../../etc/passwd", "integration": "fractional-ops"}) == ""
+    assert cl.hub_link({"filed": "", "integration": "fractional-ops"}) == ""          # not filed
+    assert cl.hub_link({"filed": "calls/nate/a.md", "integration": "other"}) == ""     # project not registered
+    assert cl.hub_link({"filed": "calls/nate/a.md", "integration": "fractional-ops"}, manifests={}) == ""
+
+
+def test_build_hub_link_in_page(tmp_path):
+    register(tmp_path, {"name": "fractional-ops", "hub_url": "https://example.test/hub/{ref}"})
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    filed(calls, "c1", 1)
+    html = open(cl.build(str(calls))).read()
+    assert '"hub": "https://example.test/hub/calls/nate/2026-10-23-1405-acme.com.md"' in html
+    assert "Open in hub" in html
+
+
+def test_data_blocks_escaped(tmp_path):
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    filed(calls, "c1", 1, text="</script><script>alert(1)</script> & x", summary="- a </script> b")
+    html = open(cl.build(str(calls))).read()
+    assert '<script type="application/json" id="data">' in html and '<script type="application/json" id="tx-0">' in html
+    assert html.count("</script>") == html.count("<script")      # nothing from the data closes a block
+    assert "\\u003c/script\\u003e" in html and "\\u0026" in html
+    assert cl._js(["a\u2028b\u2029"]) == '["a\\u2028b\\u2029"]'
+    data = html.split('id="data">', 1)[1].split("</script>", 1)[0]
+    idx = json.loads(data)
+    assert idx[0]["summary"] == ["- a </script> b"] and "lines" not in idx[0]
+    tx = json.loads(html.split('id="tx-0">', 1)[1].split("</script>", 1)[0])
+    assert tx[0][2].startswith("</script>")
+
+
+def test_placeholders_in_data_are_not_expanded(tmp_path):
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    filed(calls, "c1", 1, text="say __DATA__ and __TX__ and __START__")
+    html = open(cl.build(str(calls))).read()
+    assert "say __DATA__ and __TX__ and __START__" in html
+
+
+def test_new_controls_present(tmp_path):
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    filed(calls, "c1", 1)
+    html = open(cl.build(str(calls))).read()
+    for s in ('id="fil"', "Copy summary", "Open in hub", '"mark"', "callrec.filter", '"j"', '"k"',
+              "Enter next match", "scrollIntoView", "JSON.parse"):
+        assert s in html, s
+
+
+# ---------------------------------------------------------------- the page itself, headless (skipped without playwright)
+def test_page_in_browser(tmp_path):
+    pw = pytest.importorskip("playwright.sync_api")
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    for i, (co, proj) in enumerate([("Acme", "storage"), ("Beta", "insurance"), ("Gamma", "storage")]):
+        filed(calls, f"c{i}", 100 + i, company=co, project=proj, ref=None,
+              text=f"hello from {co}" + (" with a rent roll question" if co == "Beta" else ""))
+    path = cl.build(str(calls))
+    try:
+        p = pw.sync_playwright().start()
+        b = p.chromium.launch()
+    except Exception as e:  # no browser installed
+        pytest.skip(f"no chromium: {e}")
+    try:
+        pg = b.new_page(viewport={"width": 1200, "height": 800})
+        errs = []
+        pg.on("pageerror", lambda e: errs.append(str(e)))
+        pg.add_init_script("window.__clip='';navigator.clipboard.writeText=async t=>{window.__clip=t}")
+        pg.goto(cl.url_for(path))
+        pg.wait_for_selector("#list .item.sel")
+        sel = lambda: pg.eval_on_selector("#list .item.sel .t", "e=>e.textContent")  # noqa: E731
+        assert sel() == "Gamma"                                    # newest first, selected
+        assert pg.eval_on_selector("#view h2", "e=>e.textContent") == "Gamma"
+        on = lambda co: pg.wait_for_function(  # noqa: E731
+            "co=>(document.querySelector('#list .item.sel .t')||{}).textContent===co"
+            "&&document.querySelector('#view h2').textContent===co", arg=co)
+        pg.keyboard.press("j"); on("Beta")
+        pg.keyboard.press("j"); on("Acme")
+        pg.keyboard.press("j"); pg.wait_for_timeout(100); on("Acme")   # stops at the end
+        pg.keyboard.press("k"); on("Beta")
+        assert pg.eval_on_selector("#view li b", "e=>e.textContent") == "Who:"   # **bold** label rendered as <b>
+        pg.click("#copysum")
+        pg.wait_for_function("window.__clip.length>0")
+        clip = pg.evaluate("window.__clip")
+        assert clip.startswith("Call with Beta \u2014 ") and "- Who: Dana Ruiz" in clip and "**" not in clip
+        # search: list narrows, snippet + call view highlighted with <mark>
+        pg.keyboard.press("/")
+        pg.keyboard.type("Roll QUESTION")                          # all words, any case
+        pg.wait_for_function("document.querySelectorAll('#list .item').length===1")
+        assert sel() == "Beta"
+        assert pg.eval_on_selector("#list .item .sn mark", "e=>e.textContent.toLowerCase()") in ("roll", "question")
+        marks = pg.eval_on_selector_all("#view mark", "m=>m.map(x=>x.textContent.toLowerCase())")
+        assert "roll" in marks and "question" in marks and "match" in pg.eval_on_selector("#mc", "e=>e.textContent")
+        pg.keyboard.press("Enter")
+        assert pg.eval_on_selector_all("#view mark.cur", "m=>m.length") == 1
+        pg.keyboard.press("Escape")
+        pg.wait_for_function("document.querySelectorAll('#list .item').length===3")
+        assert pg.eval_on_selector_all("#view mark", "m=>m.length") == 0
+        # filter by project and by company, persisted across a reload
+        pg.select_option("#fil", "p:storage")
+        pg.wait_for_function("document.querySelectorAll('#list .item').length===2")
+        assert pg.eval_on_selector_all("#list .item .t", "m=>m.map(x=>x.textContent)") == ["Gamma", "Acme"]
+        pg.select_option("#fil", "c:Beta")
+        pg.wait_for_function("document.querySelectorAll('#list .item').length===1")
+        pg.reload()
+        pg.wait_for_selector("#list .item")
+        assert pg.eval_on_selector_all("#list .item", "m=>m.length") == 1 and pg.input_value("#fil") == "c:Beta"
+        assert not errs, errs
+    finally:
+        b.close()
+        p.stop()
