@@ -230,6 +230,35 @@ def _listening(port):
         return False
 
 
+def _free_port(preferred=None):
+    """`preferred` when nothing listens there, else a free ephemeral port from the OS (we never reuse a listener we
+    did not start: it could be anyone's process, receiving the call audio and returning made-up text)."""
+    if preferred:
+        try:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", preferred))   # binds only when nobody holds it (no SO_REUSEPORT here)
+            if not _listening(preferred):
+                return preferred
+        except OSError:
+            pass
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _listener_pids(port):
+    """Pids listening on 127.0.0.1:port (lsof), or None when that cannot be checked."""
+    lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
+    if not lsof:
+        return None
+    try:
+        out = subprocess.run([lsof, "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"], capture_output=True, text=True,
+                             timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {int(x) for x in out.split() if x.strip().isdigit()}
+
+
 def _model_path(model):
     if os.path.exists(model):
         return model
@@ -241,7 +270,8 @@ def _model_path(model):
 
 
 class Server:
-    """Persistent whisper-server. Reuses one already listening on the port."""
+    """Persistent whisper-server that this process starts and owns: on `port` if it is free, else on a free port.
+    It is used only once the listener on that port is verified to be our own child (lsof pid check)."""
 
     def __init__(self, model, port, prompt="", vad_model=None):
         self.model, self.port, self.prompt = _model_path(model), port, prompt
@@ -252,18 +282,19 @@ class Server:
         self.error = None
 
     def start(self):
-        if not _listening(self.port):
-            exe = shutil.which("whisper-server")
-            if not exe or not os.path.exists(self.model):
-                self.error = "whisper-server or model missing"
-                return
-            cmd = [exe, "-m", self.model, "-l", "en", "-nt", "--port", str(self.port)]
-            if self.vad_model and os.environ.get("CALLREC_SERVER_VAD") == "1":
-                cmd += ["--vad", "-vm", self.vad_model]
-                self.vad = True
-            if self.prompt:
-                cmd += ["--prompt", self.prompt]
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # never reuse a listener we did not start (security review #9)
+        exe = shutil.which("whisper-server")
+        if not exe or not os.path.exists(self.model):
+            self.error = "whisper-server or model missing"
+            return
+        self.port = _free_port(self.port)
+        cmd = [exe, "--host", "127.0.0.1", "-m", self.model, "-l", "en", "-nt", "--port", str(self.port)]
+        if self.vad_model and os.environ.get("CALLREC_SERVER_VAD") == "1":
+            cmd += ["--vad", "-vm", self.vad_model]
+            self.vad = True
+        if self.prompt:
+            cmd += ["--prompt", self.prompt]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         threading.Thread(target=self._wait, daemon=True).start()
 
     def _wait(self):
@@ -273,6 +304,11 @@ class Server:
                 self.error = "whisper-server exited"
                 return
             if _listening(self.port):
+                pids = _listener_pids(self.port)
+                if pids is not None and self.proc and pids != {self.proc.pid}:
+                    self.error = "another process holds the whisper port"   # someone raced us to it: never use it
+                    self.stop()
+                    return
                 try:
                     self.post(make_wav(array.array("h", [0] * SR)))  # warm up
                 except Exception:

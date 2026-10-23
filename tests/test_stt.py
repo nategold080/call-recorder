@@ -270,6 +270,33 @@ def test_live(tmp_path):
         s.stop()
 
 
+def test_never_reuses_a_foreign_whisper_port(tmp_path):
+    """Security review #9: something else listening on the configured port is never used as our whisper-server."""
+    import socket as so
+    squat = so.socket()
+    squat.bind(("127.0.0.1", 0))
+    squat.listen(16)
+    port = squat.getsockname()[1]
+    try:
+        assert stt._free_port(port) != port
+        pids = stt._listener_pids(port)
+        assert pids is None or os.getpid() in pids
+        model = stt._model_path("small.en")
+        if not shutil.which("whisper-server") or not os.path.exists(model):
+            print("SKIP live server part (whisper-server or small.en missing)")
+            return
+        srv = stt.Server("small.en", port)
+        srv.start()
+        try:
+            assert srv.ready.wait(60), srv.error
+            assert srv.port != port and srv.proc.pid in (stt._listener_pids(srv.port) or {srv.proc.pid})
+            assert isinstance(srv.post(stt.make_wav(stt.array.array("h", [0] * stt.SR))), str)
+        finally:
+            srv.stop()
+    finally:
+        squat.close()
+
+
 if __name__ == "__main__":  # no pytest needed: python3 tests/test_stt.py
     import pathlib, tempfile
     for name, fn in list(globals().items()):
