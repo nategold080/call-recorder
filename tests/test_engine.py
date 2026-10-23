@@ -265,7 +265,7 @@ def test_filler_title_is_question():
     eng.on_cmd({"cmd": "down"})
     clk.adv(2)
     eng.tick()
-    assert cards(out)[-1]["kind"] == "FILLER" and cards(out)[-1]["title"] == "When do you ship?"
+    assert cards(out)[-1]["kind"] == "FILLER" and cards(out)[-1]["title"] == ""   # no raw question before the final title
     llm.gate.set()
     eng.join()
     clk.adv(1)
@@ -548,7 +548,7 @@ def test_ack_on_question_and_down():
     assert [m["type"] for m in out if m["type"] in ("ack", "ack_clear", "card")] == ["card"] and eng.ack is None
     out.clear()
     eng.on_cmd({"cmd": "down"})                              # down: ack at once, filler at 1.7 s replaces it
-    assert out[0]["type"] == "ack" and out[0]["title"] == "What is the price?"
+    assert out[0]["type"] == "ack" and out[0]["title"] == "" and out[0]["state"] == "waiting_question"
     clk.adv(1.8); eng.tick()
     assert cards(out)[-1]["kind"] == "FILLER" and eng.ack is None
     llm.gate.set(); eng.join()
@@ -629,7 +629,7 @@ def test_manual_route_no_ack_ptt_ack():
     out.clear()
     eng.on_cmd({"cmd": "ptt_down"}); clk.adv(1.0); eng.on_cmd({"cmd": "ptt_up"})
     eng.join()
-    assert [m["title"] for m in out if m["type"] == "ack"] == ["what is our pricing?"]
+    assert [m["title"] for m in out if m["type"] == "ack"] == [""]
 
 
 def test_push_to_ask_answer_is_sayable():
@@ -797,7 +797,7 @@ def test_033329_down_mid_sentence_binds_to_full_question():
     utt(eng, clk, full)
     eng.join(); clk.adv(1); eng.tick()
     assert llm.prompts and llm.prompts[-1].endswith("Question to answer: " + full)
-    assert [m["title"] for m in out if m["type"] == "ack"][-1] in (full, "synthetic test line")
+    assert all(m["title"] == "" for m in out if m["type"] == "ack") and not any(full in str(m) for m in out)
     assert cards(out)[-1]["title"] == "synthetic test line"
     # no final within the wait: answer what was heard
     eng2, clk2, out2 = mk_live(llm=FakeLLM("[general] Quite fast."), config={"assist_bind_wait": 0.2})
@@ -822,7 +822,7 @@ def test_033329_card_title_is_the_question_answered():
     eng.on_cmd({"cmd": "down"}); eng.join(); clk.adv(1); eng.tick()
     a = cards(out)[-1]
     assert a["kind"] == "ANSWER" and a["title"] == "synthetic test line" and "Q:" not in a["text"]
-    assert [m["title"] for m in out if m["type"] == "ack"][-1] == "synthetic test line"
+    assert [m["title"] for m in out if m["type"] == "ack"][-1] == ""
     assert eng.log.cards[-1]["title"] == "synthetic test line"
     assert E.split_q("Q: How mu") is None and E.split_q("Q") is None and E.split_q("Quarterly, yes")[0] == ""
     assert "First line: 'Q: '" in eng.prompt("x") and "Q: " in E.ANSWER_SYSTEM

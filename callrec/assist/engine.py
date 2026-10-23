@@ -442,15 +442,18 @@ class Engine:
     # ------------------------------------------------------------ acknowledgement
     def _ack(self, title, state=None, job=None):
         """Show at once that a question was heard: the panel puts `title` in the question band and pulsing dots in
-        the answer area until the next card replaces it (or ack_clear). Never while you browse history. `state`
-        "waiting_question": a ↓ bound to a question still being spoken; the title stays empty until the final.
+        the answer area until the next card replaces it (or ack_clear). Never while you browse history. `title` is
+        not shown (no raw question before the condensed title); `state` "waiting_question": a ↓ bound to a question
+        still being spoken, with no ack deadline until the final.
         Every ack has an end state: `job`'s answer replaces it, or tick() fails that job (NO_ANSWER) or clears it."""
         if self._browsing():
             return None
         self.ack_n += 1
         now = self.clock()
         waiting = state == "waiting_question"
-        self.ack = {"id": f"k_{self.ack_n}", "title": self._title(title), "state": state, "job": job, "sent": now,
+        # The raw question never reaches the panel: the ack stays the placeholder ("Waiting for the end of the
+        # question...") until the card carries the condensed title and the answer together.
+        self.ack = {"id": f"k_{self.ack_n}", "title": "", "state": "waiting_question", "job": job, "sent": now,
                     "deadline": None if waiting else now + ACK_TIMEOUT}
         self._emit(self._ack_msg())
         return self.ack["id"]
@@ -964,13 +967,8 @@ class Engine:
             if job.utterance is None:
                 job.utterance = q
             e = job.entry
-            if e is not None and e["kind"] == "FILLER" and e["title"] != self._title(q):
-                e["title"] = self._title(q)
-                self._update_shown(e, force=True)
             if job.trigger == "ptt" and not job.cancel.is_set():   # the question is known now: show it was heard
                 job.kid = self._ack(q, job=job)
-            elif self._ack_of(job) and (self.ack["title"] != self._title(q) or self.ack["state"]):
-                self._retitle_ack(q)                        # a bound down: the band now shows the full question
             self._arm_ack(job)                              # the answer budget starts now
         if job.filler_at is not None and getattr(self.fillers, "choose", None) and getattr(self.fillers, "decider", None):
             self._spawn(self._choose_filler, job, q)
@@ -985,8 +983,6 @@ class Engine:
             if sq[0] and not job.q:
                 with self.lock:
                     job.q = sq[0]
-                    if self._ack_of(job):
-                        self._retitle_ack(job.q)
             r = parse_answer(sq[1])
             if r and SELF_REF.search(r[1]):
                 self._reject(job, "self_reference")
@@ -1053,15 +1049,11 @@ class Engine:
             partial = (e.get("text") or "").strip() if e is not None and e.get("kind") == "ANSWER" else ""
             body = f"{partial} (cut off. ⌃⌥↓ to retry.)" if partial else NO_ANSWER
             src = (e or {}).get("source", "") if partial else ""
-            self._answer_text(job, src, body, streaming=False)   # a held filler is swapped by tick() as usual
+            self._answer_text(job, src, body, streaming=False, failed=True)   # a held filler is swapped by tick() as usual
             self._event("answer_failed", why=why, trigger=job.trigger, utterance=job.utterance or "")
             if self.job is job:
                 self.job = None
             job.cancel.set()
-
-    def _retitle_ack(self, q):
-        self.ack["title"], self.ack["state"], self.ack["sent"] = self._title(q), None, self.clock()
-        self._emit(self._ack_msg())
 
     def _choose_filler(self, job, q):
         try:
@@ -1080,7 +1072,7 @@ class Engine:
     def _hold_s(self):
         return float(self.cfg.get("assist_filler_hold", FILLER_HOLD))
 
-    def _answer_text(self, job, src, body, streaming, held=False):
+    def _answer_text(self, job, src, body, streaming, held=False, failed=False):
         now = self.clock()
         if BAD_ANSWER.search(body) or (streaming and BAD_START.match(body)):
             return                                      # never show "didn't catch that" style text
@@ -1096,7 +1088,7 @@ class Engine:
             if e is not None:                           # filler replaced: log it as its own card
                 e["t_done"] = now
                 self._log_card(e)
-            n = {"id": f"a_{job.gen}", "kind": "ANSWER", "source": src, "title": self._title(job.q or job.utterance), "text": body,
+            n = {"id": f"a_{job.gen}", "kind": "ANSWER", "source": src, "title": self._title(job.q if failed else job.q or job.utterance), "text": body,
                  "streaming": streaming, "trigger": job.trigger, "utterance": job.utterance or "",
                  "t_trigger": job.t_trigger, "t_first": now, "t_done": now, "mode": self.mode}
             if e is not None:
@@ -1182,7 +1174,7 @@ class Engine:
             if (job and job.filler_at is not None and now >= job.filler_at and job.entry is None and not job.cancel.is_set()
                     and not job.waiting):
                 f = job.filler_text or (self.fillers.pick(job.utterance or None) if self.fillers else "One moment...")
-                e = self._new_entry("FILLER", f"f_{job.gen}", "", self._title(job.utterance or job.hint), f, "filler",
+                e = self._new_entry("FILLER", f"f_{job.gen}", "", self._title(job.q), f, "filler",
                                     job.t_trigger, job.utterance or "")
                 job.entry = e
                 self._add(e)
@@ -1202,7 +1194,7 @@ class Engine:
         if h is not None and h.held and h.entry is not None and (not h.cancel.is_set() or h.failed):
             # a failed answer's NO_ANSWER held behind a fresh filler still lands (else "One moment..." stays up)
             held, h.held = h.held, None
-            self._answer_text(h, *held, held=True)
+            self._answer_text(h, *held, held=True, failed=h.failed)
 
     def close(self):
         with self.lock:

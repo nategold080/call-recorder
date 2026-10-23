@@ -290,6 +290,38 @@ def test_engine_restart_clears_ack():
     eng.llm.gate.set(); eng.join()
 
 
+# ---------------------------------------------------------------- no raw question before the final title
+def test_raw_question_never_sent_before_final_title():
+    raw = "Hey so I was wondering, what is your SLA for support on the enterprise plan?"
+    llm = FakeLLM("Q: Support SLA?\n[docs] Four hours. Always.", gated=True)
+    eng, clk, out = mk(llm=llm)
+    utt(eng, clk, raw)
+    out.clear()
+    eng.on_cmd({"cmd": "down"})
+    clk.adv(1.0); eng.tick()                                 # decided, routing/condensing still pending
+    assert out and all(m["type"] == "ack" and m["title"] == "" and m.get("state") == "waiting_question" for m in out)
+    llm.gate.set()
+    eng.join()
+    assert not any(raw in str(m) for m in out)               # the raw text is in no message at all
+    cs = cards(out)
+    assert cs and all(c["title"] == "Support SLA?" for c in cs) and eng.ack is None and resolved(out)
+
+
+def test_filler_and_no_answer_carry_no_raw_question():
+    raw = "Hey so what is your SLA for support on the enterprise plan?"
+    eng, clk, out = mk(llm=RaisingLLM(gated=True))
+    utt(eng, clk, raw)
+    out.clear()
+    eng.on_cmd({"cmd": "down"})
+    clk.adv(2); eng.tick()                                   # the 1.7 s filler still comes, without the raw title
+    assert cards(out)[-1]["kind"] == "FILLER" and cards(out)[-1]["title"] == ""
+    eng.llm.gate.set()
+    eng.join()
+    clk.adv(2); eng.tick()
+    assert cards(out)[-1]["text"] == E.NO_ANSWER and cards(out)[-1]["title"] == ""
+    assert not any(raw in str(m) for m in out)
+
+
 if __name__ == "__main__":  # no pytest needed
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
