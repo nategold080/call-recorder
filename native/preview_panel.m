@@ -93,6 +93,26 @@ int main(int argc, const char *argv[]) {
     Assist *o = [Assist new];
     [o showOffHint];
     snap(o, dir, [v8 stringByAppendingString:@"-off-hint"], NSAppearanceNameAqua);
+    // v9: sentence mode puts each sentence / clause on its own line; the waiting-for-the-question placeholder
+    Assist *v = [Assist new];
+    [v buildPanel];
+    @try { [v setValue:@YES forKey:@"noDebounce"]; } @catch (NSException *x) {}  // fit at once (no run loop here)
+    [v handle:@{@"type": @"state", @"mode": @"manual", @"format": @"sentences", @"pos": @1, @"total": @1}];
+    [v handle:@{@"type": @"card", @"id": @"s1", @"kind": @"ANSWER", @"source": @"our docs", @"title": q, @"text":
+                  @"Calls past four seconds roll to the AI receptionist, e.g. after hours. It books, reschedules and quotes "
+                   "pricing from your docs: about 2.5 times faster than voicemail. Anything else goes to the on-call manager; "
+                   "nobody waits on hold. Setup takes an afternoon.", @"streaming": @NO, @"pos": @1, @"total": @1}];
+    snap(v, dir, [pre stringByAppendingString:@"v9-sentences"], NSAppearanceNameAqua);
+    [v handle:@{@"type": @"card", @"id": @"s2", @"kind": @"TERM", @"source": @"definition", @"title": @"EBITDA", @"text":
+                  @"Earnings before interest, taxes, depreciation and amortization. It shows operating profit before financing "
+                   "and accounting choices. Buyers often price a business as a multiple of it, e.g. 4 to 6 times.", @"streaming": @NO, @"pos": @2, @"total": @2}];
+    snap(v, dir, [pre stringByAppendingString:@"v9-definition"], NSAppearanceNameAqua);
+    [v handle:@{@"type": @"ack", @"id": @"k_9", @"title": @"", @"state": @"waiting_question"}];
+    [[v valueForKey:@"dots"] setValue:@(M_PI / 2 + 0.9) forKey:@"phase"];
+    snap(v, dir, [pre stringByAppendingString:@"v9-waiting-light"], NSAppearanceNameAqua);
+    snap(v, dir, [pre stringByAppendingString:@"v9-waiting-dark"], NSAppearanceNameDarkAqua);
+    [v handle:@{@"type": @"ack", @"id": @"k_9", @"title": @"What does onboarding look like for a three-location practice?"}];
+    snap(v, dir, [pre stringByAppendingString:@"v9-waiting-then-question"], NSAppearanceNameAqua);
     (void)p;
     for (NSString *k in @[@"LiveAssistPanelBase", @"LiveAssistPanelSize", @"NSWindow Frame LiveAssistPanel"]) [ud removeObjectForKey:k];
   }

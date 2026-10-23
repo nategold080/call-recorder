@@ -28,7 +28,7 @@ exits non-zero on failure. All imports are lazy so `callrec` without assist stil
 
 | key | default | meaning |
 |---|---|---|
-| `assist_default` | `true` | Live assist on for every new recording ("Live Assist by default"; `core.DEFAULTS`) |
+| `assist_default` | `true` | Live assist on for every new recording matched to a project integration ("Live Assist by default"; `core.DEFAULTS`). Personal and unmatched calls start with it off: nothing goes to OpenAI or Claude unless you turn it on |
 | `assist_decider` | `"auto"` | `"auto"` (OpenAI Decisions if `OPENAI_API_KEY`, else Jev via OpenRouter/TypeSafe, else haiku), `"openai_decisions"`, `"jev"`, `"haiku"` |
 | `assist_decision_timeout` | `2.0` | Seconds before an HTTP decision gives up (labels then use the local rule; routing is NONE) |
 | `assist_bind_wait` | `6.0` | Seconds ↓ pressed while Them is speaking waits for that utterance's final text |
@@ -63,7 +63,7 @@ Each file is a JSON list of items.
 API:
 - `load_for_call(sid) -> {"cards": [...], "terms": [...]}`: merges the call, company and project scopes. Higher
   scopes win on duplicate `q`, and the result is ordered call, company, project. It reads `meta.json` (`integration`,
-  `key`) for the company and project scopes. Before the call is identified it uses the default project.
+  `key`) for the company and project scopes. A personal or not-yet-matched call uses only `project:personal` (never another project's prep).
 - `add(kind, q, a="", scope=None, source="prepared")`, `remove(id, scope=None)`, `items(scope)`, and
   `import_file(path, scope=None)`. `.csv` takes columns `type,question|term,answer|definition` (type `card`/`term`);
   `.md` takes `## Q` headings with the answer below for cards, and `- term: definition` lines (definition optional) before the first heading or under a `## Terms`, `## Vocabulary` or `## Glossary` heading
@@ -101,6 +101,20 @@ priority; mic utterances queue behind it. Events (`wall` = `time.time()`, `t` = 
 - `{"type":"partial","track":"sys","text","t0","wall"}`: about every 1.0 s while the other side speaks
 - `{"type":"utterance","track","text","t0","t1","wall","end_wall"}`: `end_wall` is when speech ended (the latency
   origin).
+
+**Open (security review #9, for the `stt.py` owner; native has no whisper code):** `LiveSTT` must not reuse whatever
+listens on 127.0.0.1:`assist_whisper_port`. Another local user or app can bind 8178 first, receive every utterance's
+audio and return made-up "Them" text. Reuse a listener only if it is the pid we spawned (kept in a pid file under
+`~/.cache/call-recorder`, 0600, checked with `kill(pid, 0)` treating ESRCH as dead) and it answers a health check with
+the expected server/model signature; otherwise start our own server on a free ephemeral port (bind port 0) and
+terminate any stale server we own. The native app sets `umask(077)`, which the Python children it spawns inherit.
+
+**Recorder gaps (native, for the transcript owner):** after an audio-device change (AirPods, default output or input
+switching) the recorder retries a failed restart after 0.5, 1, 2, 4 s, then every 5 s, while the other track keeps
+recording; each attempt is logged to stderr. Every failed stretch is in `recorder.json` as
+`"gaps": [{"track":"sys"|"mic","start","end","seconds","attempts","error"[,"unrecovered":true]}]`, start/end in seconds
+on the tracks' clock (the WAV holds silence there; `end` is null while still down). The transcript can show
+"(audio gap 3 s)" at `start`.
 
 ## LLM (`llm.py`)
 
@@ -167,7 +181,16 @@ sessions, the router and the socket server.
   the question). If MANUAL, `assist_filler` is on and no text has arrived `assist_filler_delay` s after the press, a
   FILLER card shows. The answer replaces it in place, but if its first text arrives sooner than
   `assist_filler_hold` (0.6 s) after the filler was shown, the answer is held until the filler has been visible 0.6 s
-  (simplest option: no stacked cards, no flash).
+  (simplest option: no stacked cards, no flash). Bound to a question still being spoken, ↓ sends
+  `{"type":"ack","id","title":"","state":"waiting_question"}` and nothing else (no partial title, no filler, no
+  answer) until the final text exists; then the ack is resent with the final title and the answer streams (a filler
+  can show no sooner than 0.8 s after the final).
+- Figure guard (`guard_figures`): a generated answer may state a price, amount, percentage or duration only when the
+  same number is in the call so far, the context (without prep-card answers), the terms, or a prep card relevant to
+  this question (the card shown for this utterance, word overlap with its question, or the same topic family:
+  pricing, timeline). Any other sentence with a figure is cut while streaming and at the end; nothing left -> "We
+  quote per customer once we know what you need." for pricing, else a "we'd scope it with you first" line. Logged as
+  `figures_cut`.
 - AUTO answers ONLY a `business_question_to_us`. A final Them utterance that passes `is_question` (and is not small
   talk) starts the answer hidden and, in parallel, the decision step (`Engine.label`). Any other label drops it
   without a trace: no ack, no card, nothing in history (logged as `auto_label`). The ack appears only after the
@@ -221,8 +244,12 @@ sessions, the router and the socket server.
 
 Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
 the recording call, and `off` stops it. While it runs, `state.json` has
-`"assist": {"sid","pid","sock","mode","format"}`, removed on exit. `cli.start`/`cli.resume` spawn it when
-`assist_default` is true. It stops when the recording stops.
+`"assist": {"sid","pid","sock","mode","format"}`, removed on exit. `cli.start`/`cli.resume` spawn
+`callrec assist auto <sid>` when `assist_default` is true: it waits (at most 20 s) for the call to be identified and
+runs the engine only when the call is matched to a project integration (`engine.matched`). One engine at a time:
+`run`/`auto` hold an exclusive flock on `~/.cache/call-recorder/assist.lock`; a second one exits. Each answer has an
+8 s budget in `ClaudeSession.ask` (lock, warm-up and turn included); a stalled process is replaced in the
+background so the next answer works. It stops when the recording stops.
 
 ## Panel protocol (Unix socket `~/.cache/call-recorder/assist.sock`, JSON lines)
 
@@ -233,6 +260,10 @@ Engine to panel:
   streams in, at most every 50 ms). The panel shows ANSWER as "ANSWER · generated".
 - `{"type":"ack","id":"k_N","title"}`: the question was heard. The panel shows `title` in the question band and
   pulsing dots in the answer area. Any `card` message drops it.
+  With `"state":"waiting_question"` and an empty title (↓ pressed while the other side is still mid-question) the
+  panel shows a calm "Waiting for the end of the question…" over the dots at a fixed compact size; the real ack (with
+  the title) or the card replaces it in place. The panel debounces resizes (about every 150 ms, eased) and a streaming
+  card only grows, a line ahead, so it resizes once rather than on every word.
 - `{"type":"ack_clear","id":"k_N"}`: drop that ack if it is still shown (the previous card or the idle text returns).
 - `{"type":"bye"}`
 

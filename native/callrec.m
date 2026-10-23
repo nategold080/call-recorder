@@ -653,19 +653,111 @@ static NSString *start_sys(void) {
   return nil;
 }
 
+static void stop_mic(void) {
+  if (!engine) return;
+  [engine.inputNode removeTapOnBus:0];
+  [engine stop];
+  engine = nil;
+}
+
+// ------------------------------------------------ device-change restarts (retry with backoff, gaps in recorder.json)
+// A restart after a device change (AirPods connect / disconnect, default output or input switching) can fail while the
+// new device is still coming up. The track is never given up on: retry after 0.5, 1, 2, 4 s, then every 5 s, while the
+// other track keeps recording. Each failed stretch is a "gap" in recorder.json, {track, start, end|null, seconds,
+// attempts, error}, start/end in seconds on the tracks' clock (the WAV holds silence there), so the transcript can say
+// "(audio gap 3 s)". Test hooks (CALLREC_TEST=1 only): CALLREC_FAIL_SYS=N / CALLREC_FAIL_MIC=N fail the next N
+// restarts of that track with an injected error; SIGUSR1 / SIGUSR2 simulate an output / input device change.
+static NSMutableArray *gaps;               // the recorder.json "gaps" list
+static NSUInteger restartGen[2];           // [0] sys, [1] mic: bumps on every device change; stale retries drop out
+static int injectFail[2];
+static double retry_delay(int attempt) {   // attempt 1 failed -> wait 0.5 s, then 1, 2, 4, then every 5 s
+  static const double d[] = {0.5, 1, 2, 4};
+  return attempt >= 1 && attempt <= 4 ? d[attempt - 1] : 5;
+}
+static NSMutableDictionary *open_gap(NSString *track) {
+  for (NSMutableDictionary *g in gaps) if ([g[@"track"] isEqual:track] && [g[@"end"] isKindOfClass:NSNull.class]) return g;
+  return nil;
+}
+static double track_clock(void) { return round((host_now() - recT0) * 10) / 10; }
+static void restart_failed(BOOL isMic, double changedAt, int attempt, NSUInteger gen, NSString *e);
+static void restart_track(BOOL isMic, double changedAt, int attempt, NSUInteger gen) {
+  int k = isMic ? 1 : 0;
+  if (gen != restartGen[k]) return;  // a newer device change took over
+  NSString *name = isMic ? @"mic" : @"sys";
+  NSString *e;
+  if (injectFail[k] > 0) {
+    injectFail[k]--;
+    if (isMic) stop_mic(); else stop_sys();
+    e = @"injected failure (CALLREC_FAIL)";
+  } else if (isMic) {
+    stop_mic();
+    e = start_mic();
+    if (e) stop_mic();
+  } else {
+    stop_sys();
+    e = start_sys();
+  }
+  NSMutableDictionary *g = open_gap(name);
+  if (!e) {
+    info[name] = @"ok";
+    if (attempt > 1 || g) emsg([NSString stringWithFormat:@"%@ restart attempt %d ok", name, attempt]);
+    if (g) {
+      double end = track_clock();
+      g[@"end"] = @(end);
+      g[@"seconds"] = @(round((end - [g[@"start"] doubleValue]) * 10) / 10);
+      g[@"attempts"] = @(attempt);
+    }
+    save_info();
+    return;
+  }
+  restart_failed(isMic, changedAt, attempt, gen, e);
+}
+static void restart_failed(BOOL isMic, double changedAt, int attempt, NSUInteger gen, NSString *e) {
+  NSString *name = isMic ? @"mic" : @"sys";
+  NSMutableDictionary *g = open_gap(name);
+  emsg([NSString stringWithFormat:@"%@ restart attempt %d failed: %@ (retrying in %.1f s)", name, attempt, e, retry_delay(attempt)]);
+  info[name] = [NSString stringWithFormat:@"retrying: %@", e];
+  if (!g) {
+    g = [@{@"track": name, @"start": @(changedAt), @"end": [NSNull null]} mutableCopy];
+    [gaps addObject:g];
+  }
+  g[@"attempts"] = @(attempt);
+  g[@"error"] = e;
+  info[@"gaps"] = gaps;
+  save_info();
+  if ([e hasPrefix:@"unsupported"]) return;  // the OS can't do it: retrying won't help
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(retry_delay(attempt) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    restart_track(isMic, changedAt, attempt + 1, gen);
+  });
+}
+static void device_changed(BOOL isMic) {
+  int k = isMic ? 1 : 0;
+  NSUInteger gen = ++restartGen[k];
+  emsg([NSString stringWithFormat:@"%@ device changed: restarting", isMic ? @"input" : @"output"]);
+  restart_track(isMic, track_clock(), 1, gen);
+}
+
 static void finish(int code) {
+  for (int k = 0; k < 2; k++) restartGen[k]++;  // no retries after this
   if (engine) [engine stop];
   stop_sys();
   [micT sync]; [sysT sync];
   NSMutableDictionary *open = [muteSpans.lastObject[@"end"] isKindOfClass:NSNull.class] ? muteSpans.lastObject : nil;
   if (open) { open[@"end"] = @(round((host_now() - recT0) * 10) / 10); save_mute(); }
+  for (NSMutableDictionary *g in gaps)  // still down at the end: the gap runs to the end of the recording
+    if ([g[@"end"] isKindOfClass:NSNull.class]) {
+      g[@"end"] = @(track_clock());
+      g[@"seconds"] = @(round(([g[@"end"] doubleValue] - [g[@"start"] doubleValue]) * 10) / 10);
+      g[@"unrecovered"] = @YES;
+    }
   info[@"stopped"] = @([[NSDate date] timeIntervalSince1970]);
   save_info();
   exit(code);
 }
 
 static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
-  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                             attributes:@{NSFilePosixPermissions: @0700} error:nil];
   NSString *sfx = segment >= 2 ? [NSString stringWithFormat:@".%d", segment] : @"";  // a resumed call: segment files
   NSString *(^file)(NSString *, NSString *) = ^(NSString *base, NSString *ext) {
     return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@.%@", base, sfx, ext]];
@@ -675,20 +767,26 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
   mutePath = file(@"mute", @"json");
   partPath = file(@"participants", @"json");
   muteSpans = [NSMutableArray array];
-  info = [@{@"pid": @(getpid()), @"started": @([[NSDate date] timeIntervalSince1970]), @"mic": @"off", @"sys": @"off", @"segment": @(MAX(1, segment)),
+  gaps = [NSMutableArray array];
+  if ([NSProcessInfo.processInfo.environment[@"CALLREC_TEST"] isEqual:@"1"]) {
+    injectFail[0] = [NSProcessInfo.processInfo.environment[@"CALLREC_FAIL_SYS"] intValue];
+    injectFail[1] = [NSProcessInfo.processInfo.environment[@"CALLREC_FAIL_MIC"] intValue];
+  }
+  info = [@{@"gaps": gaps, @"pid": @(getpid()), @"started": @([[NSDate date] timeIntervalSince1970]), @"mic": @"off", @"sys": @"off", @"segment": @(MAX(1, segment)),
             @"mic_permission": mic_status(), @"sys_permission": tcc_status(@"kTCCServiceAudioCapture")} mutableCopy];
   if (sys) {
     sysT = [[Track alloc] initWithPath:file(@"sys", @"wav") t0:t0];
     NSString *err = start_sys();
     info[@"sys"] = err ?: @"ok";
-    if (err) emsg(err);
-    // Follow the output device (AirPods connect, speakers to headphones): rebuild the tap; the gap becomes silence.
+    if (err) {
+      emsg(err);
+      if (![err hasPrefix:@"unsupported"]) restart_failed(NO, 0, 1, restartGen[0], err);  // keep trying; a gap from 0
+    }
+    // Follow the output device (AirPods connect, speakers to headphones): rebuild the tap, retrying until it works;
+    // the gap becomes silence.
     AudioObjectPropertyAddress a = addr(kAudioHardwarePropertyDefaultOutputDevice);
     AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, dispatch_get_main_queue(), ^(UInt32 n, const AudioObjectPropertyAddress *x) {
-      stop_sys();
-      NSString *e = start_sys();
-      info[@"sys"] = e ?: @"ok";
-      if (e) emsg(e);
+      device_changed(NO);
     });
   }
   if (mic) {
@@ -697,7 +795,11 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
       NSString *err = start_mic();
       info[@"mic"] = err ?: @"ok";
       info[@"mic_permission"] = mic_status();
-      if (err) emsg(err);
+      if (err) {
+        emsg(err);
+        stop_mic();
+        if (![mic_status() isEqual:@"denied"]) restart_failed(YES, track_clock(), 1, restartGen[1], err);  // no input yet: keep trying
+      }
       save_info();
     };
     if ([mic_status() isEqual:@"not asked"])
@@ -705,14 +807,24 @@ static int cmd_record(NSString *dir, BOOL mic, BOOL sys, int segment) {
     else go();
     [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:nil queue:NSOperationQueue.mainQueue
                                                   usingBlock:^(NSNotification *n) {  // input device changed: restart on the new one
-      [engine.inputNode removeTapOnBus:0];
-      [engine stop];
-      NSString *err = start_mic();
-      info[@"mic"] = err ?: @"ok";
+      if (n.object && n.object != engine) return;  // a stale engine from an earlier attempt
+      device_changed(YES);
     }];
   }
+  if ([NSProcessInfo.processInfo.environment[@"CALLREC_TEST"] isEqual:@"1"]) {  // simulated device changes (test only)
+    int us[] = {SIGUSR1, SIGUSR2};
+    if (!sources) sources = [NSMutableArray array];
+    for (int i = 0; i < 2; i++) {
+      signal(us[i], SIG_IGN);
+      dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, us[i], 0, dispatch_get_main_queue());
+      BOOL isMic = i == 1;
+      dispatch_source_set_event_handler(src, ^{ device_changed(isMic); });
+      dispatch_resume(src);
+      [sources addObject:src];
+    }
+  }
   save_info();
-  sources = [NSMutableArray array];
+  if (!sources) sources = [NSMutableArray array];
   int sigs[] = {SIGINT, SIGTERM, SIGHUP};
   for (int i = 0; i < 3; i++) {
     signal(sigs[i], SIG_IGN);
@@ -973,6 +1085,60 @@ static NSTextField *small_label(CGFloat size, NSFontWeight w, NSColor *c) {
 }
 
 #define COMPACT_SIZE NSMakeSize(380, 84)  // idle / the floor: about one question line plus one answer line
+// Sentence mode: one line per sentence, and a new line after a colon or semicolon that introduces a clause, so an
+// answer scans at a glance (each line still wraps if long). Never inside "2.5", "e.g." / "U.S." / "Dr.", "3:30" or a URL
+// (no space follows the mark there). A colon breaks only when at least three words follow it before the sentence ends.
+static NSString *sentence_lines(NSString *body) {
+  if (!body.length) return body;
+  static NSSet *abbr;
+  if (!abbr) abbr = [NSSet setWithArray:@[@"mr", @"mrs", @"ms", @"dr", @"prof", @"st", @"vs", @"etc", @"inc", @"ltd", @"co", @"corp",
+                                          @"jr", @"sr", @"approx", @"no", @"fig", @"est", @"dept", @"mt", @"ft", @"vol", @"jan", @"feb",
+                                          @"mar", @"apr", @"jun", @"jul", @"aug", @"sep", @"sept", @"oct", @"nov", @"dec"]];
+  NSUInteger n = body.length;
+  unichar *c = malloc(n * sizeof(unichar));
+  [body getCharacters:c range:NSMakeRange(0, n)];
+  NSCharacterSet *up = NSCharacterSet.uppercaseLetterCharacterSet, *dig = NSCharacterSet.decimalDigitCharacterSet;
+  NSString *closers = @"\"')]}\u201D\u2019", *openers = @"\"'([\u201C\u2018$";
+  NSMutableString *out = [NSMutableString stringWithCapacity:n + 16];
+  NSUInteger i = 0;
+  while (i < n) {
+    unichar ch = c[i];
+    BOOL end = ch == '.' || ch == '?' || ch == '!' || ch == 0x2026, clause = ch == ':' || ch == ';';
+    if (!end && !clause) { [out appendFormat:@"%C", ch]; i++; continue; }
+    NSUInteger j = i + 1;
+    if (end) while (j < n && (c[j] == '.' || c[j] == '?' || c[j] == '!' || c[j] == 0x2026 || [closers rangeOfString:[NSString stringWithFormat:@"%C", c[j]]].location != NSNotFound)) j++;
+    [out appendString:[NSString stringWithCharacters:c + i length:j - i]];
+    NSUInteger k = j;
+    while (k < n && (c[k] == ' ' || c[k] == '\t')) k++;
+    BOOL brk = k > j && k < n && c[k] != '\n';
+    if (brk && end) {
+      unichar nx = c[k];
+      brk = [up characterIsMember:nx] || [dig characterIsMember:nx] || [openers rangeOfString:[NSString stringWithFormat:@"%C", nx]].location != NSNotFound;
+      if (brk && ch == '.') {  // the word before the period: an abbreviation or an initial is not a sentence end
+        NSUInteger w = i;
+        while (w > 0 && c[w - 1] != ' ' && c[w - 1] != '\n' && c[w - 1] != '(') w--;
+        NSString *word = [NSString stringWithCharacters:c + w length:i - w];
+        NSString *bare = [word stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\"'(\u201C\u2018"]];
+        if ([bare containsString:@"."] || (bare.length == 1 && [up characterIsMember:[bare characterAtIndex:0]]) ||
+            [abbr containsObject:bare.lowercaseString] || [bare containsString:@"/"])
+          brk = NO;
+      }
+    } else if (brk && ch == ':') {  // only when a clause follows: three or more words before the sentence ends
+      int words = 0;
+      for (NSUInteger q = k; q < n && words < 3; q++) {
+        if (c[q] == '.' || c[q] == '?' || c[q] == '!' || c[q] == '\n' || c[q] == ';') { if (q + 1 >= n || c[q + 1] == ' ' || c[q + 1] == '\n') break; }
+        if (c[q] != ' ' && (q == k || c[q - 1] == ' ')) words++;
+      }
+      brk = words >= 3;
+    }
+    if (brk) [out appendString:@"\n"];
+    else [out appendString:[NSString stringWithCharacters:c + j length:k - j]];
+    i = k;
+  }
+  free(c);
+  return out;
+}
+
 #define OFF_HINT @"Turn on Live Assist (menu) to use this"
 #define OFF_HINT_PTT @"Turn on Live Assist to use push-to-ask"
 static BOOL offHintPtt;  // the standby hint was raised by the push-to-ask key
@@ -1016,6 +1182,10 @@ static NSString *const AX_WARN = @"Bare arrow keys need Accessibility (System Se
   BOOL fitting;     // a programmatic resize is in flight (its resize notifications must not re-fit)
   NSSize fitSize;   // the size last fitted to (0: none yet)
   NSString *fitId;  // the card that height was fitted for: a streaming card only grows, a new one may shrink
+  BOOL fitPending;  // a debounced fit is scheduled
+  double fitLast;   // when the last fit ran (host seconds)
+  BOOL fitAnimating;  // an animated resize toward fitSize is in flight
+  BOOL noDebounce;  // preview/tests: fit synchronously
 }
 
 - (instancetype)init {
@@ -1185,8 +1355,10 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   } else if ([type isEqual:@"ack"]) {
     ack = m;
     NSUInteger t = ++ackToken;
-    // The engine clears it after 10 s; this is the backup if that never arrives.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // The engine clears it after 10 s; this is the backup if that never arrives. Waiting for the other side to finish
+    // the question can take longer, so that placeholder gets more time.
+    double backup = [S(m[@"state"]) isEqual:@"waiting_question"] ? 45 : 10.5;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(backup * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       if (t == self->ackToken && self->ack) { self->ack = nil; [self render]; }
     });
     if (_armed && !panel.visible) [panel orderFrontRegardless];
@@ -1474,8 +1646,24 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 // it. HEIGHT: always the card's own, from the compact minimum up to 70% of the screen, then the answer scrolls; a
 // stale tall height is never kept. Growing snaps, so streamed words land below a still question; shrinking eases.
 // A streaming card never shrinks the panel (no bounce as the "…" comes and goes); a new card or a finished one may.
+// Debounced: at most one resize per ~150 ms (the first runs at once), so a streaming answer, or a placeholder replaced
+// by the real question and then its card, resizes once and smoothly instead of twitching on every word.
 - (void)fit {
   if (fitting || panel.inLiveResize) return;
+  if (noDebounce) { [self fitNow]; return; }
+  if (fitPending) return;
+  double wait = 0.15 - (host_now() - fitLast);
+  if (wait <= 0) { [self fitNow]; return; }
+  fitPending = YES;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    self->fitPending = NO;
+    [self fitNow];
+  });
+}
+- (BOOL)waitingQuestion { return ack && [S(ack[@"state"]) isEqual:@"waiting_question"] && !S(ack[@"title"]).length; }
+- (void)fitNow {
+  if (fitting || panel.inLiveResize) return;
+  fitLast = host_now();
   NSRect f = panel.frame;
   NSRect vis = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
   CGFloat room = NSMaxY(f) - NSMinY(vis);  // below the top edge, on screen
@@ -1496,25 +1684,32 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   }
   CGFloat h = ceil(MIN(maxH, MAX(minH, need)));
   w = ceil(w);
+  // Waiting for the end of the question: a fixed compact placeholder at your width, whatever came before.
+  if (self.waitingQuestion) { w = ceil(baseSize.width); h = ceil(MIN(maxH, MAX(minH, [self needForWidth:w]))); }
   NSDictionary *c = ack ? nil : card;
   BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
   NSString *cid = ack ? [@"ack:" stringByAppendingString:S(ack[@"id"]) ?: @""] : S(c[@"id"]) ?: @"";
-  if (streaming && [cid isEqual:fitId ?: @""]) { h = MAX(h, NSHeight(f)); w = MAX(w, NSWidth(f)); }
+  if (streaming && [cid isEqual:fitId ?: @""]) {  // streaming: stable; grow only when needed, a line ahead
+    if (h > NSHeight(f) + 0.5) h = MIN(maxH, h + 24);
+    h = MAX(h, NSHeight(f)); w = MAX(w, NSWidth(f));
+  }
   fitId = cid;
   BOOL same = fabs(h - NSHeight(f)) < 0.5 && fabs(w - NSWidth(f)) < 0.5;
   if (same) { fitSize = NSMakeSize(w, h); return; }
   BOOL shrink = h <= NSHeight(f) + 0.5 && w <= NSWidth(f) + 0.5;
-  if (shrink && fabs(h - fitSize.height) < 0.5 && fabs(w - fitSize.width) < 0.5) return;  // that shrink is already easing
+  if (fitAnimating && fabs(h - fitSize.height) < 0.5 && fabs(w - fitSize.width) < 0.5) return;  // already easing there
   fitSize = NSMakeSize(w, h);
   CGFloat x = round(NSMidX(f) - w / 2);
   x = MAX(NSMinX(vis), MIN(x, NSMaxX(vis) - w));
   NSRect to = NSMakeRect(x, NSMaxY(f) - h, w, h);
   fitting = YES;
-  if (shrink && panel.visible) {
+  if (panel.visible && !noDebounce) {  // grow or shrink, one short ease (top edge fixed)
+    fitAnimating = YES;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-      ctx.duration = 0.16;
+      ctx.duration = shrink ? 0.16 : 0.12;
+      ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
       [self->panel.animator setFrame:to display:YES];
-    } completionHandler:nil];
+    } completionHandler:^{ self->fitAnimating = NO; [self layout]; }];
   } else {
     [panel setFrame:to display:YES];
   }
@@ -1649,10 +1844,15 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSDictionary *c = ack ? nil : card;
   NSString *title = ack ? S(ack[@"title"]) : S(c[@"title"]), *body = S(c[@"text"]);
   BOOL term = [S(c[@"kind"]) isEqual:@"TERM"];  // the term itself is the heading, bigger than any question
+  // Waiting for the other side to finish the question (↓ pressed mid-sentence): a calm placeholder over the dots, at
+  // a fixed compact size; the real question, then its card, replace it in place.
+  BOOL waiting = self.waitingQuestion;
+  if (waiting) title = @"Waiting for the end of the question…";
   question.hidden = !title.length;
   question.stringValue = title ?: @"";
-  question.font = [NSFont systemFontOfSize:term ? 22 : 16 weight:NSFontWeightBold];
-  question.maximumNumberOfLines = term ? 2 : 3;
+  question.font = waiting ? [NSFont systemFontOfSize:14 weight:NSFontWeightRegular] : [NSFont systemFontOfSize:term ? 22 : 16 weight:NSFontWeightBold];
+  question.textColor = waiting ? NSColor.secondaryLabelColor : question_color();
+  question.maximumNumberOfLines = waiting ? 1 : term ? 2 : 3;
   autoDot.hidden = ![mode isEqual:@"auto"] || (ack && !title.length);
   dots.hidden = !ack;
 
@@ -1662,6 +1862,8 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
     body = [body stringByReplacingOccurrencesOfString:@"\\s*•\\s*" withString:@"\n• " options:NSRegularExpressionSearch range:NSMakeRange(0, body.length)];
     body = [body stringByReplacingOccurrencesOfString:@"(^|\\n)\\s*- " withString:@"$1• " options:NSRegularExpressionSearch range:NSMakeRange(0, body.length)];
     body = [body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  } else if (body) {
+    body = sentence_lines(body);  // answers and definitions: a line per sentence / clause (the panel height follows)
   }
   BOOL streaming = [c[@"streaming"] respondsToSelector:@selector(boolValue)] && [c[@"streaming"] boolValue];
   // The answer is the thing to read at a glance: bigger than the question, regular weight, near-black in light mode.
@@ -1791,14 +1993,33 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   env[@"PATH"] = [NSString stringWithFormat:@"%@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", NSHomeDirectory()];
   if (S(cfg[@"repo"])) env[@"PYTHONPATH"] = [cfg[@"repo"] stringByExpandingTildeInPath];
   t.environment = env;
+  // Drain the pipe on its own thread while the child runs: reading only at exit deadlocks once the child writes more
+  // than the pipe buffer (64 KB: a traceback, a verbose install-mic). The reply is delivered once both the output is
+  // at EOF and the child has exited.
   NSPipe *p = [NSPipe pipe];
   t.standardOutput = p; t.standardError = p;
-  t.terminationHandler = ^(NSTask *x) {
-    NSString *o = [[NSString alloc] initWithData:[p.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
-    dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(o, x.terminationStatus); });
-  };
+  dispatch_group_t g = dispatch_group_create();
+  __block NSData *outData = nil;
+  __block int status = -1;
+  NSFileHandle *rh = p.fileHandleForReading;
+  dispatch_group_enter(g);
+  dispatch_group_enter(g);
+  t.terminationHandler = ^(NSTask *x) { status = x.terminationStatus; dispatch_group_leave(g); };
   NSError *e = nil;
-  if (![t launchAndReturnError:&e]) [self alert:@"Could not run callrec" text:e.localizedDescription];
+  if (![t launchAndReturnError:&e]) {  // callers still hear back (and clear their busy flags); they show the error
+    NSString *msg = [@"Could not run callrec: " stringByAppendingString:e.localizedDescription ?: @"launch failed"];
+    if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(msg, 127); });
+    else [self alert:@"Could not run callrec" text:e.localizedDescription];
+    return;
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    outData = [rh readDataToEndOfFile];
+    dispatch_group_leave(g);
+  });
+  dispatch_group_notify(g, dispatch_get_main_queue(), ^{
+    NSString *o = [[NSString alloc] initWithData:outData ?: [NSData data] encoding:NSUTF8StringEncoding] ?: @"";
+    if (done) done(o, status);
+  });
 }
 
 - (void)loadIcons {
@@ -1841,19 +2062,27 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   if (!ax_trusted() && ![S(cfg[@"ax_prompted"]) isEqual:ver]) { [self setCfg:@"ax_prompted" to:ver]; ax_prompt(); }
 }
 
+// A pid from state.json is alive only if it is a real positive number and kill(pid, 0) succeeds or fails with EPERM
+// (exists, not ours). ESRCH, a missing pid, 0 or a negative value (kill(0/-n) signals a process group) is not alive.
+static BOOL pid_alive(id v) {
+  if (![v respondsToSelector:@selector(longLongValue)]) return NO;
+  long long n = [v longLongValue];
+  if (n <= 0 || n > INT32_MAX) return NO;
+  if (kill((pid_t)n, 0) == 0) return YES;
+  return errno == EPERM;
+}
 - (NSDictionary *)rec {
   NSDictionary *r = D(state[@"recording"]);
-  return (r && kill([r[@"pid"] intValue], 0) == 0) ? r : nil;
+  return (r && pid_alive(r[@"pid"])) ? r : nil;
 }
 // state.assist while its engine runs, else nil.
 - (NSDictionary *)assistState {
   NSDictionary *a = D(state[@"assist"]);
-  int pid = [a[@"pid"] respondsToSelector:@selector(intValue)] ? [a[@"pid"] intValue] : 0;
-  return (pid > 0 && kill(pid, 0) == 0) ? a : nil;
+  return (a && pid_alive(a[@"pid"])) ? a : nil;
 }
 - (NSDictionary *)processing {
   NSDictionary *p = D(state[@"processing"]);
-  return (p && kill([p[@"pid"] intValue], 0) == 0) ? p : nil;
+  return (p && pid_alive(p[@"pid"])) ? p : nil;
 }
 // The last stopped call, while it can still be resumed (state.last_stop within resume_window_min), else nil.
 - (NSDictionary *)lastStop {
@@ -2324,6 +2553,7 @@ static NSString *short_label(NSString *s) {
 
 // ---------------------------------------------------------------- main
 int main(int argc, const char *argv[]) {
+  umask(077);  // recordings, recorder.json, logs, panel.jsonl and sockets: owner-only (children inherit it)
   @autoreleasepool {
     NSMutableArray *a = [NSMutableArray array];
     for (int i = 1; i < argc; i++) if (strncmp(argv[i], "-psn_", 5)) [a addObject:@(argv[i])];
