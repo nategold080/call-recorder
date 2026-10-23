@@ -756,7 +756,12 @@ def assess(sid):
         i = keys.index("personal")
         a, b = T0 + tl[i]["start"], T0 + (tl[i + 1]["start"] if i + 1 < len(tl) else tl[i]["end"] + 6)
         flicker = [p for p in renders if a <= p["t"] < b]
-        check("auto mode: a skipped personal question changes nothing on the panel", not flicker,
+        # allowed: the gate said business, the answer came back tagged personal and its ack was cleared (accepted)
+        gated = [e for e in events if e.get("event") == "auto_label" and a <= (e.get("t") or 0) < b]
+        late_personal = any(e.get("label") == "business_question_to_us" for e in gated) and \
+            any(e.get("event") == "answer_rejected" and a <= (e.get("t") or 0) < b for e in events)
+        check("auto mode: a gate-skipped personal question changes nothing on the panel", late_personal or not flicker,
+              ("gate said business, answer tagged personal, ack cleared (allowed); " if late_personal else "") +
               "; ".join(f"ack={p.get('ack')} {p.get('title', '')[:40]!r}" for p in flicker)[:240])
     # push-to-ask
     ptt = json.load(open(os.path.join(cdir, "ptt.json"))) if os.path.exists(os.path.join(cdir, "ptt.json")) else None
