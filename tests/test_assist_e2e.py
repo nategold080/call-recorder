@@ -1,6 +1,7 @@
 """End-to-end live assist: real engine.run() wiring, real LiveSTT + whisper-server, real socket server, a panel client
 over the socket, injected FakeLLM. Optional second run with the real claude haiku. `python3 tests/test_assist_e2e.py`"""
 import array
+import contextlib
 import json
 import os
 import shutil
@@ -12,12 +13,13 @@ import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-SCRATCH = "/private/tmp/claude-501/-Users-nathangoldberg/0c2594ec-d4f1-4257-8865-a930cfca6bff/scratchpad/e2e"
+SCRATCH = os.environ.get("CALLREC_TEST_SCRATCH", os.path.join(tempfile.gettempdir(), "callrec-assist-tests"))
 SR = 16000
-PORT = 8193
+PORT = 0  # each test engine owns an ephemeral whisper listener
 CLIPS = ["What's your typical EBITDA add back on these deals?", "So what would something like this cost us?"]
 FAILS = []
 
@@ -161,12 +163,18 @@ def start_call(core, sid):
 
 
 def launch(sid, llm, router, sockp):
-    from callrec.assist import engine
+    from callrec.assist import decide, engine
     errs = []
 
     def go():
         try:
-            engine.run(sid, llm=llm, router=router)
+            # Inject all providers in the fake run, including labels/fillers. An
+            # installed API key must not turn a synthetic test into a network call.
+            dec = mock.Mock()
+            dec.decide.side_effect = lambda *a, **kw: decide.Decision(None, 0, 0, "test")
+            guard = mock.patch.object(decide, "make", return_value=dec) if llm is not None else contextlib.nullcontext()
+            with guard:
+                engine.run(sid, llm=llm, router=router)
         except BaseException as e:  # noqa: BLE001
             import traceback
             errs.append(traceback.format_exc())
@@ -184,18 +192,14 @@ def stop_call(core, t):
 
 
 def kill_children():
-    out = subprocess.run(["pgrep", "-f", f"whisper-server.*--port {PORT}"], capture_output=True, text=True).stdout.split()
-    for p in out:
-        try:
-            os.kill(int(p), signal.SIGKILL)
-        except OSError:
-            pass
+    # Only reap processes this test owns; never kill another engine by port.
     kids = subprocess.run(["pgrep", "-P", str(os.getpid())], capture_output=True, text=True).stdout.split()
     for p in kids:
         cmd = subprocess.run(["ps", "-o", "command=", "-p", p], capture_output=True, text=True).stdout
         if "claude" in cmd or "whisper" in cmd:
             try:
                 os.kill(int(p), signal.SIGKILL)
+                os.waitpid(int(p), 0)
             except OSError:
                 pass
 

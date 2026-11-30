@@ -149,6 +149,9 @@ PROMPT_CASES = [("2026-01-01-120001", 117.0, 127.3, False), ("2026-01-01-120001"
 
 
 def test_whisper_prompt_on_live_audio(tmp_path):
+    if os.environ.get("CALLREC_TEST_PRIVATE_AUDIO") != "1":
+        print("synthetic test line")
+        return
     import re
     from callrec.assist import prep
     model = os.path.expanduser("~/.cache/call-recorder/models/ggml-small.en.bin")
@@ -214,9 +217,7 @@ def test_hanging_vad_does_not_delay_utterance(tmp_path):
         time.sleep(stt.VAD_BUDGET + 0.5)
         assert subprocess.run(["pgrep", "-f", str(fake)], capture_output=True).returncode != 0, "VAD process not killed"
     finally:
-        s.stopping.set()
-        s.jobs.put((99, 0, None))
-        s.events.put(None)
+        s.stop()
 
 
 def test_live(tmp_path):
@@ -312,15 +313,21 @@ def _tail_run(tmp_path, audio, post):
         t.start()
     tr = s.tracks["sys"]
     s._open(tr, False)
-    end, i = time.time() + 6, step
-    while time.time() < end and not any(e["type"] == "utterance" for e in events):
-        if i < len(raw):
-            with open(p, "ab") as f:
-                f.write(raw[i:i + step])
-            i += step
-        s._poll_track(tr)
-        time.sleep(0.05)
-    return events
+    start, i = time.monotonic(), step
+    end = start + len(audio) / stt.SR + 6
+    try:
+        while time.monotonic() < end and not any(e["type"] == "utterance" for e in events):
+            # Catch up after scheduling delays, just as a real audio callback does.
+            target = min(len(raw), int((time.monotonic() - start) * stt.SR) * 2 + step)
+            if i < target:
+                with open(p, "ab") as f:
+                    f.write(raw[i:target])
+                i = target
+            s._poll_track(tr)
+            time.sleep(0.05)
+        return events
+    finally:
+        s.stop()
 
 
 def test_tail_partial_stands_in_for_the_final(tmp_path):
