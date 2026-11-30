@@ -903,18 +903,20 @@ def test_033329_meeting_context_preloaded():
     assert E.build_context("sid", meta={}).endswith(prep.NEUTRAL_CONTEXT)
 
 
-def test_033329_assist_on_by_default():
+def test_assist_defaults_off_without_overwriting_existing_settings():
     import tempfile
+    from unittest.mock import patch
     from callrec import core
-    old = os.environ.get("CALLREC_CONFIG")
-    os.environ["CALLREC_CONFIG"] = os.path.join(tempfile.mkdtemp(), "config.json")    # a new install: no config yet
-    try:
-        assert core.cfg()["assist_default"] is True
-    finally:
-        if old is None:
-            os.environ.pop("CALLREC_CONFIG")
-        else:
-            os.environ["CALLREC_CONFIG"] = old
+    with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"CALLREC_CONFIG": os.path.join(d, "config.json")}):
+        assert core.cfg()["assist_default"] is False      # a new install: no config yet
+        assert not os.path.exists(core.cfg_path())
+        for settings in ({"name": "Test"}, {"assist_default": True}, {"assist_default": False}):
+            original = json.dumps(settings)
+            with open(core.cfg_path(), "w") as f:
+                f.write(original)
+            assert core.cfg()["assist_default"] is settings.get("assist_default", False)
+            with open(core.cfg_path()) as f:
+                assert f.read() == original
 
 
 def test_figure_guard_unit():
@@ -982,11 +984,68 @@ def test_one_engine_per_machine_lock():
     E._LOCKS.remove(b); b.close()
 
 
-def test_assist_default_only_for_matched_calls():
-    assert E.matched({"integration": "fractional-ops", "key": "acme.com"})
-    assert not E.matched({"integration": None, "key": "personal"})
-    assert not E.matched({"candidates": []})
-    assert not E.matched({"integration": "fractional-ops", "key": "personal"})
+def test_assist_recording_hook_obeys_setting():
+    from unittest.mock import patch
+    from callrec import cli, core
+    for setting in ({}, {"assist_default": False}, {"assist_default": True}):
+        with patch.object(core, "cfg", return_value=setting), patch.object(cli, "bg") as bg, \
+                patch.object(cli, "sdir", return_value="/tmp/test-call"):
+            cli.assist_hook("sid")
+            if setting.get("assist_default"):
+                bg.assert_called_once_with(["assist", "auto", "sid"], "/tmp/test-call/assist.log")
+            else:
+                bg.assert_not_called()
+
+
+def test_assist_auto_obeys_setting_for_every_call_type():
+    from unittest.mock import patch
+    from callrec import core, doctor
+    for metadata in ({"integration": "example", "key": "acme.com"},
+                     {"integration": None, "key": "personal"}, {"candidates": []}, {}):
+        for enabled in (False, True):
+            with patch.object(core, "cfg", return_value={"assist_default": enabled}), \
+                    patch.object(core, "state", return_value={"recording": {"id": "sid"}}), \
+                    patch.object(E, "wait_identified", return_value=metadata) as identified, \
+                    patch.object(doctor, "claude_problem", return_value=None) as ready, \
+                    patch.object(E, "engine_lock", return_value=object()) as lock, \
+                    patch.object(E, "run", return_value=0) as run:
+                assert E.main(["auto", "sid"]) == 0
+                if enabled:
+                    identified.assert_called_once_with("sid")
+                    run.assert_called_once_with("sid")
+                else:
+                    identified.assert_not_called()
+                    ready.assert_not_called()
+                    lock.assert_not_called()
+                    run.assert_not_called()
+
+
+def test_assist_auto_rechecks_setting_and_recording_after_identification():
+    from unittest.mock import patch
+    from callrec import core, doctor
+    for enabled, recording in ((False, {"id": "sid"}), (True, {}), (True, {"id": "another-call"})):
+        with patch.object(core, "cfg", side_effect=[{"assist_default": True}, {"assist_default": enabled}]), \
+                patch.object(core, "state", return_value={"recording": recording}), \
+                patch.object(E, "wait_identified", return_value={"candidates": []}), \
+                patch.object(doctor, "claude_problem") as ready, patch.object(E, "run") as run:
+            assert E.main(["auto", "sid"]) == 0
+            ready.assert_not_called()
+            run.assert_not_called()
+
+
+def test_assist_manual_on_off_when_default_is_off():
+    from unittest.mock import patch
+    from callrec import cli, core, doctor
+    with patch.object(core, "cfg", return_value={"assist_default": False}), \
+            patch.object(core, "recording", return_value={"id": "sid"}), \
+            patch.object(core, "sdir", return_value="/tmp/test-call"), \
+            patch.object(E, "running", return_value=None), \
+            patch.object(doctor, "claude_problem", return_value=None), patch.object(cli, "bg") as bg:
+        assert E.main(["on"]) == 0
+        bg.assert_called_once_with(["assist", "run", "sid"], "/tmp/test-call/assist.log")
+    with patch.object(E, "running", return_value={"sid": "sid", "pid": 12345}), patch.object(E.os, "kill") as kill:
+        assert E.main(["off"]) == 0
+        kill.assert_called_once_with(12345, E.signal.SIGTERM)
 
 
 class CharLLM(FakeLLM):

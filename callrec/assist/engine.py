@@ -1486,13 +1486,6 @@ def engine_lock(path=None):
 _LOCKS = []
 
 
-def matched(m):
-    """A call matched to a project integration (live assist by default applies only to these)."""
-    from .. import core
-    m = m or {}
-    return bool(m.get("integration") and m.get("key") and m["key"] not in core.PERSONAL)
-
-
 def wait_identified(sid, timeout=20.0, sleep=time.sleep, now=time.time):
     """meta.json once cli.start has identified the call (it writes `candidates`, or a target was given), the
     recording stopped, or `timeout` passed."""
@@ -1525,13 +1518,15 @@ def main(argv):
                   file=sys.stderr)
             return 1
         return run(a[0])
-    if cmd == "auto":   # the default-on path (cli.start): only for a call matched to a project integration
+    if cmd == "auto":   # opt-in startup for every recording, regardless of project matching
         if not a:
             sys.exit("usage: callrec assist auto <sid>")
         sid = a[0]
-        m = wait_identified(sid)
-        if not matched(m):
-            print(f"assist stays off for {sid}: personal or unmatched call (turn it on from the menu or `callrec assist on`)")
+        if not core.cfg().get("assist_default"):
+            print(f"assist stays off for {sid}: assist_default is off (turn it on from the menu or `callrec assist on`)")
+            return 0
+        wait_identified(sid)   # let calendar context and any matching prep become available
+        if not core.cfg().get("assist_default") or (core.state().get("recording") or {}).get("id") != sid:
             return 0
         from .. import doctor
         problem = doctor.claude_problem()

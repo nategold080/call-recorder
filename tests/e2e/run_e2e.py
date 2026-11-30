@@ -385,18 +385,14 @@ def run_call():
         sid = m.group(1) if m else json.loads(open(os.path.expanduser("~/call-recorder/state.json")).read())["recording"]["id"]
         info["sid"] = sid
         cdir = os.path.join(os.path.expanduser("~/call-recorder"), sid)
-        # a personal call starts with assist off (default-on is for matched project calls): turn it on, as Nate would
-        time.sleep(2)
-        info["assist_default_on_personal"] = not callrec("assist", "status").startswith("assist off")
-        if callrec("assist", "status").startswith("assist off"):
-            log(callrec("assist", "on", sid))
-        # wait for the engine (socket up, panel armed) and give its sessions time to warm
+        # assist_default=True opts every call in, including personal calls. Wait for automatic startup.
         t_end = time.time() + 60
         while time.time() < t_end:
             a = json.load(open(os.path.expanduser("~/call-recorder/state.json"))).get("assist") or {}
             if a.get("sock") and os.path.exists(PANEL_LOG) and '"armed":true' in open(PANEL_LOG).read():
                 break
             time.sleep(0.5)
+        info["assist_default_on_personal"] = not callrec("assist", "status").startswith("assist off")
         log(f"assist up: {callrec('assist', 'status')[:160]}")
         time.sleep(float(os.environ.get("E2E_WARM", "8")))
 
@@ -829,7 +825,7 @@ def assess(sid):
         check("hub meta: only whitelisted keys", bool(keys) and keys <= set(_cli.HUB_KEYS), f"{sorted(keys)}")
     except Exception as e:
         check("hub copy test ran", False, repr(e))
-    check("personal call: live assist did not start by itself", info.get("assist_default_on_personal") is False,
+    check("personal call: live assist starts automatically when opted in", info.get("assist_default_on_personal") is True,
           f"on by itself: {info.get('assist_default_on_personal')}")
     # auto-stop
     meta = json.load(open(os.path.join(cdir, "meta.json")))

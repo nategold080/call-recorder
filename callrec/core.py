@@ -12,7 +12,7 @@ MODELS = f"{CACHE}/models"
 PERSONAL = {"personal", "skip", "none", "private", "local"}
 DEFAULTS = {"audio_dir": "~/call-recorder", "model": "large-v3-turbo", "language": "en", "detect": True,
             "auto_record": False, "summary": True, "summary_model": "sonnet", "auto_stop": True,
-            "resume_window_min": 15, "projects": [], "assist_default": True, "mic_echo_cancel": True}
+            "resume_window_min": 15, "projects": [], "assist_default": False, "mic_echo_cancel": True}
 AUTO_STOP_DEBOUNCE = 1.0   # seconds the call app must stay off the mic (rides out device-switch blips)
 
 

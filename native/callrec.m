@@ -2997,7 +2997,7 @@ static BOOL pid_alive(id v) {
   ec.toolTip = @"On laptop speakers the other side's voice comes back into your mic. This removes it from your recorded "
                @"track (the call itself is unchanged). Applies from the next recording (mic_echo_cancel in config.json).";
   [set addItem:NSMenuItem.separatorItem];
-  add(set, @"Live Assist by Default", @selector(toggleAssistDefault), nil).state = [self flag:@"assist_default" default:YES];
+  add(set, @"Live Assist by Default", @selector(toggleAssistDefault), nil).state = [self flag:@"assist_default" default:NO];
   add(set, @"Bare Arrow Keys While Assist Is Armed", @selector(toggleBareArrows), nil).state = [self flag:@"assist_bare_arrows" default:NO];
   add(set, @"Bullet-Point Answers", @selector(toggleBullets), nil).state = [cfg[@"assist_format"] isEqual:@"bullets"];
   add(set, @"Filler Phrase When Answer Is Slow", @selector(toggleFiller), nil).state = [self flag:@"assist_filler" default:YES];
@@ -3117,7 +3117,7 @@ static BOOL pid_alive(id v) {
 - (void)toggleSummary { [self setCfg:@"summary" to:@(![self flag:@"summary" default:YES])]; }
 - (void)toggleEchoCancel { [self setCfg:@"mic_echo_cancel" to:@(![self flag:@"mic_echo_cancel" default:YES])]; }
 - (void)toggleAutoStop { [self setCfg:@"auto_stop" to:@(![self flag:@"auto_stop" default:YES])]; }
-- (void)toggleAssistDefault { [self setCfg:@"assist_default" to:@(![self flag:@"assist_default" default:YES])]; }
+- (void)toggleAssistDefault { [self setCfg:@"assist_default" to:@(![self flag:@"assist_default" default:NO])]; }
 - (void)toggleFiller { [self setCfg:@"assist_filler" to:@(![self flag:@"assist_filler" default:YES])]; }
 - (void)toggleBareArrows {
   BOOL on = ![self flag:@"assist_bare_arrows" default:NO];
