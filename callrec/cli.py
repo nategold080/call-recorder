@@ -8,7 +8,7 @@ Botless: audio is captured on this Mac and nothing joins the call.
   callrec status | list                   what's recording now / recent calls
   callrec file <call> <target>            file a saved call (or "personal")
   callrec add <target> <file|latest>      import a recording (wav/m4a/mp3...) or a transcript (.txt/.srt)
-  callrec open [call] | library           the call library (in your browser)
+  callrec open [call] | library           the call library (in the app window; --browser for a web browser)
   callrec open [call] --no-browser        rebuild the library and print its absolute HTML path
   callrec prep ui [--no-browser [--exit-on-stdin-close]]  Prep UI; browser-free mode serves in the foreground
   callrec projects add|remove|list [path] project integrations (a repo with a .callrecorder.json)
@@ -678,7 +678,7 @@ def run_process(sid):
     m = process(sid, show=(lambda s: print(f"\r  {s:<30}", end="", flush=True)) if tty else None)
     if tty:
         print("\r" + " " * 34 + "\r", end="")
-    print(f"Transcript: callrec open {sid}   (call library, in your browser)")
+    print(f"Transcript: callrec open {sid}   (call library, in the app window)")
     if m.get("filed"):
         print(f"Filed to {m['integration']}: {m['filed']}")
     elif m.get("integration") and m.get("key") not in (None, "personal"):
