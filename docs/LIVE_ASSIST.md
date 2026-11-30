@@ -257,7 +257,9 @@ sessions, the router and the socket server.
 
 Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
 the recording call, and `off` stops it. While it runs, `state.json` has
-`"assist": {"sid","pid","sock","mode","format"}`, removed on exit. `cli.start`/`cli.resume` spawn
+`"assist": {"sid","pid","engine_pid","sock","mode","format"}`, removed on exit. `pid` is the supervisor's control
+PID, kept live during crash backoff so explicit Off always works; `engine_pid` is the current child when started.
+`cli.start`/`cli.resume` spawn
 `callrec assist auto <sid>` when `assist_default` is true, for every recording including personal and unmatched calls.
 It waits up to 20 s for call identification so calendar context and matching prep can load, then checks that the
 setting is still on and the same call is still recording. A project match is not required. One engine at a time:
@@ -398,6 +400,7 @@ which live assist also reads); the call itself and the "Them" track are untouche
 - **Engine crash:** `assist run`/`auto` hold the lock and supervise the engine (`assist _run <sid>`, its own process
   group). A crash or kill while the call still records restarts it after 1, 2, 4... s (at most `MAX_RESTARTS` = 5);
   leftovers (whisper-server) are killed with the group. A clean exit (recording stopped, `assist off`) ends it. The
+  supervisor remembers Off even during backoff and rechecks that the call still records before each restart. The
   recorder is a separate process, so audio is never lost; the restarted STT starts at the end of the growing WAVs.
 - **whisper-server dies:** decoding never waits on a dead server; it is restarted (at most 5 times, 2 s apart).
   Utterances whose speech ended over 30 s ago (a backlog) are dropped, not shown as new.
@@ -415,3 +418,4 @@ which live assist also reads); the call itself and the "Them" track are untouche
   its prefix. Failed parts or reductions skip the summary explicitly. Figure checks use only actual utterances and
   typed notes, excluding timestamps and speaker/gap metadata; one bounded correction pass is allowed, and a summary
   with remaining unsupported figures is not saved. Usage includes every part, reduction, merge and correction call.
+  Typed notes and summary instructions that exceed the budget also fail explicitly.

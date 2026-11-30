@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from callrec.assist import engine as E
@@ -196,10 +197,22 @@ def wait_for(fn, t=5.0):
     return fn()
 
 
+def cleanup_session(session, directory):
+    if session is not None:
+        session.close()
+        # close() retires warming slots asynchronously. Wait for them AND their processes, even on test failure.
+        for slot in (session._cur, session._next):
+            if slot is not None:
+                assert slot.ev.wait(session.start_timeout + 5), "fake session warm-up did not exit"
+        assert wait_for(lambda: not live(spawned(directory)), 10), live(spawned(directory))
+    shutil.rmtree(directory, ignore_errors=True)
+
+
 def test_recycle_over_a_long_call():
     """200 answers (a long AUTO call): the session recycles every ~30 turns / 40K tokens on a pre-warmed spare, no
     ask waits for a cold start, and retired processes are reaped (no claude pile-up)."""
     d = tempfile.mkdtemp()
+    s = None
     try:
         s = L.ClaudeSession(exe=mkfake(d), context="C")
         slow = 0
@@ -214,13 +227,14 @@ def test_recycle_over_a_long_call():
         s.close()
         assert wait_for(lambda: not live(spawned(d)), 70), live(spawned(d))
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        cleanup_session(s, d)
 
 
 def test_claude_offline_fails_fast_and_recovers():
     """Network down: claude answers with API errors. After two failures the session stops spawning processes and
     fails at once (no hang, no process storm); when the network returns, a probe after the backoff recovers."""
     d = tempfile.mkdtemp()
+    s = None
     try:
         s = L.ClaudeSession(exe=mkfake(d), context="C", start_timeout=5)
         assert s.ask("warm", timeout=8).startswith("ok")
@@ -247,7 +261,7 @@ def test_claude_offline_fails_fast_and_recovers():
         assert not s.offline() and s._fails == 0
         s.close()
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        cleanup_session(s, d)
 
 
 def _try(s):
@@ -261,6 +275,7 @@ def _try(s):
 def test_claude_network_hang_is_bounded():
     """A turn that never returns (TCP black hole) costs at most the answer budget, twice, then fails fast."""
     d = tempfile.mkdtemp()
+    s = None
     try:
         s = L.ClaudeSession(exe=mkfake(d), context="C", start_timeout=3)
         assert s.ask("warm", timeout=8).startswith("ok")
@@ -274,11 +289,12 @@ def test_claude_network_hang_is_bounded():
         assert time.time() - t < 3.5, time.time() - t
         s.close()
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        cleanup_session(s, d)
 
 
 def test_refresh_after_sleep_uses_prewarmed_process():
     d = tempfile.mkdtemp()
+    s = None
     try:
         s = L.ClaudeSession(exe=mkfake(d), context="C")
         assert s.ask("warm", timeout=8) == "ok 2"           # turn 1 was the context
@@ -287,7 +303,7 @@ def test_refresh_after_sleep_uses_prewarmed_process():
         assert s.ask("after wake", timeout=8) == "ok 2"     # a fresh process (its turn 1 was the context)
         s.close()
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        cleanup_session(s, d)
 
 
 def test_decider_offline_breaker():
@@ -342,6 +358,7 @@ def test_decode_does_not_block_when_server_failed():
     d = tempfile.mkdtemp()
     try:
         s = stt.LiveSTT(d)
+        s.server = FakeServer()   # failure recovery must never launch the installed whisper-server in a test
         s.server.error = "whisper-server exited"
         t = time.time()
         assert s._decode_samples(array.array("h", [1000] * stt.SR)) == ""
@@ -356,6 +373,7 @@ class FakeServer:
     def __init__(self):
         self.ready, self.error, self.vad, self.starts, self.dead = threading.Event(), None, False, 0, False
         self.proc = None
+        self.posts = 0
 
     def start(self):
         self.starts += 1
@@ -366,6 +384,7 @@ class FakeServer:
         return not self.dead
 
     def post(self, wav, prompt=None):
+        self.posts += 1
         if self.dead:
             raise ConnectionRefusedError("refused")
         return "hello there"
@@ -384,8 +403,9 @@ def test_whisper_server_restarts_after_crash():
         loud = array.array("h", [3000] * stt.SR)
         assert s._decode_samples(loud) == "hello there"
         s.server.dead = True                                 # whisper-server crashed mid-call
-        s.server.ready.clear()
+        # A dead process leaves the old ready flag set. Check liveness before sending audio to the old port.
         assert s._decode_samples(loud) == ""                 # that utterance is lost, nothing hangs
+        assert s.server.posts == 1                           # no request to a dead/possibly reused listener
         assert wait_for(lambda: s.server.starts == 2, 5), s.server.starts
         assert s._decode_samples(loud) == "hello there"      # and the next one decodes again
         for _ in range(10):                                  # a server that keeps dying is not restarted in a loop
@@ -469,6 +489,80 @@ def test_stale_backlog_is_dropped():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_stale_tail_final_is_dropped_without_decoding():
+    with tempfile.TemporaryDirectory() as d:
+        s = stt.LiveSTT(d, tracks=("sys",))
+        s.server = FakeServer()
+        s.server.start()
+        tr = s.tracks["sys"]
+        old = {"t0": 0, "t1": 1, "end_wall": time.time() - 120, "drop": threading.Event()}
+        tail = {"gen": tr.gen - 1, "t0": 0, "final": old, "drop": threading.Event(), "vad": threading.Event()}
+        s._job(1, ("partial", tr, array.array("h", [3000] * stt.SR), tail))
+        s.jobs.put((99, 10**9, None))
+        s._decode()
+        assert s.events.empty() and s.server.posts == 0 and s.stale == 1
+        tail["text"] = "old tail partial"
+        tail["vad"].set()
+        s._final_from_tail(tr, tail, old)
+        assert s.events.empty() and s.stale == 2
+
+
+def test_slow_decode_cannot_replay_stale_speech():
+    with tempfile.TemporaryDirectory() as d:
+        s = stt.LiveSTT(d, tracks=("sys",))
+        s.server = FakeServer()
+        s.server.start()
+        meta = {"t0": 0, "t1": 1, "end_wall": 100.0, "drop": threading.Event()}
+        s._job(0, ("utt", s.tracks["sys"], array.array("h", [3000] * stt.SR), meta))
+        s.jobs.put((99, 10**9, None))
+        with patch.object(stt.time, "time", side_effect=[101.0, 140.0]):
+            s._decode()
+        assert s.events.empty() and s.server.posts == 1 and s.stale == 1
+
+
+def test_whisper_stop_reaps_killed_server():
+    server = stt.Server("nonexistent-test-model", 0)
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.wait.side_effect = [subprocess.TimeoutExpired("fake-whisper", 3), -signal.SIGKILL]
+    server.proc = proc
+    server.stop()
+    proc.terminate.assert_called_once()
+    proc.kill.assert_called_once()
+    assert proc.wait.call_count == 2 and server.proc is None
+
+
+def test_whisper_shutdown_during_restart_does_not_launch_an_orphan():
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowServer(FakeServer):
+        def stop(self):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            super().stop()
+
+    with tempfile.TemporaryDirectory() as d:
+        s = stt.LiveSTT(d)
+        s.server = SlowServer()
+        s.server.start()
+        restart = threading.Thread(target=s._restart_server)
+        shutdown = threading.Thread(target=s.stop)
+        restart.start()
+        try:
+            assert entered.wait(2)
+            assert not s._restart_server()     # a simultaneous decoder cannot start a second replacement
+            shutdown.start()
+            assert s.stopping.wait(2)
+        finally:
+            release.set()
+            restart.join(5)
+            if shutdown.ident is not None:
+                shutdown.join(5)
+        assert not restart.is_alive() and not shutdown.is_alive()
+        assert s.server.dead and s.server.starts == 1
+
+
 def test_engine_wake_detection():
     """run()'s loop notices a wall-clock jump (sleep) and refreshes the warm sessions."""
     assert E.slept(100.0, 100.5) is False
@@ -505,6 +599,97 @@ def test_supervisor_stops_when_turned_off():
     rc = E.supervise("s", spawn=lambda: runs.append(1) or 0, recording=lambda: True, sleep=lambda x: None,
                      log=lambda m: None)
     assert len(runs) == 1 and rc == 0
+
+
+def test_supervisor_stop_during_backoff_prevents_restart():
+    stop, runs = threading.Event(), []
+    rc = E.supervise("s", spawn=lambda: runs.append(1) or 1, recording=lambda: True,
+                     sleep=lambda delay: stop.set(), log=lambda m: None, stop=stop)
+    assert rc == 0 and len(runs) == 1
+    runs.clear()
+    assert E.supervise("s", spawn=lambda: runs.append(1) or 1, recording=lambda: True, stop=stop) == 0
+    assert not runs   # already stopped before the first child was launched
+
+
+def test_supervisor_recording_ends_during_backoff():
+    rec, runs = [True], []
+    rc = E.supervise("s", spawn=lambda: runs.append(1) or 1, recording=lambda: rec[0],
+                     sleep=lambda delay: rec.__setitem__(0, False), log=lambda m: None)
+    assert rc == 1 and len(runs) == 1
+
+
+def test_supervisor_early_sigterm_is_not_restarted():
+    # Off may arrive before the child installs its graceful shutdown handler.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        runs = []
+        assert E.supervise("s", spawn=lambda: runs.append(1) or -sig, recording=lambda: True,
+                           sleep=lambda delay: None, log=lambda m: None) == 0
+        assert len(runs) == 1
+
+
+def test_manual_off_reaches_supervisor_during_restart_backoff():
+    from callrec import core
+    real_supervise, handlers, runs, off_pids = E.supervise, {}, [], []
+
+    def install_handler(sig, handler):
+        old = handlers.get(sig, signal.SIG_DFL)
+        handlers[sig] = handler
+        return old
+
+    def kill(pid, sig):
+        if sig:
+            off_pids.append(pid)
+            handlers[sig](sig, None)
+
+    def during_backoff(delay):
+        state = core.state()["assist"]
+        assert state["pid"] == os.getpid()
+        state["engine_pid"] = 123456     # the crashed child's PID is no longer the control PID
+        core.state(assist=state)
+        E._clear_assist(123456)          # a child's cleanup cannot remove its live supervisor
+        assert E.running()["pid"] == os.getpid()
+        assert E.main(["off"]) == 0
+
+    def supervised(sid, stop):
+        return real_supervise(sid, spawn=lambda: runs.append(1) or 1, recording=lambda: True,
+                              sleep=during_backoff, log=lambda m: None, stop=stop)
+
+    with tempfile.TemporaryDirectory() as d, \
+            patch.dict(os.environ, {"CALLREC_DIR": d, "CALLREC_CONFIG": os.path.join(d, "config.json")}), \
+            patch.object(E.signal, "signal", side_effect=install_handler), \
+            patch.object(E.os, "kill", side_effect=kill), patch.object(E, "supervise", side_effect=supervised):
+        assert E._supervised("s") == 0
+        assert len(runs) == 1 and off_pids == [os.getpid()]
+        assert not core.state().get("assist")
+        assert all(h == signal.SIG_DFL for h in handlers.values())
+
+
+def test_spawn_engine_reaps_child_and_cleans_process_group():
+    proc = Mock(pid=123456)
+    proc.wait.return_value = -signal.SIGKILL
+    with patch.object(E.subprocess, "Popen", return_value=proc) as popen, patch.object(E.os, "killpg") as killpg:
+        assert E._spawn_engine("s") == -signal.SIGKILL
+        assert popen.call_args.args[0][-2:] == ["s", str(os.getpid())]
+        assert popen.call_args.kwargs["start_new_session"] is True
+        killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
+        assert proc.wait.call_count == 2 and not E._CHILD
+
+
+def test_spawn_engine_shutdown_during_startup_kills_a_stuck_child():
+    stop, proc = threading.Event(), Mock(pid=123456)
+
+    def start(*args, **kwargs):
+        stop.set()     # the signal arrived before _CHILD could be assigned
+        return proc
+
+    proc.wait.side_effect = [subprocess.TimeoutExpired("engine", 0.25), -signal.SIGKILL, -signal.SIGKILL]
+    with patch.object(E.subprocess, "Popen", side_effect=start), patch.object(E.os, "killpg") as killpg, \
+            patch.object(E.time, "monotonic", side_effect=[10.0, 16.0]):
+        assert E._spawn_engine("s", stop) == -signal.SIGKILL
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
+        assert proc.wait.call_count == 3 and not E._CHILD
 
 
 if __name__ == "__main__":

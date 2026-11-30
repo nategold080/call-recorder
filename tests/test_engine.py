@@ -1039,7 +1039,7 @@ def test_assist_auto_obeys_setting_for_every_call_type():
                     patch.object(E, "wait_identified", return_value=metadata) as identified, \
                     patch.object(doctor, "claude_problem", return_value=None) as ready, \
                     patch.object(E, "engine_lock", return_value=object()) as lock, \
-                    patch.object(E, "run", return_value=0) as run:
+                    patch.object(E, "_supervised", return_value=0) as run:
                 assert E.main(["auto", "sid"]) == 0
                 if enabled:
                     identified.assert_called_once_with("sid")
@@ -1058,7 +1058,7 @@ def test_assist_auto_rechecks_setting_and_recording_after_identification():
         with patch.object(core, "cfg", side_effect=[{"assist_default": True}, {"assist_default": enabled}]), \
                 patch.object(core, "state", return_value={"recording": recording}), \
                 patch.object(E, "wait_identified", return_value={"candidates": []}), \
-                patch.object(doctor, "claude_problem") as ready, patch.object(E, "run") as run:
+                patch.object(doctor, "claude_problem") as ready, patch.object(E, "_supervised") as run:
             assert E.main(["auto", "sid"]) == 0
             ready.assert_not_called()
             run.assert_not_called()

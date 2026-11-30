@@ -353,6 +353,7 @@ class Server:
                 self.proc.wait(3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
         self.proc = None
 
 
@@ -388,6 +389,7 @@ class LiveSTT:
         self.events = queue.Queue()
         self.seq = 0
         self.lock = threading.Lock()
+        self.server_lock = threading.Lock()  # serialize start/restart/stop without blocking the STT state lock
         self.stopping = threading.Event()
         self.threads = []
         self.vad_exe = shutil.which("whisper-vad-speech-segments")
@@ -411,7 +413,8 @@ class LiveSTT:
         self.jobs.put((99, 0, None))
         for t in self.threads:
             t.join(2)
-        self.server.stop()
+        with self.server_lock:
+            self.server.stop()
 
     def set_prompt(self, p):
         """The server takes `prompt` per request, so no restart is needed."""
@@ -444,24 +447,34 @@ class LiveSTT:
     def _restart_server(self):
         """whisper-server died mid-call (crash, OOM, killed): start it again, at most RESTART_MAX times, RESTART_GAP
         apart. The utterances meanwhile are dropped (the full transcript comes from the WAVs after the call)."""
-        with self.lock:
+        if not self.server_lock.acquire(blocking=False):
+            return False
+        try:
             now = time.time()
             if self.stopping.is_set() or self.restarts >= RESTART_MAX or now - self.last_restart < RESTART_GAP:
                 return False
             self.restarts += 1
             self.last_restart = now
-        try:
-            self.server.stop()
-        except Exception:
-            pass
-        self.server.start()
-        return True
+            try:
+                self.server.stop()
+            except Exception:
+                pass
+            if self.stopping.is_set():
+                return False    # Off may have arrived while the old server was being reaped
+            try:
+                self.server.start()
+            except OSError as e:
+                self.server.error = f"whisper-server restart failed: {e}"
+                return False
+            return True
+        finally:
+            self.server_lock.release()
 
     def _decode_samples(self, s):
         if len(s) < SR // 10:
             return ""
         srv = self.server
-        if srv.error or (not srv.ready.is_set() and not srv.alive()):
+        if srv.error or not srv.alive():
             self._restart_server()   # never sit 30 s per utterance on a server that is gone
             return ""
         if not srv.ready.wait(30):
@@ -495,6 +508,12 @@ class LiveSTT:
         self.seq += 1
         self.jobs.put((prio, self.seq, job))
 
+    def _stale_utterance(self, meta):
+        if time.time() - meta["end_wall"] > STALE_UTT:
+            self.stale += 1
+            return True
+        return False
+
     def _decode(self):
         while not self.stopping.is_set():
             prio, _, job = self.jobs.get()
@@ -506,8 +525,9 @@ class LiveSTT:
                 with self.lock:
                     if meta["gen"] != tr.gen and not meta.get("final"):
                         continue  # utterance already finished
-            if kind == "utt" and time.time() - meta["end_wall"] > STALE_UTT:
-                self.stale += 1     # a backlog (CPU starved, a wake from sleep): never replay old speech as new
+            final = meta if kind == "utt" else meta.get("final")
+            if final is not None and self._stale_utterance(final):
+                # Includes tail partials promoted to finals while they waited in the decode queue.
                 continue
             text = self._decode_samples(samples)
             if kind == "partial":
@@ -520,7 +540,7 @@ class LiveSTT:
                 if fin is not None:
                     self._final_from_tail(tr, meta, fin)
                 continue
-            elif text and not meta["drop"].is_set():
+            elif text and not meta["drop"].is_set() and not self._stale_utterance(meta):
                 self._emit({"type": "utterance", "track": tr.name, "text": text, "t0": meta["t0"],
                             "t1": meta["t1"], "wall": time.time(), "end_wall": meta["end_wall"]})
 
@@ -642,12 +662,14 @@ class LiveSTT:
 
     def _final_from_tail(self, tr, tj, meta):
         """Emit the final from a tail partial's text (after its Silero check, at most vad_budget), else decode as usual."""
+        if self.stopping.is_set() or self._stale_utterance(meta):
+            return
         if not tj["text"]:
             samples = tr.tail.read(max(0, int((meta["t0"] - 0.2) * SR)), int((meta["t1"] + 0.3) * SR))
             self._job(0 if tr.name == "sys" else 2, ("utt", tr, samples, meta))
             return
         tj["vad"].wait(self.vad_budget + 0.05)
-        if not tj["drop"].is_set():
+        if not tj["drop"].is_set() and not self.stopping.is_set() and not self._stale_utterance(meta):
             self._emit({"type": "utterance", "track": tr.name, "text": tj["text"], "t0": meta["t0"],
                         "t1": meta["t1"], "wall": time.time(), "end_wall": meta["end_wall"]})
 

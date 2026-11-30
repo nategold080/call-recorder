@@ -1337,7 +1337,7 @@ class Server:
 
 
 # ================================================================== process
-def run(sid, llm=None, router=None):
+def run(sid, llm=None, router=None, supervisor_pid=None):
     """llm/router: injected answer session and Router (tests); default are the real claude sessions."""
     from .. import core
     from . import decide, llm as llmmod, log as logmod, prep, route, stt as sttmod
@@ -1422,16 +1422,20 @@ def run(sid, llm=None, router=None):
 
     path = sock_path()
     srv = Server(path, eng.on_cmd).start()
+    owner_pid = supervisor_pid or os.getpid()
+
+    def assist_state(mode, fmt):
+        return {"sid": sid, "pid": owner_pid, "engine_pid": os.getpid(), "sock": path, "mode": mode, "format": fmt}
 
     def sink(msg):
         if msg.get("type") == "state":
             try:
-                core.state(assist={"sid": sid, "pid": os.getpid(), "sock": path, "mode": msg["mode"], "format": msg["format"]})
+                core.state(assist=assist_state(msg["mode"], msg["format"]))
             except Exception:
                 pass
         srv.send(msg)
     eng.sink = sink
-    core.state(assist={"sid": sid, "pid": os.getpid(), "sock": path, "mode": eng.mode, "format": eng.format})
+    core.state(assist=assist_state(eng.mode, eng.format))
 
     live = sttmod.LiveSTT(call_dir, segment=segment, on_event=eng.on_stt, model=c.get("assist_stt_model", "small.en"),
                           prompt=prompt, port=c.get("assist_whisper_port", 8178))
@@ -1492,16 +1496,21 @@ def run(sid, llm=None, router=None):
                 fn and fn()
             except Exception:
                 pass
-        try:
-            p = core._state_path()
-            with open(p + ".lock", "w") as lk:
-                fcntl.flock(lk, fcntl.LOCK_EX)
-                st = core.read_json(p) or {}
-                if (st.get("assist") or {}).get("pid") == os.getpid():
-                    st.pop("assist", None)
-                    core.write_json(p, st)
-        except Exception:
-            pass
+        _clear_assist(os.getpid())   # a supervised engine leaves its owner's state available during restart backoff
+
+
+def _clear_assist(pid):
+    from .. import core
+    try:
+        p = core._state_path()
+        with open(p + ".lock", "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            st = core.read_json(p) or {}
+            if (st.get("assist") or {}).get("pid") == pid:
+                st.pop("assist", None)
+                core.write_json(p, st)
+    except Exception:
+        pass
 
 
 def slept(prev, now):
@@ -1509,21 +1518,34 @@ def slept(prev, now):
     return now - prev > SLEEP_JUMP
 
 
-def _spawn_engine(sid):
+def _spawn_engine(sid, stop=None):
     """Run the engine as a child (`assist _run`) in its own process group; after it exits, kill whatever it left
     (a SIGKILLed engine leaves whisper-server running). -> exit code (negative: killed by that signal)."""
     from .. import core
     env = dict(os.environ, PYTHONPATH=core.REPO + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    p = subprocess.Popen([sys.executable, "-m", "callrec", "assist", "_run", sid], start_new_session=True,
+    p = subprocess.Popen([sys.executable, "-m", "callrec", "assist", "_run", sid, str(os.getpid())], start_new_session=True,
                          stdin=subprocess.DEVNULL, env=env)
     _CHILD[:] = [p]
     try:
-        rc = p.wait()
+        stopping_at = None
+        while True:
+            if stop is not None and stop.is_set():
+                if stopping_at is None:
+                    stopping_at = time.monotonic()
+                    p.terminate()    # also covers a stop arriving while Popen was still constructing the child
+                elif time.monotonic() - stopping_at >= 5:
+                    p.kill()         # an unresponsive engine must not prevent explicit Off from completing
+            try:
+                rc = p.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
+        p.wait()
         _CHILD[:] = []
     return rc
 
@@ -1531,19 +1553,21 @@ def _spawn_engine(sid):
 _CHILD = []
 
 
-def supervise(sid, spawn=None, recording=None, sleep=time.sleep, log=None):
+def supervise(sid, spawn=None, recording=None, sleep=None, log=None, stop=None):
     """Keep the engine up for the whole call: a crash (exception, SIGKILL, OOM) while the call is still recording
     restarts it after 1, 2, 4... s (at most MAX_RESTARTS times). A clean exit (the recording stopped, or
     `callrec assist off` sent SIGTERM) ends it. The live STT starts at the end of the growing WAVs, so a restart picks
     up the call where it is; the recording itself is a separate process and never stops."""
     from .. import core
-    spawn = spawn or (lambda: _spawn_engine(sid))
+    stop = stop if stop is not None else threading.Event()
+    spawn = spawn or (lambda: _spawn_engine(sid, stop))
+    sleep = sleep or stop.wait
     recording = recording or (lambda: (core.state().get("recording") or {}).get("id") == sid)
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
-    n = 0
-    while True:
+    n, rc = 0, 0
+    while not stop.is_set() and recording():
         rc = spawn()
-        if rc == 0:
+        if stop.is_set() or rc in (0, -signal.SIGTERM, -signal.SIGINT):
             return 0
         if not recording():
             return rc
@@ -1553,19 +1577,34 @@ def supervise(sid, spawn=None, recording=None, sleep=time.sleep, log=None):
         n += 1
         log(f"assist: engine exited with {rc} mid-call; restarting ({n}/{MAX_RESTARTS})")
         sleep(min(10.0, 2.0 ** (n - 1)))
+    return 0 if stop.is_set() else rc
 
 
 def _supervised(sid):
+    from .. import core
+    stop = threading.Event()
+
     def fwd(signum, _):
+        stop.set()   # retained even when there is no child (startup or crash backoff)
         for p in list(_CHILD):
             try:
                 p.send_signal(signal.SIGTERM)
             except OSError:
                 pass
+    handlers = {}
     if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, fwd)
-        signal.signal(signal.SIGINT, fwd)
-    return supervise(sid)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            handlers[sig] = signal.signal(sig, fwd)
+    try:
+        # Keep a live, controllable PID while the child starts or restarts. The native menu can always turn it off;
+        # an engine crash must not leave a dead child PID that makes `assist off` think nothing is running.
+        core.state(assist={"sid": sid, "pid": os.getpid(), "sock": sock_path(), "mode": "manual",
+                           "format": core.cfg().get("assist_format", "sentences")})
+        return supervise(sid, stop=stop)
+    finally:
+        _clear_assist(os.getpid())
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
 
 
 def engine_lock(path=None):
@@ -1622,7 +1661,7 @@ def main(argv):
     if cmd == "_run":   # the supervised engine itself (the supervisor holds the lock)
         if not a:
             sys.exit("usage: callrec assist _run <sid>")
-        return run(a[0])
+        return run(a[0], supervisor_pid=int(a[1]) if len(a) > 1 else None)
     if cmd == "auto":   # opt-in startup for every recording, regardless of project matching
         if not a:
             sys.exit("usage: callrec assist auto <sid>")
