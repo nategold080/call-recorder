@@ -450,14 +450,22 @@ def refresh_library():
 
 def open_library(ref=None, open_browser=True, force_browser=False):
     """Build the selected call, returning a browser URL or (--no-browser) an absolute HTML path."""
-    sid = core.find(ref) if core.sessions() else ""
+    try:
+        sid = core.find(ref) if core.sessions() else ""
+    except SystemExit:
+        if open_browser:
+            raise
+        sid = ""  # the app window asked for a call that isn't here: show the whole library instead of an error
     try:
         path = library.build(core.audio_dir(), start=sid)
     except Exception as e:
         sys.exit(f"callrec: could not build the call library ({e})")
     if not open_browser:
         return path
-    if not force_browser and os.path.isdir(core.app_path()):
+    # Hand off to the app only for the real library: a temp CALLREC_DIR/CALLREC_CONFIG (tests, scratch runs) or
+    # CALLREC_NO_APP=1 keeps the installed app out of it.
+    isolated = any(os.environ.get(k) for k in ("CALLREC_NO_APP", "CALLREC_DIR", "CALLREC_CONFIG"))
+    if not force_browser and not isolated and os.path.isdir(core.app_path()):
         # Show it in the app window (callrec:// is handled by Nate's Call Recorder.app); --browser keeps the old way.
         url = "callrec://open/" + (sid or "")
         if subprocess.run(["open", url], capture_output=True).returncode == 0:
