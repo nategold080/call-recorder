@@ -138,6 +138,6 @@ Done. Record a personal call:
   callrec stop
 
 Optional connections:
-  callrec google connect                                             # calendar + Gmail context (see README)
+  Google Calendar                                                    # pilot connection instructions coming
   callrec projects add ~/path/to/project                             # file calls to a repo with a .callrecorder.json
 EOF

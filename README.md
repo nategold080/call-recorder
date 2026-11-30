@@ -11,7 +11,11 @@ projects as **integrations** to file matching calls into them automatically.
 
 ## Install
 
-Install from this repository on your own Mac. You need macOS 14.2+ (for system audio),
+New pilot users: start with [PILOT.md](PILOT.md) for repository access, setup, updates, and complete uninstall steps.
+Read [PRIVACY.md](PRIVACY.md) for data flows, deletion, and recording consent. Pilot Google connection instructions
+are coming while its OAuth client is replaced; follow the [pilot's Google note](PILOT.md#google-calendar-instructions-coming).
+
+Install from this repository on your own Mac. You need **macOS 14.2+** (for system audio),
 [Homebrew](https://brew.sh), and the Xcode command line tools (`xcode-select --install` if they are missing).
 Python 3.12+ is installed with Homebrew if needed (the macOS-bundled python3 is too old). Claude Code, installed and
 logged in, is used for optional summaries and Live Assist. The repository is private, so cloning requires access.
@@ -336,21 +340,25 @@ edit `native/callrec.m` itself (`native/build.sh`).
 
 ## Privacy
 
-- Audio never leaves your Mac. Transcription is local (whisper.cpp).
-- Transcript files stay in the local library unless a call is filed to an integration. For summaries, the spoken
-  transcript and typed notes are passed to Claude Code; Live Assist can send speech-derived text to its configured
-  answer and decision services. An integration's hook gets `hub.md`: the summary and what was said on the call.
-  Muted and push-to-ask lines, assist items (cards, terms, answers) and the typed-notes section are excluded from
-  that copy; the summary input excludes muted and push-to-ask lines but includes typed notes and background. The hook
-  gets only the whitelisted metadata above, never the audio.
-- Recordings are private to your macOS account: call folders are 0700 and files 0600, both from the Python side
-  (umask 077) and the native recorder. `callrec migrate` tightens folders made before this fix.
-- The summary is made by your own Claude Code CLI (a lean run: no tools, no MCP, no settings). Turn it off in
-  Settings > Summarize Calls with Claude.
-- Google access is read-only; only the current event and the subjects/snippets of a few recent threads with the
-  attendees are read, and only to identify the call and give the summary context.
-- Participant names and the mute state are read locally from the call window through Accessibility; names can be
-  used to identify or file a call. Accessibility failures are silent.
+See [PRIVACY.md](PRIVACY.md) for the full explanation, storage/deletion paths, Google revocation, and consent sources.
+
+- Audio capture and Whisper transcription run locally, including Live Assist transcription. The recorder does not
+  upload audio to an AI service.
+- Optional summaries send the spoken transcript, typed notes, calendar title/attendees, and available project
+  background through your own Claude Code CLI/account. Summaries are enabled by default when Claude is available;
+  turn off **Settings > Summarize Calls with Claude** for local transcription without summaries.
+- **Live Assist is off by default.** When enabled, it can send call-derived text and context to Claude and a
+  configured decision provider such as OpenAI, OpenRouter, or TypeSafe. Manual answer mode does not disable all
+  cloud requests. See [Live Assist privacy](PRIVACY.md#live-assist-is-off-by-default).
+- Registered project integrations can receive a shareable transcript/summary and selected metadata, and their
+  hooks may sync or upload it. That copy excludes muted/push-to-ask lines, assist items, and the separate typed-notes
+  section; the summary can still reflect typed notes and background. The recorder does not pass audio to the hook.
+- Call folders are 0700 and files 0600. These are account-level file permissions, not separate encryption.
+- Google Calendar access is read-only. Accessibility reads participant names and mute state locally; names may be
+  included in summary/integration context.
+- Obtain everyone's consent before recording; the app does not announce recording for you. Several US states,
+  including California, require all-party consent for covered communications. See
+  [the consent guidance and primary sources](PRIVACY.md#get-recording-consent).
 
 ## Troubleshooting
 
