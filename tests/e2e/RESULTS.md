@@ -23,9 +23,7 @@ checks passed this run (long 2.37 s after the question ended, push-to-ask 2.32 s
 (e85cb53), and the sys final now reuses a partial taken 0.2 s into trailing silence (dc742a9, 0.15-0.2 s off end of
 speech to final). Echo cancellation adds nothing here: the push-to-ask audio is decoded 0.1-0.2 s after the key release.
 
-Frames (run 104531): push-to-ask Listening card, the empty-title filler, and the answer.
-
-![listening](frames/listening.png) ![filler](frames/filler.png) ![answer](frames/ptt_answer.png)
+Frames are generated locally during e2e runs and are not committed.
 
 ## Run 2026-10-23-104531 (62/63 passed)
 

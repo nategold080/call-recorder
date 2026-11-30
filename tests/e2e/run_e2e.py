@@ -13,8 +13,8 @@ goes to a hub).
 
     python3 tests/e2e/run_e2e.py [--keep] [--out DIR] [--sid SID]   (--sid: re-run only the assertions on an existing call)
 
-Needs Playwright (it re-runs itself under $E2E_PY, else ~/git-mirrors/fractional-ops/.venv/bin/python, if the current
-python lacks it). Writes run artifacts to --out DIR or $E2E_OUT (default: <temp dir>/callrec-e2e/run-<date-time>/; the built Swift
+Needs Playwright (it re-runs itself under $E2E_PY if set and the current python lacks it). Writes run artifacts to
+--out DIR or $E2E_OUT (default: <temp dir>/callrec-e2e/run-<date-time>/; the built Swift
 helpers go to $E2E_SCRATCH, default <temp dir>/callrec-e2e) and prints PASS/FAIL
 lines; exits non-zero on any FAIL. Results JSON: <out>/results.json.
 """
@@ -41,8 +41,8 @@ sys.path.insert(0, HERE)
 try:
     import playwright  # noqa: F401
 except ImportError:
-    py = os.environ.get("E2E_PY") or os.path.expanduser("~/git-mirrors/fractional-ops/.venv/bin/python")
-    if os.path.exists(py) and not os.environ.get("E2E_REEXEC"):
+    py = os.environ.get("E2E_PY")
+    if py and os.path.exists(py) and not os.environ.get("E2E_REEXEC"):
         os.environ["E2E_REEXEC"] = "1"
         os.execv(py, [py] + sys.argv)
     sys.exit("playwright missing: pip install playwright && playwright install chromium (or set E2E_PY)")
