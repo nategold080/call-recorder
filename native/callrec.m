@@ -1185,7 +1185,7 @@ static NSString *friendly_error(NSString *o) {
   win.minSize = NSMakeSize(480, 360);
   NSTextField *head = [NSTextField wrappingLabelWithString:[NSString stringWithFormat:
       @"Get %@ ready for your first call. Fix anything marked in red; grey items are optional extras. "
-       "This list updates by itself.", APP_NAME]];
+       "This list updates by itself.\nMake sure everyone on the call agrees to being recorded.", APP_NAME]];
   head.font = [NSFont systemFontOfSize:12];
   head.textColor = NSColor.secondaryLabelColor;
   rows = [NSStackView new];
