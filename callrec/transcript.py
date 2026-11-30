@@ -1,6 +1,6 @@
 """Transcription (local Whisper), the two-track merge, mute markers, the summary (Claude Code, lean run) and the
 transcript.md record."""
-import array, difflib, json, os, re, shutil, subprocess, sys, threading, wave
+import array, difflib, json, math, os, re, shutil, subprocess, sys, threading, wave
 from datetime import datetime
 
 from . import core
@@ -115,30 +115,59 @@ def load_segs(json_path):
     for s in j.get("transcription", []):
         seg = (s["offsets"]["from"] / 1000, s["offsets"]["to"] / 1000, s["text"].strip())
         w = token_words(s.get("tokens"))
-        if w and [x[2] for x in w] == seg[2].split():
+        if valid_word_times(w, seg[2]):
             # with --vad, whisper-cli maps segment times back to the recording but leaves token times on the
             # VAD-trimmed clock: shift the words so the last one ends with the segment (whisper's segment ends are
             # reliable, its starts run early after silence; see speech_start), never before the segment start
-            d = seg[1] - w[-1][1]
-            seg += ([(max(seg[0], x + d), max(seg[0], y + d), t) for x, y, t in w],)
+            # Already-in-range times (including JSON made without VAD) need no shift: the segment may end in
+            # silence. Moving those words to its end changes mute / push-to-ask ownership.
+            d = seg[1] - w[-1][1] if w[0][0] < seg[0] or w[-1][1] > seg[1] else 0.0
+            mapped = [(max(seg[0], x + d), max(seg[0], y + d), t) for x, y, t in w]
+            if valid_word_times(mapped, seg[2]):
+                seg += (mapped,)
         out.append(seg)
     return out
 
 def token_words(tokens):
     """whisper-cli -ojf tokens -> [(start_s, end_s, word)]: a token starting with a space starts a word, others (",",
     "n't", "'s") extend it; special tokens ([_BEG_], [_TT_n]) are skipped."""
-    out = []
-    for t in tokens or []:
+    out, boundary = [], False
+    if not isinstance(tokens, list):
+        return []
+    for t in tokens:
+        if not isinstance(t, dict):
+            return []
         x, o = t.get("text") or "", t.get("offsets") or {}
-        if not x or x.startswith("[_") or "from" not in o:
+        if not isinstance(x, str):
+            return []
+        if not x or x.startswith("[_"):
             continue
-        a, b = o["from"] / 1000, o["to"] / 1000
-        if x.startswith(" ") or not out:
-            if x.strip():
-                out.append([a, b, x.strip()])
+        if not x.strip():
+            boundary = True
+            continue
+        try:
+            a, b = float(o["from"]) / 1000, float(o["to"]) / 1000
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return []
+        if not (math.isfinite(a) and math.isfinite(b) and 0 <= a <= b):
+            return []
+        if x[0].isspace() or boundary or not out:
+            out.append([a, b, x.strip()])
         else:
             out[-1][1], out[-1][2] = max(out[-1][1], b), out[-1][2] + x
+        boundary = x[-1].isspace()
     return [tuple(w) for w in out]
+
+
+def valid_word_times(wt, text):
+    """Use word times only when they preserve the text and form a finite, ordered, nonempty interval."""
+    try:
+        return bool(wt) and [w for _, _, w in wt] == text.split() \
+            and all(math.isfinite(a) and math.isfinite(b) and 0 <= a <= b for a, b, _ in wt) \
+            and all(a <= c and b <= d for (a, b, _), (c, d, _) in zip(wt, wt[1:])) \
+            and wt[0][0] < wt[-1][1]
+    except (TypeError, ValueError):
+        return False
 
 
 def words(t):
@@ -242,7 +271,9 @@ def resegment(segs, pause=2.0, max_words=45):
     for seg in segs:
         s, e, text = seg[0], seg[1], seg[2]
         toks = text.split()
-        wt = seg[3] if len(seg) > 3 and seg[3] and len(seg[3]) == len(toks) else None
+        wt = seg[3] if len(seg) > 3 and valid_word_times(seg[3], text) else None
+        if wt and not (s <= wt[0][0] and wt[-1][1] <= e):
+            wt = None
         if wt:
             words_ += [(a, max(a, b), w, i == 0) for i, (a, b, w) in enumerate(wt)]
         else:
@@ -308,7 +339,9 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted
     line stays at `max_sentences` sentences and `max_words` words or fewer, so a long monologue reads as several
     timestamped lines. Returns [(start_s, end_s, speaker, text)]."""
     def start(seg):
-        return max(seg[0], seg[3][0][0]) if len(seg) > 3 and seg[3] else speech_start(seg[0], seg[1], seg[2])
+        if len(seg) > 3 and valid_word_times(seg[3], seg[2]) and seg[0] <= seg[3][0][0] and seg[3][-1][1] <= seg[1]:
+            return seg[3][0][0]
+        return speech_start(seg[0], seg[1], seg[2])
 
     def prep(segs):
         return resegment(sorted(((start(x), x[1], x[2], x[3] if len(x) > 3 else None) for x in segs if words(x[2])),
