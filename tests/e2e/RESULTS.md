@@ -1,5 +1,7 @@
 # Live assist end-to-end results
 
+Call identifiers and quoted dialogue below are synthetic replacements. The measurements describe the original runs.
+
 Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken by `say -v Samantha` into THEM's fake mic, US sending the Call Recorder Mic, hotkeys synthesized as HID events, push-to-ask and our own line played through the speakers into the real mic by a helper the system-audio tap leaves out; the raw mic is kept (mic-raw.wav) so mic echo cancellation is measured A/B on the same call. Harness: `python3 tests/e2e/run_e2e.py` (see its docstring).
 
 ## Final check, 2026-10-23 (main at dc742a9, app installed from it)
@@ -11,8 +13,8 @@ Real WebRTC call on this Mac: two Playwright Chromium peers, the prospect spoken
 | `callrec doctor` on the installed app | every item ok ("Ready") |
 | `callrec selftest` (5 s, speakers) | PASSED; mic echo cancellation on |
 | Library build (`callrec library`) | ok |
-| Full e2e, run 104531 | 62/63; the one miss is the business answer's latency (3.64 s vs 2.5 s) |
-| Mic echo cancellation (A/B on that call) | Them speech in the mic 0.0261 -> 0.0027 RMS (-19.8 dB; -26.4 dB after the first line); Them lines whisper transcribed from the mic 12/12 -> 0/12; our line accuracy 1.0, level -0.3 dB; echo delay 19 ms. Run 102611: -23.1 dB, 0/12 |
+| Full e2e, run 125000 | 62/63; the one miss is the business answer's latency (3.64 s vs 2.5 s) |
+| Mic echo cancellation (A/B on that call) | Them speech in the mic 0.0261 -> 0.0027 RMS (-19.8 dB; -26.4 dB after the first line); Them lines whisper transcribed from the mic 12/12 -> 0/12; our line accuracy 1.0, level -0.3 dB; echo delay 19 ms. Run 124000: -23.1 dB, 0/12 |
 | Push-to-ask | silent to the call during the hold, marked "to assistant", Listening card normal size; answer 2.32 s after release |
 | coreaudiod after the run | 5% CPU |
 | Visual review of the screen recording (3 reviewers, 4 fps + 8 fps around every panel change) | PASS: no raw-question flash, title and answer together, placeholder resolves, no stuck "…", pills (now outside the card) never cover text, Listening card normal size. Cosmetic: when the ↓ answer starts streaming, the card is still at placeholder height for about 0.1 s (a half-cut line and a scrollbar), then grows |
@@ -25,7 +27,7 @@ speech to final). Echo cancellation adds nothing here: the push-to-ask audio is 
 
 Frames are generated locally during e2e runs and are not committed.
 
-## Run 2026-10-23-104531 (62/63 passed)
+## Run 2026-01-01-125000 (62/63 passed)
 
 Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 0.704, term1 0.685, business 3.636, long 8.73, long_after_end 2.37, ptt 2.323
 
@@ -74,7 +76,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | ptt: ptt.json has a span | PASS | [{"start": 203.277, "end": 206.153}] |
 | ptt: answered | PASS |  |
 | ptt: answer first text <= 2.5 s after release | PASS | 2.323 s |
-| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer heard the question | PASS | How can I present the price? |
 | ptt: answer is one sayable line | PASS | We quote per customer, so once we understand your needs we can give you a specific number. |
 | ptt: transcript marks it 'to assistant' | PASS |  |
 | ptt: the spoken question did not also fire from the call side | PASS |  |
@@ -86,7 +88,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | aec: whisper transcribes at most 2 Them lines from the mic track (and fewer than from the raw mic) | PASS | raw mic 12/12, echo-cancelled 0 [] |
 | aec: our own line survives (word accuracy >= 0.8) | PASS | echo-cancelled 1.0 (raw 1.0), level -0.3 dB vs raw |
 | aec: our own line's level kept (within 3 dB of the raw mic) | PASS | -0.3 dB |
-| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-104459", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-01-01-124900", "status": "assist off", "procs": "", "skipped": null, "error": null} |
 | hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2418 |
 | hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
 | personal call: live assist did not start by itself | PASS | on by itself: False |
@@ -99,7 +101,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | library renders the call (with its assist cards) | PASS | index.html |
 | teardown: coreaudiod back to idle (< 30% CPU) after the run | PASS | 5% |
 
-## Run 2026-10-23-102611 (60/63 passed)
+## Run 2026-01-01-124000 (60/63 passed)
 
 Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 0.913, term1 0.745, business 2.694, long 9.927, long_after_end 3.55, ptt 2.516
 
@@ -148,7 +150,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | ptt: ptt.json has a span | PASS | [{"start": 202.769, "end": 205.644}] |
 | ptt: answered | PASS |  |
 | ptt: answer first text <= 2.5 s after release | FAIL | 2.516 s |
-| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer heard the question | PASS | How can I present the price? |
 | ptt: answer is one sayable line | PASS | We quote per customer once we understand what you need, so I'd rather give you an accurate number after we scope it together. |
 | ptt: transcript marks it 'to assistant' | PASS |  |
 | ptt: the spoken question did not also fire from the call side | PASS |  |
@@ -160,7 +162,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | aec: whisper transcribes at most 2 Them lines from the mic track (and fewer than from the raw mic) | PASS | raw mic 12/12, echo-cancelled 0 [] |
 | aec: our own line survives (word accuracy >= 0.8) | PASS | echo-cancelled 1.0 (raw 1.0), level -0.3 dB vs raw |
 | aec: our own line's level kept (within 3 dB of the raw mic) | PASS | -0.3 dB |
-| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-102543", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-01-01-123900", "status": "assist off", "procs": "", "skipped": null, "error": null} |
 | hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2265 |
 | hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
 | personal call: live assist did not start by itself | PASS | on by itself: False |
@@ -173,7 +175,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | library renders the call (with its assist cards) | PASS | index.html |
 | teardown: coreaudiod back to idle (< 30% CPU) after the run | PASS | 4% |
 
-## Run 2026-10-23-095119 (56/60 passed)
+## Run 2026-01-01-123000 (56/60 passed)
 
 Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 0.927, business 3.216, long 8.218, long_after_end 1.85, ptt 2.305
 
@@ -219,7 +221,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | ptt: ptt.json has a span | PASS | [{"start": 203.301, "end": 206.179}] |
 | ptt: answered | PASS |  |
 | ptt: answer first text <= 2.5 s after release | PASS | 2.305 s |
-| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer heard the question | PASS | How can I present the price? |
 | ptt: answer is one sayable line | PASS | We quote per customer, so once I understand your three offices and their current systems, I can give you a clear number. |
 | ptt: transcript marks it 'to assistant' | PASS |  |
 | ptt: the spoken question did not also fire from the call side | PASS |  |
@@ -231,7 +233,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | aec: whisper transcribes at most 2 Them lines from the mic track (and fewer than from the raw mic) | PASS | raw mic 12/12, echo-cancelled 0 [] |
 | aec: our own line survives (word accuracy >= 0.8) | PASS | echo-cancelled 1.0 (raw 1.0), level -0.3 dB vs raw |
 | aec: our own line's level kept (within 3 dB of the raw mic) | PASS | -0.3 dB |
-| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-095047", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-01-01-122900", "status": "assist off", "procs": "", "skipped": null, "error": null} |
 | hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2352 |
 | hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
 | personal call: live assist did not start by itself | PASS | on by itself: False |
@@ -244,7 +246,7 @@ Mic echo cancellation (A/B on this call: raw mic vs recorded track): Them speech
 | library renders the call (with its assist cards) | PASS | index.html |
 | teardown: coreaudiod back to idle (< 30% CPU) after the run | PASS | 4% |
 
-## Run 2026-10-23-045723 (55/55 passed)
+## Run 2026-01-01-122000 (55/55 passed)
 
 Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 0.917, term1 0.831, business 2.448, long 8.523, long_after_end 2.16, ptt 2.312
 
@@ -289,14 +291,14 @@ US-sent audio RMS: hold_max 0.00e+00, say_max 0.00e+00, before_max 3.55e-02, aft
 | ptt: ptt.json has a span | PASS | [{"start": 195.326, "end": 198.651}] |
 | ptt: answered | PASS |  |
 | ptt: answer first text <= 2.5 s after release | PASS | 2.312 s |
-| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer heard the question | PASS | How can I present the price? |
 | ptt: answer is one sayable line | PASS | We quote per customer, so once we understand your three offices and what you need, we can give you a figure that fits. |
 | ptt: transcript marks it 'to assistant' | PASS |  |
 | ptt: the spoken question did not also fire from the call side | PASS |  |
 | ptt: US-sent audio silent during the hold | PASS | max RMS 0.00e+00 over 139 blocks |
 | ptt: US-sent audio live before and after the hold | PASS | before 3.55e-02, after 9.88e-04 |
 | ptt: the real mic heard the phrase during the hold | PASS | mic track RMS 1.60e-02 |
-| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-045656", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-01-01-121900", "status": "assist off", "procs": "", "skipped": null, "error": null} |
 | hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2652 |
 | hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
 | personal call: live assist did not start by itself | PASS | on by itself: False |
@@ -308,7 +310,7 @@ US-sent audio RMS: hold_max 0.00e+00, say_max 0.00e+00, before_max 3.55e-02, aft
 | transcript shows the assist cards | PASS |  |
 | library renders the call (with its assist cards) | PASS | index.html |
 
-## Run 2026-10-23-045108 (54/55 passed)
+## Run 2026-01-01-121000 (54/55 passed)
 
 Latencies (s, engine-measured from end of speech, or from the key release for push-to-ask): cost 1.067, term1 0.892, business 1.173, long 7.667, long_after_end 1.28, ptt 2.683
 
@@ -353,14 +355,14 @@ US-sent audio RMS: hold_max 0.00e+00, say_max 0.00e+00, before_max 4.12e-02, aft
 | ptt: ptt.json has a span | PASS | [{"start": 195.319, "end": 198.621}] |
 | ptt: answered | PASS |  |
 | ptt: answer first text <= 2.5 s after release | FAIL | 2.683 s |
-| ptt: answer heard the question | PASS | How should I explain our pricing? |
+| ptt: answer heard the question | PASS | How can I present the price? |
 | ptt: answer is one sayable line | PASS | Our pricing depends on what your team needs, so we quote per customer once we understand your setup. |
 | ptt: transcript marks it 'to assistant' | PASS |  |
 | ptt: the spoken question did not also fire from the call side | PASS |  |
 | ptt: US-sent audio silent during the hold | PASS | max RMS 0.00e+00 over 139 blocks |
 | ptt: US-sent audio live before and after the hold | PASS | before 4.12e-02, after 1.45e-02 |
 | ptt: the real mic heard the phrase during the hold | PASS | mic track RMS 1.60e-02 |
-| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-10-23-045041", "status": "assist off", "procs": "", "skipped": null, "error": null} |
+| personal call with assist off: no engine, nothing sent to OpenAI or Claude live | PASS | {"sid": "2026-01-01-120900", "status": "assist off", "procs": "", "skipped": null, "error": null} |
 | hub copy: received, without push-to-ask, muted or assist lines | PASS | filed to e2etest: e2e-1 bad=[] nate_ptt=False len=2591 |
 | hub meta: only whitelisted keys | PASS | ['attendees', 'date', 'duration', 'id', 'key', 'label', 'me', 'participants', 'project', 'recorded_by', 'ref', 'source', 'started'] |
 | personal call: live assist did not start by itself | PASS | on by itself: False |

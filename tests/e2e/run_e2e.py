@@ -296,7 +296,7 @@ def personal_off_phase():
     time.sleep(3)
     vol0 = volume()
     volume(40)
-    sh("say", "-v", "Samantha", "synthetic test line And what is your EBITDA?")
+    sh("say", "-v", "Samantha", "Well, what is the price for this package? And what is your EBITDA?")
     volume(vol0)
     time.sleep(4)
     procs = sh("pgrep", "-fl", "callrec assist (run|auto)").stdout
@@ -817,7 +817,7 @@ def assess(sid):
         hub = hub_test(sid)
         md = hub.get("received.md") or ""
         bad = [x for x in ("(to assistant)", "Assist ·", "_(muted)_", "(muted)", "TEST CARD") if x in md]
-        nate_ptt = re.search(r"\*\*Nate\*\*[^\n]*explain our pricing", md)
+        nate_ptt = re.search(r"\*\*Nate\*\*[^\n]*present the price", md)
         check("hub copy: received, without push-to-ask, muted or assist lines", bool(md) and not bad and not nate_ptt,
               f"{hub.get('out')} bad={bad} nate_ptt={bool(nate_ptt)} len={len(md)}")
         from callrec import cli as _cli

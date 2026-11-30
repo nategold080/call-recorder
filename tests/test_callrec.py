@@ -63,10 +63,11 @@ check("merge joins close same-speaker segments up to 2 sentences",
       "time today. I run the outreach" in lines[0][3] and lines[1][3] == "We manage forty storage sites in Ohio. What would the audit cost?")
 check("merge drops mic echo of system audio", not any("40 storage" in t or t == "can do that by friday" for *_, t in lines))
 check("merge keeps our words spoken over theirs", any(t == "Perfect, thank you." for *_, t in lines))
-segs7 = [(1.63, 4.94, "synthetic test line"), (4.94, 7.52, "synthetic test line"),
-         (7.52, 10.86, "synthetic test line"),
-         (10.86, 13.0, "synthetic test line"), (13.0, 16.2, "synthetic test line"),
-         (16.2, 22.76, "synthetic test line"), (22.76, 24.22, "I am now waiting.")]
+# Invented dialogue with continuous segment boundaries and a sentence split across two segments.
+segs7 = [(1.63, 4.94, "Welcome, let's check whether the display works."), (4.94, 7.52, "I'll now read out the labels"),
+         (7.52, 10.86, "and we can check if every word appears on the board beside us."),
+         (10.86, 13.0, "I'm now reading from the second column."), (13.0, 16.2, "Does this label look clear?"),
+         (16.2, 22.76, "I'll now move onto the final page."), (22.76, 24.22, "The page is blank.")]
 l7 = tr.merge(segs7, [], me="Nate")
 check("back-to-back segments become several lines, nothing lost",
       len(l7) == 3 and all(tr.sentences(t) <= 2 for *_, t in l7) and " ".join(t for *_, t in l7) == " ".join(x[2] for x in segs7))
@@ -77,24 +78,24 @@ check("mute.json loads as spans; an open span runs to the end", spans == [(9.5, 
 check("no mute.json -> no spans (Accessibility denied: silent)", tr.load_mute(os.path.join(TMP, "nope.json")) == [])
 lm = tr.merge(segs7, [(14.0, 15.0, "Them talking.")], me="Nate", muted=spans)
 check("muted mic lines labelled, the other side never marked",
-      [w for s, e, w, t in lm if t.startswith("I'm now speaking")] == ["Nate" + tr.MUTED]
-      and [w for s, e, w, t in lm if t.startswith("Hello")] == ["Nate"] and all(not w.startswith("Them (") for s, e, w, t in lm))
+      [w for s, e, w, t in lm if t.startswith("I'm now reading")] == ["Nate" + tr.MUTED]
+      and [w for s, e, w, t in lm if t.startswith("Welcome")] == ["Nate"] and all(not w.startswith("Them (") for s, e, w, t in lm))
 check("muted line renders as **Nate** _(muted)_:", tr.line_md(11, "Nate" + tr.MUTED, "hi") == "[00:00:11] **Nate** _(muted)_: hi")
-# synthetic test line
-# (277.23 s; ptt.json held 282.6-289.2 s), so a plain overlap test missed it; the reaction after it is not to-assistant.
-mic23 = [(263.23, 266.06, "synthetic test line"), (271.7, 274.27, "Hello."),
-         (277.23, 285.02, "How should I explain our pricing?"), (288.12, 293.05, "Oh, that's cool."),
-         (69.18, 103.96, "Hey, how's your week going?")]
-l23 = tr.merge(mic23, [], me="Nate", muted=[(101.2, 269.1)], ptt=[(282.643, 289.175)])
-who23 = {t: w for s, e, w, t in l23}
-check("synthetic test line",
-      who23["How should I explain our pricing?"] == "Nate" + tr.PTT and who23["Oh, that's cool."] == "Nate"
-      and who23["Hello."] == "Nate")
+# Invented dialogue with an early Whisper start: the six-word question starts ~5 s before push-to-ask is held.
+# Preserve the timing and word counts to exercise speech-start estimation; the following reaction is not to-assistant.
+mic_early = [(263.23, 266.06, "I'll place this chart by the door, then bring the other sheet."), (271.7, 274.27, "Ready."),
+             (277.23, 285.02, "How could I describe the layout?"), (288.12, 293.05, "Yes, that fits."),
+             (69.18, 103.96, "Well, how's the new display?")]
+lines_early = tr.merge(mic_early, [], me="Nate", muted=[(101.2, 269.1)], ptt=[(282.643, 289.175)])
+who_early = {t: w for s, e, w, t in lines_early}
+check("ptt: whisper's early start still marks the question to-assistant",
+      who_early["How could I describe the layout?"] == "Nate" + tr.PTT and who_early["Yes, that fits."] == "Nate"
+      and who_early["Ready."] == "Nate")
 check("speech start: a long segment starts where its words plausibly began, short ones unchanged",
-      [round(s, 1) for s, e, w, t in l23 if t.startswith("How should")] == [281.3] and tr.speech_start(271.7, 274.27, "Hello.") == 271.7)
+      [round(s, 1) for s, e, w, t in lines_early if t.startswith("How could")] == [281.3] and tr.speech_start(271.7, 274.27, "Ready.") == 271.7)
 check("mute: Meet's span (101.2-269.1) marks lines inside it, not after the unmute",
-      who23["synthetic test line"] == "Nate" + tr.MUTED
-      and who23["Hey, how's your week going?"] == "Nate" + tr.MUTED)
+      who_early["I'll place this chart by the door, then bring the other sheet."] == "Nate" + tr.MUTED
+      and who_early["Well, how's the new display?"] == "Nate" + tr.MUTED)
 check("to-assistant line renders and stays out of the summary text",
       tr.line_md(281.3, "Nate" + tr.PTT, "q") == "[00:04:41] **Nate** _(to assistant)_: q")
 p0, p1 = tr.summary_prompt("Nate"), tr.summary_prompt("Nate", "Acme", "audit", muted=True, gaps=True)
@@ -251,37 +252,37 @@ def new_call(sid, app="Chrome", started=1792700000.0, **m):
 
 
 fake_google(ev("jo@acme.com"))
-new_call("2026-10-22-100000")
-m = cli.identify("2026-10-22-100000")
+new_call("2026-01-01-100000")
+m = cli.identify("2026-01-01-100000")
 check("call start: the calendar event gives title, attendees and Meet link", m["event"]["title"] == "Weekly" and m["event"]["meet"])
 check("call start: attendee matched to the project -> filed target set, no question",
       (m["integration"], m["key"], m["label"], m.get("project")) == ("demo", "acme.com", "Acme Storage", "audit"))
 fake_google(ev("a@acme.com", "b@beta.io"))
-new_call("2026-10-22-110000")
-m = cli.identify("2026-10-22-110000")
+new_call("2026-01-01-110000")
+m = cli.identify("2026-01-01-110000")
 check("ambiguous: no target, candidates kept for the question (offered first)", not m.get("key") and len(m["candidates"]) == 2
-      and [s["key"] for s in cli.suggest("2026-10-22-110000")][:2] == ["demo:acme.com", "demo:beta.io"])
+      and [s["key"] for s in cli.suggest("2026-01-01-110000")][:2] == ["demo:acme.com", "demo:beta.io"])
 fake_google(None)
-new_call("2026-10-22-120000")
-m = cli.identify("2026-10-22-120000", names=["Raj Patel"])
+new_call("2026-01-01-120000")
+m = cli.identify("2026-01-01-120000", names=["Raj Patel"])
 check("impromptu call: a known contact name is a suggestion, never auto-filed",
       not m.get("key") and not m.get("event") and [(c["key"], c["via"]) for c in m["candidates"]] == [("beta.io", "name")]
-      and cli.suggest("2026-10-22-120000")[0]["key"] == "demo:beta.io")
+      and cli.suggest("2026-01-01-120000")[0]["key"] == "demo:beta.io")
 fake_google({"id": "e9", "title": "Chat", "attendees": [{"email": "raj.patel@gmail.com", "name": "Raj Patel"}]})
-new_call("2026-10-22-121000")
-m = cli.identify("2026-10-22-121000")
+new_call("2026-01-01-121000")
+m = cli.identify("2026-01-01-121000")
 check("calendar attendee whose display NAME matches a contact but email does not: suggestion only",
       not m.get("key") and [(c["key"], c["via"]) for c in m["candidates"]] == [("beta.io", "name")])
 fake_google({"id": "e10", "title": "Chat", "attendees": [{"email": "pal@gmail.com"}, {"email": "x@globex.com"}]})
-new_call("2026-10-22-122000")
-m = cli.identify("2026-10-22-122000")
+new_call("2026-01-01-122000")
+m = cli.identify("2026-01-01-122000")
 check("exact attendee email domain (non-free-mail) still auto-files; free-mail never matches on its domain",
       m.get("key") == "globex.com" and [c["via"] for c in m["candidates"]] == ["domain"])
 check("free-mail attendee alone: no domain match", integrations.match(ev("pal@gmail.com")) == []
       and cli.candidates(ev("pal@gmail.com")) == ([], None))
 google.connected = lambda: False
-new_call("2026-10-22-130000")
-m = cli.identify("2026-10-22-130000")
+new_call("2026-01-01-130000")
+m = cli.identify("2026-01-01-130000")
 check("Google not connected: no event, no candidates, nothing breaks", not m.get("event") and m["candidates"] == [] and not m.get("key"))
 
 
@@ -303,7 +304,7 @@ def fake_call(sid, mic_segs, sys_segs, n=1, secs=30, notes=(), **m):
     return d
 
 
-sid = "2026-10-22-143000"
+sid = "2026-01-01-143000"
 d = fake_call(sid, mic, sys_, notes=[(65, "wants a quote by Friday")],
               event=ev("jo@acme.com", title="Acme audit kickoff"), integration="demo", key="acme.com", label="Acme Storage")
 json.dump({"app": "Zoom", "candidates": AX}, open(os.path.join(d, "participants.json"), "w"))
@@ -329,25 +330,25 @@ check("file hook gets only the whitelisted payload and a whitelisted meta file, 
       and log[0]["transcript"].endswith("hub.md"))
 check("the hook's record has the summary + transcript", "**Them:** We manage forty" in open(os.path.join(PROJ, mt["filed"])).read())
 
-d2 = fake_call("2026-10-22-160000", [(1, 3, "Hey mum, call you back later.")], [])
-run("process", "2026-10-22-160000")
+d2 = fake_call("2026-01-01-160000", [(1, 3, "Hey mum, call you back later.")], [])
+run("process", "2026-01-01-160000")
 check("no match: personal, transcript kept locally, hook never called",
       "Hey mum" in open(os.path.join(d2, "transcript.md")).read() and len(open(os.path.join(PROJ, "filed.log")).readlines()) == 1
       and "- integration: none (personal)" in open(os.path.join(d2, "transcript.md")).read())
 check("silent call audio: mic lines still labelled with our name", "**Nate:** Hey mum" in open(os.path.join(d2, "transcript.md")).read())
-r = run("file", "2026-10-22-160000", "demo:beta.io")
+r = run("file", "2026-01-01-160000", "demo:beta.io")
 check("file later: a processed personal call is filed on request", r.returncode == 0 and "filed to demo" in r.stdout
-      and core.meta("2026-10-22-160000").get("filed"))
-open(os.path.join(TMP, "call-2026-10-13-2030.srt"), "w").write(srt)
-r = run("add", "beta insurance", os.path.join(TMP, "call-2026-10-13-2030.srt"))
-imp = [x for x in os.listdir(core.audio_dir()) if x.startswith("2026-10-13-2030")]
+      and core.meta("2026-01-01-160000").get("filed"))
+open(os.path.join(TMP, "call-2025-12-31-2030.srt"), "w").write(srt)
+r = run("add", "beta insurance", os.path.join(TMP, "call-2025-12-31-2030.srt"))
+imp = [x for x in os.listdir(core.audio_dir()) if x.startswith("2025-12-31-2030")]
 check(".srt import: dated from the file name, timestamps kept, filed",
       imp and "[00:01:02] **Speaker:** Yes, speaking." in open(os.path.join(core.audio_dir(), imp[0], "transcript.md")).read()
       and core.meta(imp[0]).get("filed"))
 check("list shows where each call went", "demo: records/" in run("list").stdout and "personal" not in "")
 
 # ---- 5b. privacy: what reaches the hub, the summary input, file permissions
-sid = "2026-10-22-171500"
+sid = "2026-01-01-171500"
 d = fake_call(sid, [(1, 3, "Hi there, thanks for joining."), (10, 12, "Psst, don't go below eight k."),
                     (20, 22, "How should I price this?")], [(5, 8, "We want an audit of the sites.")],
               notes=[(30, "private typed note")], integration="demo", key="acme.com", label="Acme Storage")
@@ -392,11 +393,11 @@ check("ptt edge inside a 10 s segment: the part after the press is (to assistant
       and " ".join(t_ for *_, t_ in l4).startswith("so the sites"))
 l5 = tr.merge([(100.0, 110.0, "one two three four", [(100, 101, "one"), (101, 102, "two"), (107, 108, "three"), (108, 109, "four")])],
               [], me="Nate", muted=[(105.0, 120.0)])
-# synthetic test line
-rs = tr.resegment([(14.5, 32.0, "Hi. synthetic test line synthetic test line", None),
-                   (32.0, 34.0, "cost us? synthetic test line", None)])
+# resegment: synthetic fixed-size pieces re-cut into sentences; long ones split at a comma
+rs = tr.resegment([(14.5, 32.0, "Welcome. Please bring the revised chart along. Now, which column should we review", None),
+                   (32.0, 34.0, "next week? Our EBITDA has grown steadily through this quarter.", None)])
 check("resegment: sentences across whisper pieces", [t for s_, e_, t, w_ in rs] ==
-      ["Hi.", "synthetic test line", "synthetic test line", "synthetic test line"])
+      ["Welcome.", "Please bring the revised chart along.", "Now, which column should we review next week?", "Our EBITDA has grown steadily through this quarter."])
 long_ = " ".join(["word"] * 30) + ", " + " ".join(["more"] * 30) + "."
 check("resegment: a 60-word sentence splits at its comma", [len(t.split()) for *_, t, w_ in tr.resegment([(0, 30, long_)])] == [30, 30])
 check("resegment: a new capitalised whisper segment starts a sentence; 'I' does not",
@@ -451,7 +452,7 @@ def fake_launch(dd, segment=1):
 
 cli.launch = fake_launch
 google.connected = lambda: False
-sid = "2026-10-22-170000"
+sid = "2026-01-01-170000"
 T0 = 1792800000.0
 d = fake_call(sid, [(1, 3, "Before the drop, can you hear me?")], [(4, 6, "Yes, loud and clear.")], secs=60,
               integration="demo", key="acme.com", label="Acme Storage", app="Chrome", event=ev("jo@acme.com"),
@@ -531,7 +532,7 @@ check("auto-stop: never armed when no call app was seen", feed(cli.CallEnd(), tl
 check("auto-stop: unknown readings never stop it", feed(cli.CallEnd(), tl((0, 30, chrome), (30, 300, None))) is None)
 check("no keep command and no countdown any more", not hasattr(cli, "keep") and "ending" not in json.dumps(core.DEFAULTS))
 
-sid = "2026-10-23-120000"
+sid = "2026-01-02-120000"
 new_call(sid, app="Chrome", started=time.time())
 fake_rec = subprocess.Popen(["sleep", "60"])
 core.state(recording={"id": sid, "pid": fake_rec.pid, "started": time.time(), "company": "", "segment": 1}, ended=None)
@@ -564,7 +565,7 @@ check("no countdown state is ever written", not any("ending" in s and s["ending"
 check("watcher logs armed / released / fired", any("armed" in l for l in wlog) and any("released" in l for l in wlog)
       and any("fired" in l for l in wlog))
 check("a manual stop after the auto-stop doesn't stop it twice", cli.stop_recorder() is None and spawned == [sid])
-sid2 = "2026-10-23-130000"
+sid2 = "2026-01-02-130000"
 new_call(sid2, app="Chrome", started=time.time())
 fake_rec2 = subprocess.Popen(["sleep", "60"])
 core.state(recording={"id": sid2, "pid": fake_rec2.pid, "started": time.time(), "segment": 1})
@@ -597,9 +598,9 @@ echo '{{"type":"result","is_error":false,"result":"Sure.\\\\n### Summary\\\\n- T
 """)
 os.chmod(os.path.join(fake, "claude"), 0o755)
 senv = {"PATH": fake + os.pathsep + os.environ["PATH"], "CALLREC_NO_SUMMARY": ""}
-d4 = fake_call("2026-10-23-090000", [(1, 3, "Testing the summary.")], [], integration="demo", key="acme.com",
+d4 = fake_call("2026-01-02-090000", [(1, 3, "Testing the summary.")], [], integration="demo", key="acme.com",
                label="Acme Storage", event=ev("jo@acme.com", title="Acme audit kickoff"))
-run("process", "2026-10-23-090000", extra_env=senv)
+run("process", "2026-01-02-090000", extra_env=senv)
 args = open(os.path.join(TMP, "claude-args")).read().split("\n") if os.path.exists(os.path.join(TMP, "claude-args")) else []
 use = json.load(open(os.path.join(d4, "summary_usage.json"))) if os.path.exists(os.path.join(d4, "summary_usage.json")) else {}
 stdin = open(os.path.join(TMP, "claude-stdin")).read() if os.path.exists(os.path.join(TMP, "claude-stdin")) else ""
@@ -607,7 +608,7 @@ check("summary: pinned model, JSON output, no tools, no settings", all(x in " ".
       and "--tools" in args and args[args.index("--tools") + 1] == "")
 check("summary: .result parsed into the transcript, usage logged", "They tested the recorder." in open(os.path.join(d4, "transcript.md")).read()
       and use.get("input_tokens") == 900 and use.get("total_cost_usd") == 0.0123 and use.get("model") == "claude-sonnet-x")
-summary_meta = core.meta("2026-10-23-090000")
+summary_meta = core.meta("2026-01-02-090000")
 filed_summary = open(os.path.join(PROJ, summary_meta["filed"])).read()
 check("file hook keeps the summary and transcript with whitelisted metadata",
       "They tested the recorder." in filed_summary and "Testing the summary." in filed_summary
@@ -621,31 +622,31 @@ check("summary context: Calendar and project records without email access", "Cal
 google.connected = lambda: False
 check("summary context: nothing known -> no background block", cli.background("x", {}) == "")
 open(os.path.join(TMP, "claude-fail"), "w").close()
-d5 = fake_call("2026-10-23-091000", [(1, 3, "Second test.")], [])
-run("process", "2026-10-23-091000", extra_env=senv)
+d5 = fake_call("2026-01-02-091000", [(1, 3, "Second test.")], [])
+run("process", "2026-01-02-091000", extra_env=senv)
 t5 = open(os.path.join(d5, "transcript.md")).read() if os.path.exists(os.path.join(d5, "transcript.md")) else ""
 check("summary failure: transcript still saved, no summary", "Second test." in t5 and "_No summary" in t5)
 
 # ---- 9. the call library and state.last
 idx = os.path.join(CALLS, "index.html")
 html = open(idx).read() if os.path.exists(idx) else ""
-check("library rebuilt after processing: calls listed, gap line shown", all(x in html for x in ("2026-10-22-143000", "2026-10-22-170000"))
+check("library rebuilt after processing: calls listed, gap line shown", all(x in html for x in ("2026-01-01-143000", "2026-01-01-170000"))
       and "reconnected after 2 min" in html)
 last = core.state().get("last") or {}
-check("state.last points at the latest processed call", last.get("id") == "2026-10-23-091000")
+check("state.last points at the latest processed call", last.get("id") == "2026-01-02-091000")
 
 # ---- 10. migration from the fractional-ops layout (temp copies)
 old = os.path.join(TMP, "old")
-os.makedirs(os.path.join(old, "calls", "2026-10-01-100000"))
+os.makedirs(os.path.join(old, "calls", "2025-01-01-100000"))
 os.makedirs(os.path.join(old, "models"))
 open(os.path.join(old, "models", "ggml-x.bin"), "w").write("m")
-json.dump({"id": "2026-10-01-100000", "key": "acme.com", "hub": "calls/nate/x.md"}, open(os.path.join(old, "calls", "2026-10-01-100000", "meta.json"), "w"))
+json.dump({"id": "2025-01-01-100000", "key": "acme.com", "hub": "calls/nate/x.md"}, open(os.path.join(old, "calls", "2025-01-01-100000", "meta.json"), "w"))
 json.dump({"ending": {"id": "z"}, "recording": None}, open(os.path.join(old, "calls", "state.json"), "w"))
 json.dump({"auto_stop_seconds": 5, "model": "small.en", "detect": 1}, open(os.path.join(old, "calls.json"), "w"))
 os.environ["CALLREC_CONFIG"] = os.path.join(TMP, "new-config.json")
 cli.migrate(old_cfg=os.path.join(old, "calls.json"), old_audio=os.path.join(old, "calls"), old_models=os.path.join(old, "models"),
             new_audio=os.path.join(TMP, "new-calls"), new_models=os.path.join(TMP, "new-models"))
-nm = json.load(open(os.path.join(TMP, "new-calls", "2026-10-01-100000", "meta.json")))
+nm = json.load(open(os.path.join(TMP, "new-calls", "2025-01-01-100000", "meta.json")))
 check("migrate: calls + models moved, symlinks left behind", os.path.islink(os.path.join(old, "calls")) and os.path.islink(os.path.join(old, "models"))
       and os.path.exists(os.path.join(TMP, "new-models", "ggml-x.bin")))
 check("migrate: hub filing becomes the fractional-ops integration's filing", nm.get("filed") == "calls/nate/x.md"

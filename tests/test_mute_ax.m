@@ -23,15 +23,15 @@ int main(void) {
     // Meet's button names the action: "Turn off microphone" = live now, "Turn on microphone" = muted now.
     check(mute_from_label(@"Chrome", @"Turn off microphone") == 0, @"Meet 'Turn off microphone' -> live (0)");
     check(mute_from_label(@"Chrome", @"Turn on microphone (⌘ + d)") == 1, @"Meet 'Turn on microphone (⌘ + d)' -> muted (1)");
-    check(mute_from_label(@"Chrome", @"Mute nathan goldberg's microphone") == -1, @"Meet 'Mute <other>'s microphone' -> -1");
+    check(mute_from_label(@"Chrome", @"Mute test participant's microphone") == -1, @"Meet 'Mute <other>'s microphone' -> -1");
     check(mute_from_label(@"Chrome", @"You can't unmute someone else") == -1, @"Meet 'You can't unmute someone else' -> -1");
     check(mute_from_label(@"Chrome", @"Your microphone is off.") == -1, @"Meet status text -> -1");
     check(mute_from_label(@"Zoom", @"Unmute audio") == 1, @"Zoom 'Unmute audio' -> muted (1)");
     check(mute_from_label(@"Zoom", @"Mute audio") == 0, @"Zoom 'Mute audio' -> live (0)");
     check(mute_from_label(@"Zoom", @"Mute") == -1, @"Zoom bare 'Mute' (another participant) -> -1");
 
-    // synthetic test line
-    NSArray *seq = @[@[@1.1, @"Turn off microphone"], @[@38.1, @"3:10"], @[@69.1, @"Mute nathan goldberg's microphone"],
+    // Synthetic label sequence: one span [101.1, 269.1].
+    NSArray *seq = @[@[@1.1, @"Turn off microphone"], @[@38.1, @"3:10"], @[@69.1, @"Mute test participant's microphone"],
                      @[@101.1, @"Turn on microphone (⌘ + d)"], @[@105.1, @"Are you talking? Your mic is off."], @[@150.0, @""],
                      @[@200.0, @"Turn on microphone (⌘ + d)"], @[@267.1, @"You can't unmute someone else"],
                      @[@269.1, @"Turn off microphone (⌘ + d)"], @[@270.1, @"Your microphone is on."], @[@300.0, @"Turn off microphone"]];

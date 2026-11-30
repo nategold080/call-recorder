@@ -6,12 +6,13 @@ import subprocess
 import threading
 import sys
 import time
+import unittest
 import wave
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from callrec.assist import stt
 
-CLIPS = "/private/tmp/claude-501/-Users-nathangoldberg/0c2594ec-d4f1-4257-8865-a930cfca6bff/scratchpad/latency-stt/clips"
+CLIPS = os.path.expanduser(os.environ.get("CALLREC_TEST_STT_CLIPS_DIR", ""))
 CHUNK = stt.SR // 10  # the recorder flushes every 100 ms
 
 
@@ -127,50 +128,47 @@ def test_prompt_echo_dropped(tmp_path):
     f, p = stt.clean_text, "We talked about EBITDA and ARR."
     assert f("We talked about EBITDA and ARR.", 3000, p) == "" and f("talked about EBITDA", 3000, p) == ""
     assert f("EBITDA?", 3000, p) == "EBITDA?"  # a lone spoken term still passes
-    assert f("synthetic test line", 3000, p) == "synthetic test line"
+    assert f("Can we estimate this EBITDA?", 3000, p) == "Can we estimate this EBITDA?"
 
 
 def test_term_whole_word_on_final_text(tmp_path):
     from callrec.assist import route
     s = route.TermSpotter([{"id": "t1", "q": "EBITDA"}])
-    # synthetic test line
-    assert s.spot("synthetic test line") == []
-    assert s.spot("synthetic test line.") == [] and s.spot("EBITDAR margins") == [] and s.spot("preEBITDA") == []
-    assert s.spot("synthetic test line") == ["t1"]
-    assert s.spot("synthetic test line") == ["t1"] and s.spot("synthetic test line") == ["t1"]
+    # Invented utterances: a near-sounding phrase, "EBIT", or a larger word must never fire the term.
+    assert s.spot("Please tap the arrow beside that caption. The layout looks odd. EBIT") == []
+    assert s.spot("Maybe the auto mode stayed on.") == [] and s.spot("EBITDAR margins") == [] and s.spot("preEBITDA") == []
+    assert s.spot("Please tap the arrow beside that caption. The layout looks odd. EBITDA appears in the next row.") == ["t1"]
+    assert s.spot("Can we estimate this EBITDA?") == ["t1"] and s.spot("Our EBITDA estimate includes seasonal sales") == ["t1"]
 
 
-# synthetic test line
-# synthetic test line
-CALLS = os.path.expanduser("~/call-recorder")
-PROMPT_CASES = [("2026-01-01-120001", 117.0, 127.3, False), ("2026-01-01-120001", 120.3, 127.3, False),
-                ("2026-01-01-120001", 109.0, 128.0, False), ("2026-01-01-120000", 296.2, 298.0, True),
-                ("2026-01-01-120000", 312.0, 317.0, True), ("2026-01-01-120000", 301.5, 307.0, True)]
+# Optional synthetic speech corpus: synthesize each invented script below as a 16 kHz mono WAV, and point
+# CALLREC_TEST_PROMPT_AUDIO_DIR at that directory. Short and longer contexts check prompt bias in both directions.
+PROMPT_CASES = [
+    ("term-absent-context.wav", "Please tap the arrow beside that caption. The layout looks odd. Maybe the auto mode stayed on.", False),
+    ("term-absent-short.wav", "Maybe the auto mode stayed on.", False),
+    ("term-absent-long.wav", "We can reopen the settings after this check. Please tap the arrow beside that caption. The layout looks odd. Maybe the auto mode stayed on.", False),
+    ("term-present-short.wav", "EBITDA.", True),
+    ("term-present-question.wav", "Can we estimate this EBITDA?", True),
+    ("term-present-statement.wav", "Our EBITDA has grown steadily through this quarter.", True),
+]
 
 
-def test_whisper_prompt_on_live_audio(tmp_path):
-    if os.environ.get("CALLREC_TEST_PRIVATE_AUDIO") != "1":
-        print("synthetic test line")
-        return
+def test_whisper_prompt_on_scripted_audio(tmp_path):
+    audio_dir = os.path.expanduser(os.environ.get("CALLREC_TEST_PROMPT_AUDIO_DIR", ""))
+    if not audio_dir:
+        raise unittest.SkipTest("set CALLREC_TEST_PROMPT_AUDIO_DIR to the optional synthetic speech corpus")
     import re
     from callrec.assist import prep
     model = os.path.expanduser("~/.cache/call-recorder/models/ggml-small.en.bin")
-    if not (shutil.which("whisper-cli") and shutil.which("ffmpeg") and os.path.exists(model)
-            and all(os.path.exists(os.path.join(CALLS, c[0], "sys.m4a")) for c in PROMPT_CASES)):
-        try:
-            import pytest
-        except ImportError:
-            print("SKIP synthetic test line")
-            return
-        pytest.skip("synthetic test line")
+    if not (shutil.which("whisper-cli") and os.path.isfile(model)
+            and all(os.path.isfile(os.path.join(audio_dir, filename)) for filename, _, _ in PROMPT_CASES)):
+        raise unittest.SkipTest("synthetic speech clips, whisper-cli or small.en are missing")
     prompt = prep.whisper_prompt([{"q": "EBITDA"}])[0]
-    for sid, a, b, said in PROMPT_CASES:
-        wav = str(tmp_path / f"{sid}-{a}.wav")
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", os.path.join(CALLS, sid, "sys.m4a"), "-ss", str(a),
-                        "-to", str(b), "-ar", "16000", "-ac", "1", wav], check=True)
+    for filename, script, said in PROMPT_CASES:
+        wav = os.path.join(audio_dir, filename)
         out = subprocess.run(["whisper-cli", "-m", model, "-l", "en", "-nt", "-np", "--prompt", prompt, "-f", wav],
-                             capture_output=True, text=True).stdout
-        assert bool(re.search(r"\bEBITDA\b", out)) == said, (sid, a, b, out)
+                             capture_output=True, text=True, check=True).stdout
+        assert bool(re.search(r"\bEBITDA\b", out)) == said, (filename, script, out)
 
 
 def test_vad_parse(tmp_path):
@@ -224,9 +222,8 @@ def test_hanging_vad_does_not_delay_utterance(tmp_path):
 def test_live(tmp_path):
     model = os.path.join(stt.MODELS_DIR, "ggml-small.en.bin")
     clip = os.path.join(CLIPS, "u01.wav")
-    if not (shutil.which("whisper-server") and os.path.exists(model) and os.path.exists(clip)):
-        print("SKIP live (whisper-server, model or clip missing)")
-        return
+    if not (CLIPS and shutil.which("whisper-server") and os.path.exists(model) and os.path.isfile(clip)):
+        raise unittest.SkipTest("whisper-server, model or u01.wav in CALLREC_TEST_STT_CLIPS_DIR is missing")
     w = wave.open(clip)
     speech = array.array("h")
     speech.frombytes(w.readframes(w.getnframes()))
@@ -363,7 +360,11 @@ if __name__ == "__main__":  # no pytest needed: python3 tests/test_stt.py
     import pathlib, tempfile
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
-            with tempfile.TemporaryDirectory() as t:
-                fn(pathlib.Path(os.path.realpath(t)))
+            try:
+                with tempfile.TemporaryDirectory() as t:
+                    fn(pathlib.Path(os.path.realpath(t)))
+            except unittest.SkipTest as exc:
+                print("SKIP", name, "-", exc)
+                continue
             print("PASS", name)
     print("ALL PASSED")
