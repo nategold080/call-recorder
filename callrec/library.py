@@ -109,9 +109,7 @@ def parse_call(d):
     company = head.get("company", "")
     key = meta.get("key")
     meeting_title = (meta.get("event") or {}).get("title")
-    if meeting_title:
-        company = meeting_title
-    elif key == "personal" or (not key and company.lower().startswith("personal")):
+    if key == "personal" or (not key and company.lower().startswith("personal")):
         company = "Personal"
     elif meta.get("label") or key:
         company = meta.get("label") or key
@@ -120,7 +118,7 @@ def parse_call(d):
     cid = os.path.basename(d.rstrip("/"))
     project = meta.get("project") or head.get("project", "")
     return {
-        "id": cid, "company": company, "date": head.get("date", ""),
+        "id": cid, "company": company, "title": meeting_title or company, "date": head.get("date", ""),
         "started": meta.get("started") or 0, "duration": head.get("duration", ""),
         "participants": head.get("participants", ""), "me": head.get("recorded by", "") or "Me",
         "project": project if isinstance(project, str) else "", "integration": meta.get("integration") or "",
@@ -364,7 +362,7 @@ function lines(i){if(TX[i])return TX[i];const t=document.getElementById("tx-"+i)
 const loading=()=>document.readyState==="loading";
 const HAY=[];
 function hay(i){if(HAY[i]!=null)return HAY[i];const c=CALLS[i],L=lines(i);
-  const h=(c.company+" "+(c.project||"")+" "+c.participants+" "+c.summary.join(" ")+" "+(L||[]).map(l=>l[2]).join(" ")).toLowerCase();
+  const h=((c.title||"")+" "+c.company+" "+(c.project||"")+" "+c.participants+" "+c.summary.join(" ")+" "+(L||[]).map(l=>l[2]).join(" ")).toLowerCase();
   if(L)HAY[i]=h;return h}
 let Q=[],QRE=null;
 const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
@@ -390,7 +388,7 @@ function snippet(i){const L=lines(i);if(!L)return null;
   if(!l)return null;const t=String(l[2]),at=Q.reduce((m,w)=>{const p=t.toLowerCase().indexOf(w);return p>=0&&(m<0||p<m)?p:m},-1),a=Math.max(0,at-40);
   const d=el("div","sn");if(l[0])d.append(el("span","ts",l[0]));hl(d,(a?"…":"")+t.slice(a,a+160));return d}
 function item(i){const c=CALLS[i],d=el("div","item"+(c.id===cur?" sel":""));
-  d.append(el("div","t",c.company),el("div","m",when(c)+(c.duration?" · "+c.duration:"")+(c.project?" · "+c.project:"")),el("div","s",first(c)));
+  d.append(el("div","t",c.title||c.company),el("div","m",when(c)+(c.duration?" · "+c.duration:"")+(c.project?" · "+c.project:"")),el("div","s",first(c)));
   if(Q.length){const s=snippet(i);if(s)d.append(s)}
   d.onclick=()=>{location.hash=encodeURIComponent(c.id)};ITEMS.set(c.id,d);return d}
 function more(n){const L=$("#list"),f=document.createDocumentFragment();n=Math.min(n,VIS.length);while(SHOWN<n)f.append(item(VIS[SHOWN++]));L.append(f)}
@@ -419,13 +417,13 @@ async function copy(btn,text,label){
     finally{t.remove();if(focus&&focus.focus)focus.focus({preventScroll:true})}}
   btn.textContent=copied?"Copied":"Copy failed";setTimeout(()=>btn.textContent=label,1500)}
 function summaryText(c){
-  const head=(c.company==="Personal"?"Personal call":"Call with "+c.company)+" — "+when(c);
+  const head=(c.title&&c.title!==c.company?c.title:c.company==="Personal"?"Personal call":"Call with "+c.company)+" — "+when(c);
   return [head,""].concat(c.summary.map(s=>unb(s.replace(/^## /,"")))).join("\n").trim()}
 function renderCall(){
   const V=$("#view");V.textContent="";MARKS=[];MI=0;
   const i=IDX.get(cur),c=CALLS[i];
   if(!c){V.append(el("div","empty",VIS.length?"Select a call":""));return}
-  V.append(el("h2",0,c.company),el("div","meta",[when(c),c.duration,c.project,c.participants].filter(Boolean).join(" · ")));
+  V.append(el("h2",0,c.title||c.company),el("div","meta",[when(c),c.duration,c.project,c.participants].filter(Boolean).join(" · ")));
   V.append(el("h3",0,"Summary"));
   const s=el("div","card");
   if(!c.summary.length)s.append(el("p",0,"No summary."));

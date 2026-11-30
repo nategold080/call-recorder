@@ -56,7 +56,9 @@ def test_meeting_title_for_personal_and_project_calls(tmp_path):
         mk(tmp_path, cid, "Personal", i, personal=True)
         (tmp_path / cid / "meta.json").write_text(json.dumps(
             {"id": cid, "started": i, "key": key, "label": "Acme", "event": {"id": "ev1", "title": "Roadmap review"}}))
-    assert {c["company"] for c in cl.load_calls(str(tmp_path))} == {"Roadmap review"}
+    calls = {c["id"]: c for c in cl.load_calls(str(tmp_path))}
+    assert {c["title"] for c in calls.values()} == {"Roadmap review"}
+    assert calls["c0"]["company"] == "Personal" and calls["c2"]["company"] == "Acme"
 
 
 def test_open_uses_browser_and_fragment(tmp_path):

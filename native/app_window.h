@@ -159,7 +159,7 @@ static NSInteger app_meeting_section(NSDictionary *meeting, NSDate *now, NSCalen
     NSString *selection = @"(() => { const sync = () => {"
       "const id = typeof cur === 'string' ? cur : '';"
       "const c = typeof CALLS !== 'undefined' && Array.isArray(CALLS) ? CALLS.find(c => c.id === id) : null;"
-      "window.webkit.messageHandlers.callrecSelection.postMessage({id: c ? c.id : '', title: c ? c.company : ''});"
+      "window.webkit.messageHandlers.callrecSelection.postMessage({id: c ? c.id : '', title: c ? (c.title || c.company) : ''});"
       "}; addEventListener('hashchange', () => setTimeout(sync, 0)); sync(); })();";
     [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:selection
         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES]];
