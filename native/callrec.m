@@ -1075,7 +1075,7 @@ static NSString *friendly_error(NSString *o) {
   if ([low containsString:@"not logged in"] || [low containsString:@"please run /login"] || [low containsString:@"invalid api key"])
     return @"Claude Code is not logged in on this Mac, so summaries and Live Assist can't run. Open the Setup Checklist and click Log In.";
   if ([t hasPrefix:@"callrec: record, transcribe"])  // the usage text: this callrec predates the command the app ran
-    return @"The callrec scripts on this Mac are older than the app. Update with ./install.sh (or ./setup.sh in fractional-ops) and try again.";
+    return @"The callrec scripts on this Mac are older than the app. Update with ./install.sh and try again.";
   if ([t containsString:@"Traceback (most recent call last)"]) {
     NSString *lastLine = @"";
     for (NSString *ln in [t componentsSeparatedByString:@"\n"]) {
@@ -1375,7 +1375,7 @@ static NSString *friendly_error(NSString *o) {
 - (void)addProject:(NSString *)iid {
   NSOpenPanel *p = [NSOpenPanel openPanel];
   p.canChooseDirectories = YES; p.canChooseFiles = NO; p.allowsMultipleSelection = NO;
-  p.message = @"Choose the project folder (a repo with a .callrecorder.json file, e.g. your fractional-ops checkout).";
+  p.message = @"Choose a project folder containing a .callrecorder.json file.";
   p.prompt = @"Register";
   [p beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r == NSModalResponseOK && p.URL.path) [self run:@[@"projects", @"add", p.URL.path] item:iid input:nil];
