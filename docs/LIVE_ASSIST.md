@@ -411,4 +411,7 @@ which live assist also reads); the call itself and the "Them" track are untouche
   per streamed delta before); `finals` keeps the last 64. A 90-minute soak holds CPU per block flat.
 - **Processing:** one `callrec process` at a time (flock `<audio_dir>/process.lock`, waiting runs in
   `state.processing_queue`); whisper-cli uses half the threads while a call records; summaries above 120K chars are
-  map-reduced (notes per part, then the normal summary).
+  map-reduced (notes per part, bounded reduction of all notes, then a structured summary). No input is truncated to
+  its prefix. Failed parts or reductions skip the summary explicitly. Figure checks use only actual utterances and
+  typed notes, excluding timestamps and speaker/gap metadata; one bounded correction pass is allowed, and a summary
+  with remaining unsupported figures is not saved. Usage includes every part, reduction, merge and correction call.

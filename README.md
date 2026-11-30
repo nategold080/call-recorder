@@ -104,6 +104,16 @@ Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is sto
   timestamps and a "— reconnected after 2 min —" line, and the integration's record is updated, not duplicated.
   Also: menu > Resume Last Call (shown for 15 minutes after a stop), or `callrec resume [id]`.
 
+The **Calls** tab lets you search transcript text with highlighted matches, filter by company or project, and move
+between calls with `j`/`k`. **Copy summary** copies the selected call's summary; a filed call can also open its project
+record. Calls, Prep and Setup stay in the app window.
+
+Summaries use short labelled bullets for the gist, participants, needs, responses, concerns, decisions, figures and
+agreed next steps. Long recordings are processed in consecutive sections before the final summary. If a section
+fails, or a numeric claim remains unsupported after correction, the summary is skipped and the transcript stays
+available. Recording timestamps, speaker labels and background context do not count as evidence for quantities.
+Project agents can use the existing `file` hook's summary, shareable transcript and metadata for their own follow-ups.
+
 ## Integrations
 
 A project opts in by putting a `.callrecorder.json` at its root; register it with `callrec projects add <path>`
