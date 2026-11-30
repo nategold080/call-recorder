@@ -480,6 +480,7 @@ def background_block(parts):
 
 
 SUMMARY_CHUNK_CHARS = 120000   # one claude call takes at most this many characters (~30K tokens); longer: map-reduce
+SUMMARY_REDUCTION_ROUNDS = 8  # stop explicitly if a provider cannot compact the notes enough
 CHUNK_PROMPT = """This is part {i} of {n} (consecutive, in order) of one recorded call. {me} recorded it: lines labelled \
 {me} are {me}'s microphone and lines labelled "Them" are everyone else on the call.
 
@@ -488,6 +489,16 @@ dates, and next steps. Use only what is in the text. Bullets only, no heading.
 
 Part {i} of {n}:
 """
+REDUCE_PROMPT = """Condense the following consecutive notes from one call to at most {target} characters.
+Keep information from every section, in order, including late-call decisions, speakers, numbers, dates and next steps.
+Combine repetition; do not invent facts or discard later sections to meet the length. Return only concise bullet notes.
+
+Notes to condense:
+"""
+
+
+class SummaryInputError(ValueError):
+    """A complete summary cannot be produced within the input budget."""
 
 
 def _lean_cmd(exe, system):
@@ -500,6 +511,8 @@ def _lean_cmd(exe, system):
 
 def chunk_text(text, limit):
     """Split on line boundaries into pieces of at most `limit` characters (a single longer line is cut)."""
+    if limit <= 0:
+        raise SummaryInputError("summary instructions leave no room for call content")
     out, cur = [], ""
     for line in text.split("\n"):
         while len(line) > limit:
@@ -516,6 +529,71 @@ def chunk_text(text, limit):
     if cur:
         out.append(cur)
     return out
+
+
+def reduce_summary_notes(notes, budget, summarize_notes, show):
+    """Fit ALL ordered notes into `budget`, using bounded recursive reduction, never prefix truncation.
+
+    `summarize_notes(body)` must return nonempty notes or raise SummaryInputError. All map/reduce calls should use
+    the caller's shared runner/usage collector. Each body is at most SUMMARY_CHUNK_CHARS; no-progress or exhausted
+    reductions raise so the caller cannot save a successful-looking partial summary.
+    """
+    if budget <= 0:
+        raise SummaryInputError("summary instructions leave no room for merged notes")
+    text = "\n\n".join(notes)
+    room = SUMMARY_CHUNK_CHARS - len(REDUCE_PROMPT.format(target=SUMMARY_CHUNK_CHARS))
+    for level in range(SUMMARY_REDUCTION_ROUNDS):
+        if len(text) <= budget:
+            return text
+        parts = chunk_text(text, room)
+        target = max(1, min(budget // len(parts), room // 2))
+        reduced = []
+        for i, part in enumerate(parts, 1):
+            if len(part) <= target:
+                reduced.append(part)
+                continue
+            show(f"summarising notes, round {level + 1}, part {i}/{len(parts)}")
+            result = summarize_notes(REDUCE_PROMPT.format(target=target) + part)
+            if not result.strip() or len(result) >= len(part):
+                raise SummaryInputError("summary note reduction did not contract; no sections were discarded")
+            reduced.append(result)
+        smaller = "\n\n".join(reduced)
+        if len(smaller) >= len(text):
+            raise SummaryInputError("summary note reduction did not contract; no sections were discarded")
+        text = smaller
+    if len(text) > budget:
+        raise SummaryInputError("summary notes still exceed the input budget after bounded reduction")
+    return text
+
+
+def summary_body(transcript, head, me, summarize_notes, show):
+    """Return (final body, transcript chunk count), preserving the whole call within SUMMARY_CHUNK_CHARS.
+
+    `head` owns summary formatting/context; this helper owns only input chunking and reduction. The returned body
+    can also ground a later validation/repair pass. Oversized instructions or failed notes raise SummaryInputError.
+    """
+    body = head + "Transcript:\n" + transcript
+    if len(body) <= SUMMARY_CHUNK_CHARS:
+        return body, 1
+    # The number of parts cannot exceed the number of characters. Reserve enough digits before splitting, so
+    # even exceptionally long transcripts or speaker names cannot make a map prompt exceed the budget.
+    nmax = max(1, len(transcript))
+    room = SUMMARY_CHUNK_CHARS - len(CHUNK_PROMPT.format(i=nmax, n=nmax, me=me))
+    parts = chunk_text(transcript, room)
+    chunks = len(parts)
+    merge_head = (head + f"The call was too long to read in one pass, so below are notes on its {chunks} consecutive "
+                  "parts, in order. It is one call; summarise the whole of it.\n\nNotes on the transcript:\n")
+    budget = SUMMARY_CHUNK_CHARS - len(merge_head)
+    if budget <= 0:
+        raise SummaryInputError("summary instructions and typed notes exceed the input budget")
+    got = []
+    for i, part in enumerate(parts, 1):
+        show(f"summarising part {i}/{chunks}")
+        text = summarize_notes(CHUNK_PROMPT.format(i=i, n=chunks, me=me) + part)
+        if not text.strip():
+            raise SummaryInputError(f"summary part {i}/{chunks} returned no notes")
+        got.append(f"#### Part {i} of {chunks}\n{text}")
+    return merge_head + reduce_summary_notes(got, budget, summarize_notes, show), chunks
 
 
 def _result(rc, stdout):
@@ -547,38 +625,26 @@ def summarize(sid, transcript, notes, me, company, show, project=None, muted=Fal
     usage, calls, chunks = {}, [], 1
 
     def call(cmd, body):
+        if len(body) > SUMMARY_CHUNK_CHARS:
+            raise SummaryInputError("summary input exceeds the character budget")
         rc, out = runner(cmd, body)
         j, text, bad = _result(rc, out)
         calls.append(j)
         return rc, j, text, bad
 
+    def summarize_notes(body):
+        rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), body)
+        if bad or not text:
+            raise SummaryInputError(f"summary part/reduction failed (claude exit {rc}); no partial summary saved")
+        return text
+
     head = summary_prompt(me, company, project, muted, gaps) + (background or "")
     if notes:
         head += "Notes typed during the call:\n" + "\n".join(notes) + "\n\n"
-    if len(head) + len(transcript) + 12 > SUMMARY_CHUNK_CHARS:
-        room = max(2000, SUMMARY_CHUNK_CHARS - len(CHUNK_PROMPT) - len(me) * 4 - 200)
-        parts = chunk_text(transcript, room)
-        chunks = len(parts)
-        per_fail = max(500, (SUMMARY_CHUNK_CHARS - len(head) - 2000) // max(1, chunks) - 200)
-        got = []
-        for i, part in enumerate(parts, 1):
-            show(f"summarising part {i}/{chunks}")
-            try:
-                rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), CHUNK_PROMPT.format(i=i, n=chunks, me=me) + part)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                bad, text = True, ""
-                print(f"callrec: summary part {i} failed ({e})", file=sys.stderr)
-            if bad or not text:
-                text = f"(notes unavailable for this part; its opening lines, truncated:)\n{part[:per_fail]}"
-            got.append(f"#### Part {i} of {chunks}\n{text}")
-        body = (head + f"The call was too long to read in one pass, so below are notes on its {chunks} consecutive "
-                "parts, in order. It is one call; summarise the whole of it.\n\nNotes on the transcript:\n"
-                + "\n\n".join(got))[:SUMMARY_CHUNK_CHARS]
-    else:
-        body = head + "Transcript:\n" + transcript
     try:
+        body, chunks = summary_body(transcript, head, me, summarize_notes, show)
         rc, j, text, bad = call(_lean_cmd(exe, SUMMARY_SYSTEM), body)
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except (OSError, subprocess.TimeoutExpired, SummaryInputError) as e:
         print(f"callrec: summary skipped ({e})", file=sys.stderr)
         return None
     if bad or "### Summary" not in text:

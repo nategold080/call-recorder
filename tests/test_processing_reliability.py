@@ -5,7 +5,7 @@ a call records, and a long transcript is summarised map-reduce under the size li
 
   python3 tests/test_processing_reliability.py
 """
-import json, os, sys, tempfile, threading, time
+import contextlib, io, json, os, re, sys, tempfile, threading, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = os.path.realpath(tempfile.mkdtemp(prefix="callrec-proc-"))
@@ -156,19 +156,22 @@ try:
           use.get("chunks") == len(parts) and use.get("input_tokens") == 1000 * len(bodies), str(use))
     check("map-reduce: the summary is saved", out and out.startswith("### Summary"))
 
-    # a failed part falls back to its truncated text, never crashes
+    # A failed part must not turn into a successful-looking summary of only its opening lines.
     sid2 = "2026-10-23-093100"
     make_call(sid2)
     bodies.clear()
 
     def flaky(cmd, body):
-        bodies.append(body)
         if body.startswith("This is part 2 of"):
+            bodies.append(body)
             return 1, ""
         return runner(cmd, body)
-    out2 = tr.summarize(sid2, plain, [], "Nate", None, lambda s: None, runner=flaky)
-    check("map-reduce: a failed part still yields a summary (truncated text in its place)",
-          out2 and "notes unavailable for this part" in bodies[-1] and len(bodies[-1]) <= tr.SUMMARY_CHUNK_CHARS)
+    errors = io.StringIO()
+    with contextlib.redirect_stderr(errors):
+        out2 = tr.summarize(sid2, plain, [], "Nate", None, lambda s: None, runner=flaky)
+    check("map-reduce: a failed part explicitly skips the summary without truncation",
+          out2 is None and "part/reduction failed" in errors.getvalue()
+          and not os.path.exists(os.path.join(core.sdir(sid2), "summary.md")))
 
     # short transcript: exactly one call, the old body
     sid3 = "2026-10-23-093200"
@@ -179,6 +182,92 @@ try:
           len(bodies) == 1 and bodies[0].endswith("Transcript:\n" + "\n".join(lines[:20])))
     check("short transcript: no chunk count recorded",
           "chunks" not in json.load(open(os.path.join(core.sdir(sid3), "summary_usage.json"))))
+
+    # Regression: verbose notes themselves exceed one model input. Previously the final body was sliced to the
+    # prefix and all later call sections vanished. Make every part carry distinct early AND late evidence.
+    sid4 = "2026-10-23-093300"
+    make_call(sid4)
+    bodies.clear()
+    mapped, final_bodies = [], []
+    marker = r"COVERAGE_PART_\d+_(?:EARLY|LATE)"
+
+    def verbose(cmd, body):
+        bodies.append(body)
+        if body.startswith("This is part "):
+            i = int(re.search(r"This is part (\d+)", body)[1])
+            text = (f"- COVERAGE_PART_{i}_EARLY\n" + "- Verbose synthetic discussion notes.\n" * 800
+                    + f"- COVERAGE_PART_{i}_LATE\n")
+            mapped.append(text)
+            return OK(text)
+        if body.startswith("Condense the following"):
+            content = body.split("Notes to condense:\n", 1)[1]
+            marks = list(dict.fromkeys(re.findall(marker, content)))
+            # Contract gradually to force multiple recursive levels, carrying all synthetic evidence forward.
+            return OK("\n".join(marks) + "\n" + "- Reduced notes.\n" * (len(content) // 32))
+        final_bodies.append(body)
+        return OK("### Summary\n" + "\n".join(re.findall(marker, body)))
+
+    progress = []
+    out4 = tr.summarize(sid4, plain, ["typed note"], "Nate", None, progress.append, runner=verbose)
+    all_marks = [m for text in mapped for m in re.findall(marker, text)]
+    reductions = [b for b in bodies if b.startswith("Condense the following")]
+    check("recursive notes: fixture notes exceed the input budget", sum(map(len, mapped)) > tr.SUMMARY_CHUNK_CHARS)
+    check("recursive notes: more than one reduction round is exercised", any("round 2" in p for p in progress))
+    check("recursive notes: every part including late-call evidence reaches the final summary",
+          out4 and all(m in out4 for m in all_marks), str(all_marks))
+    check("recursive notes: every marker reached a reduction and the final merge in order",
+          final_bodies and re.findall(marker, final_bodies[-1]) == all_marks
+          and all(any(m in b for b in reductions) for m in all_marks))
+    check("recursive notes: every provider body stays bounded",
+          all(len(b) <= tr.SUMMARY_CHUNK_CHARS for b in bodies), str([len(b) for b in bodies]))
+    use = core.read_json(os.path.join(core.sdir(sid4), "summary_usage.json"))
+    check("recursive notes: usage includes every map, reduction and merge call",
+          use.get("input_tokens") == 1000 * len(bodies) and use.get("chunks") == len(mapped), str(use))
+
+    for label, reduction_result, expected in (
+            ("noncontracting", lambda content: OK(content), "did not contract"),
+            ("failed", lambda content: (0, json.dumps({"is_error": True, "result": "refused"})), "part/reduction failed"),
+            ("empty", lambda content: OK(""), "part/reduction failed")):
+        sid_bad = "2026-10-23-" + label
+        make_call(sid_bad)
+        bodies.clear()
+
+        def bad_reducer(cmd, body):
+            if body.startswith("Condense the following"):
+                bodies.append(body)
+                return reduction_result(body.split("Notes to condense:\n", 1)[1])
+            return verbose(cmd, body)
+
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            result = tr.summarize(sid_bad, plain, [], "Nate", None, lambda s: None, runner=bad_reducer)
+        check(f"recursive notes: {label} reduction fails explicitly without saving a partial summary",
+              result is None and expected in errors.getvalue()
+              and not os.path.exists(os.path.join(core.sdir(sid_bad), "summary.md")))
+        check(f"recursive notes: {label} failure never exceeds a provider input budget",
+              all(len(b) <= tr.SUMMARY_CHUNK_CHARS for b in bodies))
+
+    # Excessive context/notes cannot be made safe by silently discarding them or the call's ending.
+    sid_huge = "2026-10-23-huge-head"
+    make_call(sid_huge)
+    bodies.clear()
+    errors = io.StringIO()
+    with contextlib.redirect_stderr(errors):
+        result = tr.summarize(sid_huge, "short call", ["note" * tr.SUMMARY_CHUNK_CHARS], "Nate", None,
+                              lambda s: None, runner=runner)
+    check("oversized context: fails explicitly before calling a provider",
+          result is None and not bodies and "exceed the input budget" in errors.getvalue())
+
+    rounds = tr.SUMMARY_REDUCTION_ROUNDS
+    tr.SUMMARY_REDUCTION_ROUNDS = 1
+    try:
+        try:
+            tr.reduce_summary_notes(["x" * 1000], 10, lambda body: "x" * 999, lambda s: None)
+            check("recursive notes: reduction rounds are bounded", False)
+        except tr.SummaryInputError as error:
+            check("recursive notes: reduction rounds are bounded", "after bounded reduction" in str(error))
+    finally:
+        tr.SUMMARY_REDUCTION_ROUNDS = rounds
 finally:
     tr.SUMMARY_CHUNK_CHARS = old
 
