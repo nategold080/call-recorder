@@ -74,7 +74,9 @@ static BOOL app_loopback_url(NSURL *url) {
   NSString *script = @"for (const [id, tab] of [['bcalls', 'calls'], ['bprep', 'prep']]) {"
     "const b = document.getElementById(id); if (b) b.addEventListener('click', e => {"
     "e.preventDefault(); e.stopImmediatePropagation(); location.href = 'callrec-app://' + tab; }, true); }"
-    "{ const n = document.getElementById('bcalls'); if (n && n.parentElement) n.parentElement.style.display = 'none'; }";
+    "{ const n = document.getElementById('bcalls'); if (n && n.parentElement) n.parentElement.style.display = 'none'; }"
+    // The Prep tab is its own view here, so the call list beside it is just clutter.
+    "if (location.hostname === '127.0.0.1') { const s = document.getElementById('side'); if (s) s.style.display = 'none'; }";
   [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:script
       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES]];
   WKWebView *view = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
