@@ -2727,7 +2727,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   assist = [Assist new];
   __weak id wself = self;
   assist.onPtt = ^(BOOL held) { [wself tick]; };
-  if (vmic_status() != 0) vmic_start();  // Call Recorder Mic installed: forward the real mic into it (push-to-ask)
+  if (vmic_status() != 0) vmic_start();  // Call Recorder Mic installed: forward the real mic into it while a call app uses it
   item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
   item.button.imagePosition = NSImageLeft;
   item.menu = [NSMenu new];

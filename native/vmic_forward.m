@@ -184,8 +184,28 @@ static void start_pair(void) {
   if (AudioDeviceStart(src, srcProc) || AudioDeviceStart(feed, feedProc)) stop_pair();
 }
 
+// Watch the Call Recorder Mic device's "running somewhere" flag, so the real mic is opened only while a call app is
+// reading Call Recorder Mic. Forwarding all the time kept the real mic open 24/7 (the orange mic indicator never
+// went away, and the mic was held open in the background for no reason).
+static AudioObjectID watchedMic;
+static void watch_mic(AudioObjectID mic) {
+  if (mic == watchedMic) return;
+  AudioObjectPropertyAddress a = paddr(kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioObjectPropertyScopeGlobal);
+  if (watchedMic) AudioObjectRemovePropertyListener(watchedMic, &a, on_change, NULL);
+  watchedMic = mic;
+  if (mic) AudioObjectAddPropertyListener(mic, &a, on_change, NULL);
+}
+
 static void reconcile(void) {
-  if (!wanted) { stop_pair(); return; }
+  if (!wanted) { watch_mic(0); stop_pair(); return; }
+  AudioObjectID mic = dev_for_uid(MIC_UID);
+  if (mic == kAudioObjectUnknown) mic = 0;
+  watch_mic(mic);
+  // Our own feed IOProc runs only the hidden feed device (the plug-in counts IO per device), so this is the call app.
+  if (!mic || !dev_u32(mic, kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioObjectPropertyScopeGlobal)) {
+    stop_pair();
+    return;
+  }
   AudioObjectID feed = dev_for_uid(FEED_UID), src = vmic_physical_input();
   if (feedProc && feed == feedDev && src == srcDev) return;  // nothing changed
   stop_pair();
@@ -227,6 +247,7 @@ void vmic_stop(void) {
       AudioObjectPropertyAddress a = paddr(SYS_PROPS[i], kAudioObjectPropertyScopeGlobal);
       AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &a, on_change, NULL);
     }
+    watch_mic(0);
     stop_pair();
   });
 }
