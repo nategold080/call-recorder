@@ -39,6 +39,7 @@ static BOOL app_loopback_url(NSURL *url) {
 - (instancetype)initWithBar:(Bar *)bar;
 - (void)openCall:(NSString *)sid;
 - (void)showPrep;
+- (void)showSetupTab;
 - (void)openURL:(NSURL *)url;
 - (void)shutdown;
 @end
@@ -102,18 +103,7 @@ static BOOL app_loopback_url(NSURL *url) {
   head.spacing = 12;
   NSView *content = [NSView new];
   callsView = [self webView]; prepView = [self webView];
-  NSTextField *setupText = [NSTextField wrappingLabelWithString:@"Check permissions, models and connected services in the Setup Checklist."];
-  NSButton *setupButton = [NSButton buttonWithTitle:@"Open Setup Checklist…" target:bar action:@selector(showSetup)];
-  NSStackView *setupStack = [NSStackView stackViewWithViews:@[setupText, setupButton]];
-  setupStack.orientation = NSUserInterfaceLayoutOrientationVertical;
-  setupStack.spacing = 16;
-  setupStack.translatesAutoresizingMaskIntoConstraints = NO;
-  setupView = [NSView new];
-  [setupView addSubview:setupStack];
-  [NSLayoutConstraint activateConstraints:@[
-    [setupStack.centerXAnchor constraintEqualToAnchor:setupView.centerXAnchor],
-    [setupStack.centerYAnchor constraintEqualToAnchor:setupView.centerYAnchor],
-    [setupStack.widthAnchor constraintLessThanOrEqualToConstant:440]]];
+  setupView = [NSView new];  // filled with the Setup Checklist's content on first use
   for (NSView *v in @[callsView, prepView, setupView]) {
     v.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:v];
@@ -193,16 +183,31 @@ static BOOL app_loopback_url(NSURL *url) {
 - (void)selectTab:(id)sender {
   if (tabs.selectedSegment == 0) [self openCall:nil];
   else if (tabs.selectedSegment == 1) [self showPrep];
-  else { [self updateTab]; [bar showSetup]; }
+  else [self showSetupTab];
 }
 - (void)refresh:(id)sender {
   if (tabs.selectedSegment == 0) [self openCall:wantedCall];
   else if (tabs.selectedSegment == 1) {
     if (prepTask.running && prepURL) [prepView loadRequest:[NSURLRequest requestWithURL:prepURL]];
     else [self showPrep];
-  } else [bar showSetup];
+  } else [self showSetupTab];
 }
 
+- (void)showSetupTab {
+  [self show];
+  tabs.selectedSegment = 2;
+  if (!setupView.subviews.count) {
+    NSView *v = [bar setupContent];
+    if (v) {
+      v.translatesAutoresizingMaskIntoConstraints = NO;
+      [setupView addSubview:v];
+      [NSLayoutConstraint activateConstraints:@[
+        [v.leadingAnchor constraintEqualToAnchor:setupView.leadingAnchor], [v.trailingAnchor constraintEqualToAnchor:setupView.trailingAnchor],
+        [v.topAnchor constraintEqualToAnchor:setupView.topAnchor], [v.bottomAnchor constraintEqualToAnchor:setupView.bottomAnchor]]];
+    }
+  } else [bar setupContent];  // refresh
+  [self updateTab];
+}
 - (void)openCall:(NSString *)sid {
   [self show];
   tabs.selectedSegment = 0;

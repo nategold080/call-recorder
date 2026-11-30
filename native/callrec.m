@@ -1038,6 +1038,7 @@ static int cmd_permissions(void) {
 - (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done;
 - (NSString *)audioDir;
 - (void)showSetup;
+- (NSView *)setupContent;
 - (void)openAppURL:(NSURL *)url;
 - (NSDictionary *)rec;
 - (BOOL)flag:(NSString *)k default:(BOOL)d;
@@ -1095,9 +1096,11 @@ static NSString *friendly_error(NSString *o) {
 @end
 
 @interface SetupWindow : NSObject <NSWindowDelegate>
-@property (nonatomic, readonly) NSInteger missing;   // required items still to fix, as of the last check (-1: not checked)
+@property (nonatomic, readonly) NSInteger missing;
+@property (nonatomic, readonly) NSView *content;   // required items still to fix, as of the last check (-1: not checked)
 - (instancetype)initWithBar:(Bar *)bar;
 - (void)show;
+- (NSView *)takeContent;
 - (void)checkAtLaunch;
 - (void)refresh;
 @end
@@ -1110,6 +1113,8 @@ static NSString *friendly_error(NSString *o) {
   NSArray *items;
   NSMutableSet *busy;     // item ids whose fix is running
   BOOL checking;
+  BOOL embedded;   // content lives in the main window's Setup tab
+  NSButton *doneButton;
   NSTimer *timer;
 }
 - (instancetype)initWithBar:(Bar *)b {
@@ -1139,7 +1144,7 @@ static NSString *friendly_error(NSString *o) {
 - (void)checkAtLaunch {
   [self check:^{
     if ([self->bar rec]) return;
-    if (![self->bar flag:@"setup_seen" default:NO] || self->_missing > 0) [self show];
+    if (![self->bar flag:@"setup_seen" default:NO] || self->_missing > 0) [self->bar showSetup];
   }];
 }
 - (void)show {
@@ -1153,8 +1158,21 @@ static NSString *friendly_error(NSString *o) {
   timer = [NSTimer timerWithTimeInterval:4 target:self selector:@selector(poll) userInfo:nil repeats:YES];
   [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 }
+// The checklist's content, moved into the main window's Setup tab (no separate window).
+- (NSView *)takeContent {
+  if (![bar flag:@"setup_seen" default:NO]) [bar setCfg:@"setup_seen" to:@YES];
+  if (!win) [self build];
+  [self render];
+  if (!embedded) { embedded = YES; NSView *v = win.contentView; win.contentView = [NSView new]; _content = v; doneButton.hidden = YES; }
+  [self check:nil];
+  if (!timer) {
+    timer = [NSTimer timerWithTimeInterval:4 target:self selector:@selector(poll) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+  }
+  return _content;
+}
 - (void)refresh { [self check:nil]; }
-- (void)poll { if (win.isVisible) [self check:nil]; else { [timer invalidate]; timer = nil; } }
+- (void)poll { if (win.isVisible || (embedded && _content.window.isVisible)) [self check:nil]; else { [timer invalidate]; timer = nil; } }
 - (void)windowWillClose:(NSNotification *)n { [timer invalidate]; timer = nil; }
 
 - (void)build {
@@ -1190,6 +1208,7 @@ static NSString *friendly_error(NSString *o) {
   summary = [NSTextField labelWithString:@""];
   summary.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
   NSButton *done = [NSButton buttonWithTitle:@"Done" target:win action:@selector(performClose:)];
+  doneButton = done;
   done.keyEquivalent = @"\r";
   NSStackView *foot = [NSStackView stackViewWithViews:@[summary, [NSView new], done]];
   [foot setHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -2768,7 +2787,8 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   write_permissions();  // for `callrec doctor` in Terminal: the permissions are this app's, not Terminal's
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self->setup checkAtLaunch]; });
 }
-- (void)showSetup { [setup show]; }
+- (void)showSetup { [mainWindow showSetupTab]; }
+- (NSView *)setupContent { return [setup takeContent]; }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
   [self openLibrary];
   return YES;
@@ -2776,6 +2796,15 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return NO; }
 - (void)applicationWillTerminate:(NSNotification *)note { [mainWindow shutdown]; }
 - (void)openAppURL:(NSURL *)url { [mainWindow openURL:url]; }
+// callrec://open[/<call id>] (from `callrec open`) and callrec://setup: show the app window instead of a browser.
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+  for (NSURL *u in urls) {
+    if (![u.scheme isEqual:@"callrec"]) continue;
+    if ([u.host isEqual:@"setup"]) { [self showSetup]; continue; }
+    NSString *sid = [u.path stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+    [mainWindow openCall:sid.length ? sid : nil];
+  }
+}
 
 // A pid from state.json is alive only if it is a real positive number and kill(pid, 0) succeeds or fails with EPERM
 // (exists, not ours). ESRCH, a missing pid, 0 or a negative value (kill(0/-n) signals a process group) is not alive.
