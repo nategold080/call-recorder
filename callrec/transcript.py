@@ -332,6 +332,26 @@ def mirror(text, other, min_block=3):
     m = difflib.SequenceMatcher(None, a, b, autojunk=False)
     return sum(x.size for x in m.get_matching_blocks() if x.size >= min_block) / len(a)
 
+
+_NUMBER_WORDS = dict(zip(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
+    "eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion".split(),
+    [str(n) for n in range(20)] + [str(n) for n in range(20, 100, 10)] + ["100", "1000", "1000000", "1000000000"]))
+_NEGATIONS = set("no not never none nobody nothing neither without cannot cant dont doesnt didnt isnt arent wasnt "
+                 "werent wont wouldnt shouldnt couldnt mustnt havent hasnt hadnt".split())
+
+
+def echo_signature(text):
+    """Protect negations and figures: a one-character correction can otherwise score as a near-perfect echo.
+
+    Simple number words match their digit spelling (forty / 40); ambiguous compound spellings keep the mic line.
+    Compare the entire nearby excerpt, preferring a missed duplicate over deleting a meaningful correction.
+    """
+    toks = re.findall(r"\d+(?:[.,]\d+)*|[a-z']+", text.lower().replace("\u2019", "'"))
+    return ([t.replace("'", "") for t in toks if t.replace("'", "") in _NEGATIONS],
+            [_NUMBER_WORDS.get(t, t.replace(",", "")) for t in toks if t[0].isdigit() or t in _NUMBER_WORDS])
+
+
 def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted=(), max_sentences=2, ptt=(), stats=None,
           max_words=45):
     """Interleave our track and theirs into speaker-labelled lines.
@@ -344,8 +364,8 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted
 
     Speaker bleed: with laptop speakers and no headphones, their voice reaches our raw mic and whisper writes it twice.
     A mic sentence of 2+ words whose letters near-exactly mirror (`echo`, see mirror()) what the system track said
-    overlapping it in time (within `window` s) is dropped as that echo. Deliberately conservative: a looser match, a
-    one-word line, or anything inside a push-to-ask span (ours by definition: the call hears silence) is kept. Pass a
+    overlapping it in time (within `window` s) is dropped as that echo. Deliberately conservative: a looser match,
+    differing negations or figures, a one-word line, or any overlap with a push-to-ask span is kept. Pass a
     dict as `stats` to get {"mic_lines", "echo_dropped", "dropped": [[start_s, mic_text, their_text]]}.
 
     Consecutive sentences from the same speaker (and mute state) less than `gap` seconds apart are joined while the
@@ -361,23 +381,26 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted
                                 key=lambda x: x[0]))
     edges = [x for a, b in list(ptt) + list(muted) for x in (a, b) if x != float("inf")]
     mic = [p for s, e, t, wt in prep(mic) for p in split_at_edges(s, e, t, edges, wt)]
-    sys_ = [(s, e, t) for s, e, t, _ in prep(sys_)]
+    sys_ = prep(sys_)
     out, dropped = [], []
     for s, e, text in mic:
         w = words(text)
         if not w:
             continue
         in_ptt = bool(ptt) and is_muted(s, e, ptt)
-        if not in_ptt and len(w) >= 2:   # push-to-ask speech is ours by definition (the call hears silence): never echo
-            theirs = " ".join(x[2] for x in sys_ if x[0] < e + window and x[1] > s - window)
-            if theirs and mirror(text, theirs) >= echo:
+        touches_ptt = any(max(s, a) < min(e, b) for a, b in ptt)
+        if not touches_ptt and len(w) >= 2:   # even a short, unsplit push-to-ask overlap must never be dropped
+            # A long system sentence may overlap now but contain the matching phrase much later. Use only its
+            # nearby words, keeping token times through resegmentation (estimated times for old JSON).
+            theirs = " ".join(word for _, _, _, wt in sys_ for a, b, word in wt if a < e + window and b > s - window)
+            if theirs and echo_signature(text) == echo_signature(theirs) and mirror(text, theirs) >= echo:
                 dropped.append([round(s, 1), text.strip(), theirs])
                 continue
         who = me + PTT if in_ptt else me + MUTED if muted and is_muted(s, e, muted) else me
         out.append((s, e, who, text.strip()))
     if stats is not None:
         stats.update(mic_lines=len(mic), echo_dropped=len(dropped), dropped=dropped)
-    out += [(s, e, them, text.strip()) for s, e, text in sys_]
+    out += [(s, e, them, text.strip()) for s, e, text, _ in sys_]
     out.sort(key=lambda x: (x[0], x[2]))
     lines = []
     for s, e, who, text in out:
