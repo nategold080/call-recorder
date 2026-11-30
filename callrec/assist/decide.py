@@ -298,7 +298,7 @@ LABELS = {
 # counts only when the local rule agrees (it calls the latter personal).
 BUSINESS_MIN_CONF = 0.5
 BUSINESS_LOW_CONF = 0.35
-LABEL_Q = "What kind of utterance is the latest thing the other party (Them) said on this business call?"
+LABEL_Q = "What kind of utterance is the latest thing the other party (Them) said on this call?"
 
 
 def classifier_preload(context):

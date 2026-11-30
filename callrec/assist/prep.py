@@ -330,13 +330,13 @@ def pull(sid_or_target=None):
 
 
 # ---------------------------------------------------------------- call context (live assist session preload)
-NEUTRAL_CONTEXT = "A business call; help the user answer the other party's questions about the work."
+NEUTRAL_CONTEXT = "A call; help the user answer the other party's questions about the conversation."
 CONTEXT_CHARS = 5000        # ~1.4K tokens at 3.5 chars/token
 
 
 def call_context(m, cards=(), terms=(), max_chars=CONTEXT_CHARS, integration=None):
     """What the meeting is about, for the answer and decision sessions. Priority: the calendar event (title,
-    description), the matched integration's `context` command (our team, offer, the company), the prep cards and
+    description), the matched integration's `context` command (project and contact background), the prep cards and
     terms; otherwise NEUTRAL_CONTEXT. -> str of at most `max_chars`."""
     m = m or {}
     parts = []
@@ -359,7 +359,7 @@ def call_context(m, cards=(), terms=(), max_chars=CONTEXT_CHARS, integration=Non
         except Exception:
             txt = ""
         if txt:
-            parts.append(f"From our CRM (the other party's record, our offer and our standing answers):\n{txt[:1500]}")
+            parts.append(f"From the project integration (background and prepared answers):\n{txt[:1500]}")
     qa = [f"Q: {c.get('q')}\nA: {c.get('a')}" for c in cards if c.get("a")]
     if qa:
         parts.append("Prepared cards:\n" + "\n".join(qa))

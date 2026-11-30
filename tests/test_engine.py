@@ -896,7 +896,7 @@ def test_033329_meeting_context_preloaded():
     assert ctx.index("Meeting: Acme x fractional-ops") < ctx.index("fixed-price pilot") < ctx.index("Prepared cards")
     assert "Agenda: scope" in ctx and "ARR" in ctx and len(ctx) <= prep.CONTEXT_CHARS
     assert "Our side" not in ctx and "(fractional-ops)" not in ctx               # a folder name is never "us"
-    assert "From our CRM (the other party's record, our offer and our standing answers):" in ctx
+    assert "From the project integration (background and prepared answers):" in ctx
     assert prep.call_context({}) == prep.NEUTRAL_CONTEXT
     big = prep.call_context(m, [{"q": f"Q{i}?", "a": "x" * 200} for i in range(100)], integration=Integ())
     assert len(big) <= prep.CONTEXT_CHARS
@@ -1030,8 +1030,8 @@ def test_self_ref_context_talk_rejected_business_speech_kept():
 def test_answer_rules_glanceable_and_facts_about_us():
     assert "at most 25 words" in E.FORMATS["sentences"] and "at most 30 words" in E.FORMATS["bullets"]
     s = E.ANSWER_SYSTEM
-    assert "'18' means our age, never a headcount" in s and "never call us by a folder or project name" in s
-    assert "company named in the context is the other party" in s and "nothing free, no pilot" in s
+    assert "Use only explicit facts" in s and "Never infer my identity from a folder or project name" in s
+    assert "distinguish my role and organization from the other party's" in s and "nothing free, no pilot" in s
     assert "no 'the context', 'my notes'" in s
 
 

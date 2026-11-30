@@ -2,7 +2,7 @@
 
 Each check is {"id", "title", "status", "required", "detail", "hint", "fix"}:
   status   "ok" | "missing" (needs doing) | "optional" (not set up; the recorder works without it) | "unknown"
-  hint     what to do, in words a teammate can follow from Terminal
+  hint     what to do, in words a user can follow from Terminal
   fix      what the app's button does: {"label", "kind": perm|cli|terminal|key|folder|url, "arg"}
 
 Permissions belong to the app, not to Terminal or Python, so the app writes what macOS told it to
@@ -250,7 +250,7 @@ def checks(now=None, claude=None, which=shutil.which, keys=None, vmic_dir=HAL_DR
 
     ps = integrations.projects()
     out.append(item("project", "Project integration", "ok" if ps else "optional", False,
-                    ", ".join(i.name for i in ps) if ps else "optional: until one is registered every call stays personal",
+                    ", ".join(i.name for i in ps) if ps else "optional: record personal calls without a project integration",
                     "" if ps else "callrec projects add ~/path/to/project", fix("Add…", "folder", None)))
 
     out.append(selftest_item(now))

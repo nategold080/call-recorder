@@ -1,8 +1,9 @@
-"""callrec: record, transcribe, summarise and file calls. Botless: audio is captured on this Mac and nothing joins the call.
+"""callrec: a personal call recorder with optional summaries and project integrations.
+Botless: audio is captured on this Mac and nothing joins the call.
 
-  callrec start [target] [--app A]        record mic (us) + system audio (them); keeps going if the terminal closes
+  callrec start [target] [--app A]        record your mic + system audio; keeps going if the terminal closes
   callrec note "text"                     timestamped note into the running call
-  callrec stop [target]                   stop, then transcribe, summarise and file it
+  callrec stop [target]                   stop, transcribe, optionally summarise and file to a matched project
   callrec resume [call]                   continue a call that dropped (new audio segment, same call record)
   callrec status | list                   what's recording now / recent calls
   callrec file <call> <target>            file a saved call (or "personal")
@@ -13,12 +14,12 @@
   callrec event                           the calendar event and project match the recorder would use right now
   callrec selftest                        5-second check: plays a phrase through the speakers and records it
   callrec menubar [--off]                 Nate's Call Recorder in the menu bar, starts at login
-  callrec config [--model M] [--name N]  write the config / move data from the fractional-ops layout
+  callrec config [--model M] [--name N]  write the config / migrate a legacy recorder install
   callrec keys set openai|openrouter|typesafe [KEY] | list     decision-model keys for live assist (keys.env, 600)
   callrec doctor [--json]                 setup checklist: permissions, models, Claude, Google, mic, keys, self-test
   callrec models fetch                    download any missing Whisper model (resumable, verified)
 
-<target> is "personal", "<project>:<key>" (e.g. fractional-ops:acme.com) or a domain, email or company name that a
+<target> is "personal", "<project>:<key>" (e.g. my-project:example.com) or a domain, email or company name that a
 registered project knows. <call> is an id from `list`, or "latest". A call that matches no project stays personal:
 kept on this Mac only. Data: ~/call-recorder/ (browse it in the call library); config: ~/.config/call-recorder/."""
 import difflib, fcntl, json, math, os, re, shutil, signal, subprocess, sys, time
@@ -113,7 +114,7 @@ def candidates(ev, names=(), extra_emails=()):
     """-> (candidates, auto pick or None). Only an exact attendee EMAIL or a (non-free-mail) attendee email DOMAIN may
     file a call without asking: the project lookup sees just the invited addresses for that. Names (attendee display
     names, names seen in the call window) and addresses guessed from them in Gmail are only suggestions for the
-    company picker (via "name"), so a friend called John never auto-files to a client's John."""
+    company picker (via "name"), so someone with the same name never auto-files to an unrelated project contact."""
     mine = core.cfg().get("my_emails") or []
     strict_ev = dict(ev, attendees=[{"email": a.get("email"), "self": a.get("self")} for a in ev.get("attendees") or []
                                     if a.get("email")]) if ev else None
@@ -392,7 +393,7 @@ def process(sid, show=None):
         dur = total or max([l[1] for l in lines] + [0])
         notes = [f"[{core.clock(n['t'])}] {n['text']}" for n in read_notes(sid)]
         text = "\n\n".join(tr.line_md(s, who, t) for s, e, who, t in lines) or "(no speech found)"
-        # The summary sees only what the call heard: no muted asides, no push-to-ask lines (it is shared with the hub).
+        # The summary sees only what the call heard: no muted asides or push-to-ask lines; a project may receive it.
         plain = "\n".join(tr.plain_line(s, who, t) for s, e, who, t in lines if not tr.private(who))
         has_gaps = any(who == tr.GAP for s, e, who, t in lines)
         spoken = [l for l in lines if l[2] not in (tr.GAP, tr.AUDIO_GAP) and not tr.private(l[2])]
@@ -416,7 +417,7 @@ def process(sid, show=None):
                     file_call(sid)
                     if (meta(sid).get("label"), meta(sid).get("project")) != before:   # the project filled these in
                         open(os.path.join(d, "transcript.md"), "w").write(tr.render(sid, text, summary, notes))
-                except RuntimeError as e:      # e.g. the project's hub isn't set up: keep it local, file it later
+                except RuntimeError as e:      # e.g. the project's file hook isn't set up: keep it local, file it later
                     print(f"callrec: not filed ({e}); later: callrec file {sid} {m['integration']}:{m['key']}", file=sys.stderr)
                     meta(sid, file_error=str(e)[:300])
         m = meta(sid)
@@ -487,9 +488,9 @@ HUB_KEYS = ("id", "key", "label", "project", "started", "date", "duration", "par
 
 
 def hub_payload(m):
-    """The only call metadata a project's file hook (the shared hub) receives: date, duration, participants (names and
+    """The only call metadata a project's file hook receives: date, duration, participants (names and
     emails), company key and label, project, who recorded it and the source; plus the call id (its start time) and
-    the hub ref for updates. Never the full meta.json (calendar description, app, candidates, errors...)."""
+    the filing ref for updates. Never the full meta.json (calendar description, app, candidates, errors...)."""
     ev = m.get("event") or {}
     att = [{"name": a.get("name"), "email": a.get("email")} for a in ev.get("attendees") or []
            if not a.get("self") and (a.get("name") or a.get("email"))]
