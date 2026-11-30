@@ -575,10 +575,10 @@ class SummaryInputError(ValueError):
     """A complete summary cannot be produced within the input budget."""
 
 
-def _lean_cmd(exe, system):
+def _lean_cmd(exe, system, model=None):
     # Lean run: a pinned model, no tools, no MCP servers, no settings/CLAUDE.md and a one-line system prompt, so a summary
     # costs the transcript and not the whole Claude Code prompt (about 600 tokens of overhead instead of ~3K).
-    return [exe, "-p", "--output-format", "json", "--model", core.cfg().get("summary_model") or "sonnet", "--tools", "",
+    return [exe, "-p", "--output-format", "json", "--model", model or core.cfg().get("summary_model") or "sonnet", "--tools", "",
             "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
             "--system-prompt", system]
 
@@ -679,78 +679,108 @@ def _result(rc, stdout):
     return j, (j.get("result") or "").strip(), bool(rc or j.get("is_error"))
 
 
-def claude_lean(body, system, model, cwd=None, timeout=900):
-    """One lean Claude Code run: a pinned model, no tools, no MCP servers, no settings/CLAUDE.md and a one-line system
-    prompt, so it costs the input and not the whole Claude Code prompt (about 600 tokens of overhead instead of ~3K).
-    -> (result text, the CLI's JSON) or (None, reason)."""
+def claude_lean(body, system, model, cwd=None, timeout=900, runner=None):
+    """One lean provider call; runner(cmd, body) injects a synthetic CLI response for tests."""
     exe = shutil.which("claude")
-    if not exe:
+    if not exe and runner is None:
         return None, "claude not installed"
-    cmd = [exe, "-p", "--output-format", "json", "--model", model, "--tools", "",
-           "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "",
-           "--system-prompt", system]
+    cmd = _lean_cmd(exe or "claude", system, model)
     try:
-        r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        if runner is None:
+            r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+            rc, stdout = r.returncode, r.stdout
+        else:
+            rc, stdout = runner(cmd, body)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, str(e)
-    try:
-        j = json.loads(r.stdout)
-    except ValueError:
-        j = {}
-    if not isinstance(j, dict) or r.returncode or j.get("is_error"):
-        if r.returncode:
+    j, text, bad = _result(rc, stdout)
+    if bad:
+        if rc and runner is None:
             from . import doctor
             problem = doctor.claude_problem()
-            if problem:   # the transcript is saved; explain why there is no summary
+            if problem:
                 core.notify("No summary for this call", problem)
-        return None, f"claude exit {r.returncode}"
-    return (j.get("result") or "").strip(), j
+        return None, j or f"claude exit {rc}"
+    return text, j
 
 
-def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False, started=None):
+def summarize(sid, transcript, notes, me, company, show, project=None, muted=False, background="", gaps=False,
+              started=None, runner=None):
+    """Structured summary of the whole call, with bounded map/reduce and a source-only figure check.
+
+    Every provider request shares one runner and usage collector, including note reduction and figure repair.
+    Failed parts, noncontracting reductions and unsupported repaired figures never produce a partial summary.
+    """
     p = os.path.join(core.sdir(sid), "summary.md")
     if os.path.exists(p):
         return open(p).read()
-    if not shutil.which("claude") or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY"):
+    if runner is None and (not shutil.which("claude") or not core.cfg()["summary"] or os.environ.get("CALLREC_NO_SUMMARY")):
         return None
-    show("summarising")
-    prompt = summary_prompt(me, company, project, muted, gaps, started)
-    body = prompt + (background or "")
-    noted = "Notes typed during the call:\n" + "\n".join(notes) + "\n\n" if notes else ""
-    body += noted + "Transcript:\n" + transcript
     model = core.cfg().get("summary_model") or "sonnet"
-    text, j = claude_lean(body, SUMMARY_SYSTEM, model, cwd=core.sdir(sid))
-    if not text or "### Summary" not in text:
-        print(f"callrec: summary skipped ({j if isinstance(j, str) else 'no ### Summary in the reply'})", file=sys.stderr)
+    show("summarising")
+    calls, chunks, checked, remaining = [], 1, [], []
+
+    def call(body):
+        if len(body) > SUMMARY_CHUNK_CHARS:
+            raise SummaryInputError("summary input exceeds the character budget")
+        text, info = claude_lean(body, SUMMARY_SYSTEM, model, cwd=core.sdir(sid), runner=runner)
+        if isinstance(info, dict):
+            calls.append(info)
+        return text, info
+
+    def summarize_notes(body):
+        text, info = call(body)
+        if not text:
+            raise SummaryInputError("summary part/reduction failed; no partial summary saved")
+        return text
+
+    head = summary_prompt(me, company, project, muted, gaps, started) + (background or "")
+    if notes:
+        head += "Notes typed during the call:\n" + "\n".join(notes) + "\n\n"
+    try:
+        body, chunks = summary_body(transcript, head, me, summarize_notes, show)
+        text, info = call(body)
+        if not text or "### Summary" not in text:
+            raise SummaryInputError(info if isinstance(info, str) else "no ### Summary in the reply")
+        text = text[text.index("### Summary"):]
+        checked = unsupported_numbers(text, transcript, notes)
+        remaining = checked
+        if checked:
+            show("checking the summary")
+            repair = ("\n\nYour summary was:\n\n" + text + "\n\nThese figures in it are not written that way anywhere in "
+                      "the transcript or the notes: " + ", ".join(checked) + ". Check each against the transcript. "
+                      "Keep a figure only if the transcript or notes say it, written as said; timestamps, speaker labels, "
+                      "recording gaps and background context are not evidence for quantities. Remove unsupported figures. "
+                      "Reply with the corrected summary in the same format and nothing else.\n\n")
+            # Reserve the repair instructions first. Compact ALL evidence if necessary; never slice the end off
+            # a long call or send an oversized second request. The original utterances remain the numeric authority.
+            evidence = reduce_summary_notes([body[len(head):]], SUMMARY_CHUNK_CHARS - len(head) - len(repair),
+                                            summarize_notes, show)
+            fixed, info = call(head + repair + evidence)
+            if fixed and "### Summary" in fixed:
+                text = fixed[fixed.index("### Summary"):]
+            remaining = unsupported_numbers(text, transcript, notes)
+            if remaining:
+                raise SummaryInputError("unsupported figures after one correction pass: " + ", ".join(remaining))
+        with open(p, "w") as f:
+            f.write(text + "\n")
+        return text
+    except (OSError, subprocess.TimeoutExpired, SummaryInputError) as e:
+        print(f"callrec: summary skipped ({e})", file=sys.stderr)
         return None
-    usage = [j]
-    text = text[text.index("### Summary"):]
-    bad = unsupported_numbers(text, transcript, notes)
-    if bad:   # a figure the call never mentioned: one more pass to check each against the transcript
-        show("checking the summary")
-        fix = (body + "\n\nYour summary was:\n\n" + text + "\n\nThese figures in it are not written that way anywhere in "
-               "the transcript or the notes: " + ", ".join(bad) + ". Check each against the transcript. Keep a figure "
-               "only if the transcript or notes say it, written as said; timestamps, speaker labels, recording gaps "
-               "and background context are not evidence for quantities. Remove unsupported figures. Reply with the corrected "
-               "summary in the same format and nothing else.")
-        t2, j2 = claude_lean(fix, SUMMARY_SYSTEM, model, cwd=core.sdir(sid))
-        if t2 and "### Summary" in t2:
-            text, usage = t2[t2.index("### Summary"):], usage + [j2]
-    remaining = unsupported_numbers(text, transcript, notes) if bad else []
-    us = [x.get("usage") or {} for x in usage]
-    core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
-        "model": ", ".join(j.get("modelUsage") or {}) or model,
-        "total_cost_usd": round(sum(x.get("total_cost_usd") or 0 for x in usage), 6) if any(x.get("total_cost_usd") for x in usage) else None,
-        **{k: sum(u.get(k) or 0 for u in us) if any(u.get(k) is not None for u in us) else None
-           for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")},
-        **({"checked_figures": bad} if bad else {}),
-        **({"unsupported_figures": remaining} if remaining else {})})
-    if remaining:
-        print("callrec: summary skipped (unsupported figures after one correction pass: " + ", ".join(remaining) + ")",
-              file=sys.stderr)
-        return None
-    open(p, "w").write(text + "\n")
-    return text
+    finally:
+        usage = {}
+        for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+            vals = [(c.get("usage") or {}).get(k) for c in calls]
+            usage[k] = sum(v or 0 for v in vals) if any(v is not None for v in vals) else None
+        costs = [c.get("total_cost_usd") for c in calls if c.get("total_cost_usd") is not None]
+        models = dict.fromkeys(m for c in calls for m in (c.get("modelUsage") or {}))
+        core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
+            "model": ", ".join(models) or model,
+            "total_cost_usd": round(sum(costs), 6) if costs else None, **usage,
+            **({"chunks": chunks} if chunks > 1 else {}),
+            **({"checked_figures": checked} if checked else {}),
+            **({"unsupported_figures": remaining} if remaining else {})})
 
 
 # ---------------------------------------------------------------- the record
