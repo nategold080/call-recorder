@@ -3,7 +3,7 @@
 A botless call recorder for macOS. It records your microphone and the call audio (system output) as two separate
 tracks on your Mac, so nothing joins the call. Afterwards it transcribes them locally with Whisper, labels who said
 what (you, and everyone else on the call), optionally summarises the call with Claude Sonnet through your own
-Claude Code CLI, and adds it to a local call library you browse in your browser.
+Claude Code CLI, and adds it to a local call library.
 
 It lives in the menu bar: it offers to record when a call app starts using the mic, stops as soon as the call ends,
 and lets you resume a dropped call into the same record. Use it on its own for personal calls, or optionally register
@@ -88,7 +88,7 @@ Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is sto
 - **Who it was with**: at the start it looks up the calendar event, then asks each integration whether it knows the
   attendees (or the participant names seen in the call window). One clear match files the call there with no
   questions. Otherwise, after the call a card asks who it was with, offering the matched candidates first. A call
-  that matches nothing stays **personal**: kept on this Mac only.
+  that matches nothing stays **personal** in the local library, without being filed to an integration.
 - **Stop**: recording stops as soon as the call app releases the mic (about 1 s debounce, so a device switch doesn't
   end it). You get "Call ended. Recording stopped." and, if needed, the who-was-it-with card. Then it transcribes,
   summarises and files in the background; the menu bar shows progress and a View Transcript card when done.
@@ -160,8 +160,8 @@ integrations' `lookup` resolves.
 
 ### Example integration: fractional-ops
 
-From a fractional-ops checkout, `./setup.sh` installs this recorder and registers the project; `./setup.sh --person
-example-user` supplies the hub name without prompting. Its `tools/call_hook.py` writes
+From a fractional-ops checkout, `./setup.sh` installs this recorder and registers the project;
+`./setup.sh --person example-user` supplies the hub name without prompting. Its `tools/call_hook.py` writes
 `hub/calls/<you>/<date>-<company>.md`, emits a `call_held` event and pushes to the team hub. Re-running setup pulls
 and installs the latest recorder.
 
@@ -310,18 +310,20 @@ edit `native/callrec.m` itself (`native/build.sh`).
 ## Privacy
 
 - Audio never leaves your Mac. Transcription is local (whisper.cpp).
-- Transcripts stay local unless a call is filed to an integration. The hook then gets `hub.md`: the summary and what
-  was said on the call. Lines you said while muted, push-to-ask lines to the assistant, every assist item (cards,
-  terms, answers) and your typed notes stay in the local `transcript.md` only, and the summary is written without
-  muted and push-to-ask lines. The hook gets only the whitelisted metadata above, never the audio.
+- Transcript files stay in the local library unless a call is filed to an integration. For summaries, the spoken
+  transcript and typed notes are passed to Claude Code; Live Assist can send speech-derived text to its configured
+  answer and decision services. An integration's hook gets `hub.md`: the summary and what was said on the call.
+  Muted and push-to-ask lines, assist items (cards, terms, answers) and the typed-notes section are excluded from
+  that copy; the summary input excludes muted and push-to-ask lines but includes typed notes and background. The hook
+  gets only the whitelisted metadata above, never the audio.
 - Recordings are private to your macOS account: call folders are 0700 and files 0600, both from the Python side
   (umask 077) and the native recorder. `callrec migrate` tightens folders made before this fix.
 - The summary is made by your own Claude Code CLI (a lean run: no tools, no MCP, no settings). Turn it off in
   Settings > Summarize Calls with Claude.
 - Google access is read-only; only the current event and the subjects/snippets of a few recent threads with the
   attendees are read, and only to identify the call and give the summary context.
-- Participant names and the mute state are read locally from the call window through Accessibility; nothing is sent
-  anywhere and failures are silent.
+- Participant names and the mute state are read locally from the call window through Accessibility; names can be
+  used to identify or file a call. Accessibility failures are silent.
 
 ## Troubleshooting
 
