@@ -68,10 +68,12 @@ static BOOL app_loopback_url(NSURL *url) {
   WKWebViewConfiguration *config = [WKWebViewConfiguration new];
   // Keep local Prep's token cookie in this app session, separate from the system browser.
   config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
-  // The same HTML also runs in a browser. Its existing Calls/Prep buttons select the native tabs here.
+  // The same HTML also runs in a browser. Its existing Calls/Prep buttons select the native tabs here, and are hidden
+  // because the window's own Calls/Prep/Setup control already does that (two sets of tabs looked duplicated).
   NSString *script = @"for (const [id, tab] of [['bcalls', 'calls'], ['bprep', 'prep']]) {"
     "const b = document.getElementById(id); if (b) b.addEventListener('click', e => {"
-    "e.preventDefault(); e.stopImmediatePropagation(); location.href = 'callrec-app://' + tab; }, true); }";
+    "e.preventDefault(); e.stopImmediatePropagation(); location.href = 'callrec-app://' + tab; }, true); }"
+    "{ const n = document.getElementById('bcalls'); if (n && n.parentElement) n.parentElement.style.display = 'none'; }";
   [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:script
       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES]];
   WKWebView *view = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
