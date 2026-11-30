@@ -224,15 +224,15 @@ def checks(now=None, claude=None, which=shutil.which, keys=None, vmic_dir=HAL_DR
 
     st, det = claude or claude_state(which=which)
     login = fix("Log In…", "terminal", "claude auth login")
-    out.append(item("claude", "Claude Code logged in", {"ok": "ok", "unknown": "unknown"}.get(st, "missing"), True,
-                    det + ("" if st == "ok" else ". Summaries and Live Assist use it."),
+    out.append(item("claude", "Claude Code logged in", {"ok": "ok", "unknown": "unknown"}.get(st, "optional"), False,
+                    det + ("" if st == "ok" else ". Needed for summaries and Live Assist."),
                     {"missing": "install Claude Code: https://claude.com/claude-code", "logged_out": "claude auth login"}.get(st, ""),
                     {"missing": fix("Get Claude Code", "url", "https://claude.com/claude-code"), "logged_out": login,
                      "unknown": login}.get(st)))
 
     g = google.connected()
     out.append(item("google", "Google connected", "ok" if g else "optional", False,
-                    (", ".join(google.me()) or "connected") if g else "optional: names calls from your calendar, adds email context",
+                    (", ".join(google.me()) or "connected") if g else "optional: names calls from your calendar",
                     "" if g else "callrec google connect", None if g else fix("Connect…", "cli", ["google", "connect"])))
 
     v = os.path.isdir(vmic_dir)

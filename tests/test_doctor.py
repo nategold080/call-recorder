@@ -150,9 +150,16 @@ check("checks: every item has the documented shape", all(set(i) == {"id", "title
 check("checks: the ids the app knows", [i["id"] for i in items] == ["app", "mic", "audio", "ax", "tools", "models", "claude",
                                                                     "google", "vmic", "openai", "project", "selftest"])
 need = doctor.needs_setup(items)
-check("checks: fresh Mac needs app, tools, models, claude, self-test",
-      {"app", "tools", "models", "claude", "selftest"} <= set(need) and "google" not in need and "vmic" not in need)
+check("checks: fresh Mac needs app, tools, models and self-test, but not Claude",
+      {"app", "tools", "models", "selftest"} <= set(need) and not {"claude", "google", "vmic"} & set(need))
+check("checks: Claude logged out is optional and explains its purpose",
+      b["claude"]["status"] == "optional" and not b["claude"]["required"] and "summaries" in b["claude"]["detail"])
 check("checks: claude logged out -> Log In in Terminal", b["claude"]["fix"] == {"label": "Log In…", "kind": "terminal", "arg": "claude auth login"})
+for state in ("missing", "logged_out", "unknown"):
+    optional_claude = doctor.checks(claude=(state, state), which=which, keys={}, vmic_dir=TMP)
+    all_else_ready = [dict(i, status="ok") if i["id"] != "claude" else i for i in optional_claude]
+    check(f"checks: {state} Claude does not block local setup",
+          "claude" not in doctor.needs_setup(all_else_ready) and doctor.report(all_else_ready).endswith("Ready: every required item is done."))
 check("checks: google optional with Connect", b["google"]["status"] == "optional" and b["google"]["fix"]["arg"] == ["google", "connect"])
 check("checks: mic via install-mic", b["vmic"]["fix"]["arg"] == ["install-mic"] and not b["vmic"]["required"])
 check("checks: models fix downloads", b["models"]["fix"]["arg"] == ["models", "fetch"])
