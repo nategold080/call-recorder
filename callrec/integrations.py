@@ -2,7 +2,9 @@
 `callrec projects add <path>`. See README.md ("Integrations") for the manifest and the command contracts.
 
 A call is matched to an integration from the calendar event (attendee email domains, title keywords) and the names
-seen in the call window, through the integration's own lookup command. A call matching nothing stays personal."""
+seen in the call window, through the integration's own lookup command. A manifest with notes_dir and no file
+command uses built-in Markdown notes instead; its one stable target key is the project name. A call matching
+nothing stays personal."""
 import json, os, subprocess, sys
 
 from . import core
@@ -21,6 +23,14 @@ class Integration:
 
     def __repr__(self):
         return f"Integration({self.name!r})"
+
+    @property
+    def builtin(self):
+        """Whether this project uses the local Markdown writer. File commands always take priority."""
+        return "notes_dir" in self.m and not bool(self.m.get("file"))
+
+    def _project_hit(self):
+        return {"key": self.name, "label": self.name, "project": self.name}
 
     def run(self, which, payload, args=(), timeout=15):
         """Run one of the manifest's commands in the project dir; JSON payload on stdin. -> (code, stdout, stderr)."""
@@ -50,9 +60,19 @@ class Integration:
         return [x for x in v if isinstance(x, dict) and x.get("key")] if isinstance(v, list) else []
 
     def lookup(self, emails=(), names=(), title=None, query=None):
+        if self.builtin:
+            q = (query or "").strip().casefold()
+            known = {e.strip().casefold() for e in self.match.get("emails") or []}
+            doms = {d.strip().lower().lstrip("@") for d in self.match.get("domains") or []} - FREE_MAIL
+            if ((q and (q == self.name.casefold() or q in known or domain(q) in doms))
+                    or any(e.strip().casefold() in known or domain(e) in doms for e in emails)):
+                return [self._project_hit()]
+            return []
         return self.json_list("lookup", {"emails": list(emails), "names": list(names), "title": title, "query": query})
 
     def suggest(self):
+        if self.builtin:
+            return [self._project_hit()]
         return self.json_list("suggest", {})
 
     def context(self, payload):
@@ -61,6 +81,12 @@ class Integration:
 
     def file(self, transcript, meta_path, payload):
         """-> {"ref", "label", "project"}; raises RuntimeError with the hook's message if it fails."""
+        if self.builtin:
+            from . import project_notes
+            try:
+                return project_notes.file_note(self.path, self.name, self.m["notes_dir"], transcript, payload)
+            except (OSError, ValueError) as e:
+                raise RuntimeError(f"{self.name} notes: {e}") from e
         if not self.m.get("file"):
             raise RuntimeError(f"{self.name} has no file command")
         code, out, err = self.run("file", payload, args=(transcript, meta_path), timeout=120)
@@ -111,6 +137,33 @@ def add_project(path):
     return i
 
 
+def init_project(path, name=None, notes_dir="calls", domains=(), title_keywords=(), emails=()):
+    """Create and register a zero-code project. Its stable filing key is its manifest name."""
+    from . import project_notes
+    path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+    name = os.path.basename(path) if name is None else name
+    if not isinstance(name, str) or not name.strip() or ":" in name:
+        raise ValueError("project name must be nonempty and contain no colon")
+    name = name.strip()
+    if name.casefold() in core.PERSONAL:
+        raise ValueError(f"project name {name!r} is reserved for personal calls")
+    project_notes.notes_path(path, notes_dir)
+    for existing in projects():
+        if existing.name == name and existing.path != path:
+            raise ValueError(f"a project named {name!r} is already registered ({existing.path})")
+    manifest = {"name": name, "notes_dir": os.fspath(notes_dir)}
+    matching = {k: list(v) for k, v in (("domains", domains), ("title_keywords", title_keywords), ("emails", emails)) if v}
+    if matching:
+        manifest["match"] = matching
+    os.makedirs(path, exist_ok=True)
+    target = os.path.join(path, MANIFEST)
+    # Exclusive creation also refuses a broken symlink; no existing manifest is ever replaced.
+    with open(target, "x", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+    return add_project(path)
+
+
 def remove_project(ref):
     ps = core.cfg().get("projects") or []
     keep = [p for p in ps if os.path.abspath(os.path.expanduser(p)) != os.path.abspath(os.path.expanduser(ref))
@@ -127,8 +180,8 @@ def domain(email):
 def match(event=None, names=(), extra_emails=(), my_emails=()):
     """Candidates for a call, best first: [{"integration","key","label","project","via"}].
 
-    via: "domain" (an attendee's email domain is in the manifest's match.domains), "lookup" (the integration knows
-    an attendee email or a name seen in the call), "title" (a title keyword; no company key on its own)."""
+    via: "domain" (an attendee's email domain is in match.domains), "lookup" (an exact built-in match.emails
+    address, or the hook knows an attendee email/name), "title" (a title keyword; suggestion only)."""
     mine = {e.lower() for e in my_emails}
     att = [a for a in (event or {}).get("attendees") or [] if not a.get("self") and (a.get("email") or "").lower() not in mine]
     emails = [a["email"] for a in att if a.get("email")] + [e for e in extra_emails if e and e.lower() not in mine]
@@ -145,6 +198,17 @@ def match(event=None, names=(), extra_emails=(), my_emails=()):
 
     for i in projects():
         doms = {d.lower().lstrip("@") for d in i.match.get("domains") or []}
+        if i.builtin:
+            doms = {d.strip().lower().lstrip("@") for d in i.match.get("domains") or []}
+            exact = {e.strip().casefold() for e in i.match.get("emails") or []}
+            if any(e.strip().casefold() in exact for e in emails):
+                add(i, i.name, i.name, "lookup", i.name)
+            if any(domain(e) in doms and domain(e) not in FREE_MAIL for e in emails):
+                add(i, i.name, i.name, "domain", i.name)
+            kws = [k.lower() for k in i.match.get("title_keywords") or []]
+            if title and any(k and k in title.lower() for k in kws):
+                add(i, i.name, i.name, "title", i.name)
+            continue
         for e in emails:
             d = domain(e)
             if d in doms and d not in FREE_MAIL:
@@ -160,7 +224,7 @@ def match(event=None, names=(), extra_emails=(), my_emails=()):
 
 def decide(cands):
     """The one candidate to file to without asking, or None: a single integration with a single company."""
-    keyed = [c for c in cands if c.get("key")]
+    keyed = [c for c in cands if c.get("key") and c.get("via") != "title"]
     if len(keyed) == 1:
         return keyed[0]
     if len({(c["integration"], c["key"]) for c in keyed}) == 1 and keyed:
@@ -175,11 +239,18 @@ def resolve(text):
     if t.lower() in core.PERSONAL:
         return None, "personal", None
     ps = projects()
+    direct = next((i for i in ps if i.builtin and i.name == t), None)
+    if direct:
+        return direct.name, direct.name, direct.name
     if ":" in t and not t.lower().startswith(("http:", "https:")):
         name, _, key = t.partition(":")
         i = next((x for x in ps if x.name == name), None)
         if i:
             hits = i.lookup(query=key)
+            if i.builtin:
+                if hits:
+                    return i.name, i.name, i.name
+                raise ValueError(f"{i.name!r} is a project target; use its project name")
             hit = next((h for h in hits if h["key"] == key), hits[0] if len(hits) == 1 else None)
             return i.name, key, (hit or {}).get("label") or key
     if not ps:
@@ -196,18 +267,21 @@ def resolve(text):
 def suggestions(cands=()):
     """Picker entries: the call's matched candidates first, then each integration's recent list."""
     out, seen = [], set()
+    ps = projects()
+    builtin_names = {i.name for i in ps if i.builtin}
     for c in cands:
         if c.get("key"):
-            k = f"{c['integration']}:{c['key']}"
+            k = c["integration"] if c["integration"] in builtin_names else f"{c['integration']}:{c['key']}"
             if k not in seen:
                 seen.add(k)
-                out.append({"key": k, "label": f"{c['label']} ({c['key']})" if c.get("label") and c["label"] != c["key"] else c["key"]})
-    ps = projects()
+                lab = c["integration"] if c["integration"] in builtin_names else \
+                    f"{c['label']} ({c['key']})" if c.get("label") and c["label"] != c["key"] else c["key"]
+                out.append({"key": k, "label": lab})
     for i in ps:
         for s in i.suggest()[:8]:
-            k = f"{i.name}:{s['key']}"
+            k = i.name if i.builtin else f"{i.name}:{s['key']}"
             if k not in seen:
                 seen.add(k)
                 lab = s.get("label") or s["key"]
-                out.append({"key": k, "label": lab + ("" if len(ps) == 1 else f" · {i.name}")})
+                out.append({"key": k, "label": lab + ("" if i.builtin or len(ps) == 1 else f" · {i.name}")})
     return out
