@@ -1,10 +1,33 @@
 // The app's Calls / Prep window. Included after Bar and SetupWindow are declared in callrec.m.
 // Recording and Live Assist remain owned by Bar; this window only owns its local Prep server.
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+static NSString *app_resolved_path(NSString *path) {
+  NSString *parent = [NSURL fileURLWithPath:path].path;
+  NSMutableArray *tail = [NSMutableArray array];
+  for (;;) {
+    char *resolved = realpath(parent.fileSystemRepresentation, NULL);
+    if (resolved) {
+      NSString *result = [NSString stringWithUTF8String:resolved];
+      free(resolved);
+      for (NSString *part in tail.reverseObjectEnumerator) result = [result stringByAppendingPathComponent:part];
+      return result;
+    }
+    if (errno != ENOENT || parent.length <= 1) return nil;
+    struct stat st;
+    if (lstat(parent.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode)) return nil;  // dangling link
+    // Foundation leaves the whole path unresolved when its final file doesn't exist. Resolve the nearest
+    // existing ancestor instead, so a missing file under an escaping symlink is still classified correctly.
+    [tail addObject:parent.lastPathComponent];
+    parent = parent.stringByDeletingLastPathComponent;
+  }
+}
 static BOOL app_local_file(NSURL *url, NSString *audioDir) {
   if (!url.isFileURL || !audioDir.length) return NO;
-  NSString *root = audioDir.stringByStandardizingPath.stringByResolvingSymlinksInPath;
-  NSString *path = url.path.stringByStandardizingPath.stringByResolvingSymlinksInPath;
-  return [path isEqual:root] || [path hasPrefix:[root stringByAppendingString:@"/"]];
+  NSString *root = app_resolved_path(audioDir), *path = app_resolved_path(url.path);
+  return root && path && ([path isEqual:root] || [path hasPrefix:[root stringByAppendingString:@"/"]]);
 }
 static BOOL app_loopback_url(NSURL *url) {
   NSString *scheme = url.scheme.lowercaseString, *host = url.host.lowercaseString;
