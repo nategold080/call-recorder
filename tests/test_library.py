@@ -1,6 +1,10 @@
 import json
 import os
 import sys
+import contextlib
+import io
+import subprocess
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from callrec import library as cl
@@ -57,6 +61,77 @@ def test_open_uses_browser_and_fragment(tmp_path):
         cl.subprocess.run, cl.browser = real_run, real_browser
     assert url == "file://" + str(tmp_path) + "/index.html#2026-10-23-004207"
     assert runs == [["open", "-b", "com.google.chrome", url]]
+
+
+def test_open_without_browser_returns_path_and_bakes_selection(tmp_path):
+    mk(tmp_path, "c1", "Acme", 1)
+    mk(tmp_path, "c2", "Acme", 2)
+    with mock.patch.object(cl, "open_url", side_effect=AssertionError("browser opened")):
+        path = cl.open_call("c1", str(tmp_path), open_browser=False)
+        assert path == str(tmp_path / "index.html") and os.path.isabs(path)
+        assert 'let START="c1";' in open(path).read()
+        assert cl.open_call("latest", str(tmp_path), open_browser=False) == path
+        assert 'let START="c2";' in open(path).read()
+
+
+def test_cli_open_no_browser_stdout_and_default_browser(tmp_path):
+    from callrec import cli
+    audio = tmp_path / "fake audio"
+    audio.mkdir()
+    cid, latest = "2026-10-23-100000", "2026-10-24-100000"
+    mk(audio, cid, "Acme", 1)
+    mk(audio, latest, "Acme", 2)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"audio_dir": str(audio), "projects": []}))
+
+    class Output(io.StringIO):
+        flushes = 0
+
+        def flush(self):
+            self.flushes += 1
+            super().flush()
+
+    with mock.patch.dict(os.environ, {"CALLREC_CONFIG": str(config), "CALLREC_DIR": ""}):
+        for args, selected in ((["open", cid, "--no-browser"], cid),
+                               (["open", "--no-browser", cid], cid),
+                               (["open", "--no-browser"], latest)):
+            output = Output()
+            with contextlib.redirect_stdout(output), mock.patch.object(cl, "open_url") as browser:
+                cli.main(args)
+            assert output.getvalue() == str(audio / "index.html") + "\n"
+            assert output.flushes == 1
+            assert f'let START="{selected}";' in (audio / "index.html").read_text()
+            browser.assert_not_called()
+
+        output = Output()
+        with contextlib.redirect_stdout(output), mock.patch.object(cl, "open_url") as browser:
+            cli.main(["open", cid])
+        expected = cl.url_for(str(audio / "index.html"), cid)
+        assert output.getvalue() == expected + "\n"
+        browser.assert_called_once_with(expected)
+
+
+def test_cli_open_no_browser_empty_library_subprocess(tmp_path):
+    audio = tmp_path / "empty audio"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"audio_dir": str(audio), "projects": []}))
+    # A regression must never open an actual application during this subprocess test.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    marker = tmp_path / "browser-opened"
+    opener = fake_bin / "open"
+    opener.write_text('#!/bin/sh\nprintf opened > "$CALLREC_TEST_BROWSER_MARKER"\nexit 1\n')
+    opener.chmod(0o700)
+    env = dict(os.environ, CALLREC_CONFIG=str(config), CALLREC_DIR="",
+               PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+               PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+               CALLREC_TEST_BROWSER_MARKER=str(marker))
+    result = subprocess.run([sys.executable, "-m", "callrec", "open", "--no-browser"],
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and result.stderr == ""
+    assert result.stdout == str(audio / "index.html") + "\n"
+    assert 'let START="";' in (audio / "index.html").read_text()
+    assert not marker.exists()
 
 
 def test_muted_lines(tmp_path):

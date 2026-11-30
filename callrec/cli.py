@@ -8,6 +8,8 @@
   callrec file <call> <target>            file a saved call (or "personal")
   callrec add <target> <file|latest>      import a recording (wav/m4a/mp3...) or a transcript (.txt/.srt)
   callrec open [call] | library           the call library (in your browser)
+  callrec open [call] --no-browser        rebuild the library and print its absolute HTML path
+  callrec prep ui [--no-browser [--exit-on-stdin-close]]  Prep UI; browser-free mode serves in the foreground
   callrec projects add|remove|list [path] project integrations (a repo with a .callrecorder.json)
   callrec google connect [--credentials F] | status | disconnect     calendar + Gmail (read-only), optional
   callrec event                           the calendar event and project match the recorder would use right now
@@ -445,13 +447,16 @@ def refresh_library():
         print(f"callrec: library not rebuilt ({e})", file=sys.stderr)
 
 
-def open_library(ref=None):
+def open_library(ref=None, open_browser=True):
+    """Build the selected call, returning a browser URL or (--no-browser) an absolute HTML path."""
     sid = core.find(ref) if core.sessions() else ""
     try:
-        library.build(core.audio_dir(), start=sid)
+        path = library.build(core.audio_dir(), start=sid)
     except Exception as e:
         sys.exit(f"callrec: could not build the call library ({e})")
-    url = library.url_for(os.path.join(core.audio_dir(), "index.html"), sid)
+    if not open_browser:
+        return path
+    url = library.url_for(path, sid)
     library.open_url(url)
     return url
 
@@ -998,6 +1003,16 @@ def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv) or ["status"]
     cmd = a.pop(0)
     if cmd == "prep":      # live assist: cue cards and vocab terms (docs/LIVE_ASSIST.md)
+        if a and a[0] == "ui":
+            if "--no-browser" in a:
+                from .assist import web
+                try:
+                    return web.serve_foreground(exit_on_stdin_close="--exit-on-stdin-close" in a)
+                except (ValueError, OSError) as e:
+                    print(f"callrec: prep: {e}", file=sys.stderr)
+                    sys.exit(1)
+            if "--exit-on-stdin-close" in a:
+                sys.exit("callrec: prep ui: --exit-on-stdin-close requires --no-browser")
         from .assist import prep
         return prep.main(a)
     if cmd == "install-mic":  # push-to-ask virtual mic; needs sudo, so the user runs it (docs/LIVE_ASSIST.md)
@@ -1011,7 +1026,7 @@ def main(argv=None):
     if cmd == "assist":    # live assist engine: run | on | off | status
         from .assist import engine
         return engine.main(a)
-    flags = {x for x in a if x in ("--detach", "--quiet", "--json", "--off")}
+    flags = {x for x in a if x in ("--detach", "--quiet", "--json", "--off", "--no-browser")}
     a = [x for x in a if x not in flags]
     target, app = opt(a, "--company") or opt(a, "--target"), opt(a, "--app")
     if cmd == "start":
@@ -1048,7 +1063,7 @@ def main(argv=None):
         out = {"google": google.connected(), "event": ev, "candidates": cands, "auto": pick}
         print(json.dumps(out, indent=1))
     elif cmd == "open":
-        print(open_library(a[0] if a else None))
+        print(open_library(a[0] if a else None, open_browser="--no-browser" not in flags), flush=True)
     elif cmd == "library":
         print(refresh_library())
     elif cmd == "selftest":

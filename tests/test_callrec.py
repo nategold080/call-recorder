@@ -18,6 +18,7 @@ CFG = os.path.join(TMP, "config.json")
 PROJ = os.path.join(TMP, "proj")
 os.environ.update(CALLREC_DIR=CALLS, CALLREC_CONFIG=CFG, CALLREC_NO_NOTIFY="1", CALLREC_KEEP_WAV="1",
                   CALLREC_NO_SUMMARY="1", CALLREC_APP=os.path.join(TMP, "none.app"))
+json.dump({"audio_dir": CALLS, "assist_default": False}, open(CFG, "w"))
 sys.path.insert(0, REPO)
 from callrec import cli, core, google, integrations, participants  # noqa: E402
 from callrec import transcript as tr  # noqa: E402
@@ -188,7 +189,8 @@ json.dump({"name": "demo", "match": {"domains": ["globex.com"], "title_keywords"
                                      "lookup": ["python3", "hook.py", "lookup"]},
            "file": ["python3", "hook.py", "file"], "context": ["python3", "hook.py", "context"],
            "suggest": ["python3", "hook.py", "suggest"]}, open(os.path.join(PROJ, ".callrecorder.json"), "w"))
-json.dump({"name": "Nate", "auto_stop": True, "resume_window_min": 15}, open(CFG, "w"))
+json.dump({"name": "Nate", "audio_dir": CALLS, "assist_default": False,
+           "auto_stop": True, "resume_window_min": 15}, open(CFG, "w"))
 r = run("projects", "add", PROJ)
 check("callrec projects add registers a repo with a .callrecorder.json", r.returncode == 0 and "registered demo" in r.stdout
       and core.cfg()["projects"] == [PROJ])
@@ -468,6 +470,7 @@ check("resume refused while recording", subprocess.run([sys.executable, "-c", "i
 core.state(recording=None)
 for p in fake_procs:
     p.kill()
+    p.wait(timeout=5)
 
 # ---- 7. immediate auto-stop: ~1 s debounce, no countdown state
 chrome = [{"bundle": "com.google.Chrome.helper", "pid": 501, "app": "Chrome"}]
@@ -536,6 +539,7 @@ check("auto_stop off: the watcher exits without stopping", cli.watch(sid2, sourc
       and fake_rec2.poll() is None)
 core.set_cfg(auto_stop=True)
 fake_rec2.kill()
+fake_rec2.wait(timeout=5)
 core.state(recording=None)
 writes = []
 real_wj = core.write_json

@@ -140,6 +140,150 @@ check("cli add-term no-define", prep.main(["add-term", "Zed", "--project", "cli"
       and prep.items("cli")[1]["a"] == "")
 check("cli rm", prep.main(["rm", prep.items("cli")[0]["id"]]) == 0 and len(prep.items("cli")) == 1)
 
+
+# Browser-free native integration: real foreground child processes, using only the temp config above.
+def test_ui_default_browser_and_detach():
+    import contextlib, io
+    from unittest import mock
+    from callrec import cli, library
+    from callrec.assist import web
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output), mock.patch.object(web.subprocess, "Popen") as launch, \
+            mock.patch.object(web.time, "sleep"), mock.patch.object(library, "open_url") as browser:
+        assert cli.main(["prep", "ui"]) == 0
+    url = output.getvalue().strip()
+    assert url.startswith("http://127.0.0.1:") and "/?token=" in url
+    assert output.getvalue() == url + "\n"
+    browser.assert_called_once_with(url)
+    launch.assert_called_once()
+    args, kwargs = launch.call_args
+    assert args[0][:3] == [sys.executable, "-m", "callrec.assist.web"]
+    assert int(args[0][3]) > 0
+    assert kwargs["start_new_session"] is True
+    assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == web.subprocess.DEVNULL
+
+
+def test_ui_stdin_flag_requires_no_browser():
+    from unittest import mock
+    from callrec import cli
+    from callrec.assist import web
+
+    with mock.patch.object(web, "serve_and_open") as launch:
+        try:
+            cli.main(["prep", "ui", "--exit-on-stdin-close"])
+        except SystemExit as e:
+            assert "requires --no-browser" in str(e)
+        else:
+            raise AssertionError("stdin lifecycle flag accepted without --no-browser")
+    launch.assert_not_called()
+
+
+def test_ui_startup_failure_exit():
+    import subprocess
+
+    script = ("from callrec import cli\n"
+              "from callrec.assist import web\n"
+              "def failed_server(*a, **k):\n"
+              "    raise OSError('test bind failure')\n"
+              "web.Server = failed_server\n"
+              "cli.main()\n")
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    result = subprocess.run([sys.executable, "-c", script, "prep", "ui", "--no-browser"],
+                            cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and result.stdout == ""
+    assert result.stderr == "callrec: prep: test bind failure\n"
+
+
+def test_ui_foreground_lifecycle(exit_on_stdin_close=False, immediate_eof=False):
+    import http.cookiejar, select, signal, socket, subprocess
+    import urllib.error, urllib.parse, urllib.request
+
+    # Fail safely if a regression attempts to detach a child or open a real browser.
+    script = ("from callrec import cli, library\n"
+              "def forbidden(*a, **k):\n"
+              "    raise AssertionError('browser or detached child launched')\n"
+              "library.open_url = forbidden\n"
+              "cli.subprocess.Popen = forbidden\n"
+              "cli.main()\n")
+    command = [sys.executable, "-c", script, "prep", "ui", "--no-browser"]
+    if exit_on_stdin_close:
+        command.append("--exit-on-stdin-close")
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env.pop("PYTHONUNBUFFERED", None)  # the ready line must be explicitly flushed
+    # No lifecycle flag: stdin starts at EOF and the server must keep serving.
+    stdin = subprocess.PIPE if exit_on_stdin_close and not immediate_eof else subprocess.DEVNULL
+    process = subprocess.Popen(command, cwd=tmp, env=env, stdin=stdin,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        ready, _, _ = select.select([process.stdout], [], [], 5)
+        assert ready, "ready URL was not flushed promptly"
+        line = process.stdout.readline()
+        parsed = urllib.parse.urlparse(line.rstrip("\n"))
+        assert line.endswith("\n") and line == parsed.geturl() + "\n"
+        assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port > 0
+        assert parsed.path == "/" and urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
+
+        if not immediate_eof:
+            assert process.poll() is None, "server detached or exited before serving"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            with opener.open(parsed.geturl(), timeout=5) as response:
+                assert response.status == 200 and b"Call Library" in response.read()
+            base = f"http://127.0.0.1:{parsed.port}"
+            request = urllib.request.Request(base + "/api/scopes", headers={"X-Callrec": "1"})
+            with opener.open(request, timeout=5) as response:
+                assert "project:personal" in json.load(response)["scopes"]
+            try:
+                unauthenticated = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                unauthenticated.open(base + "/api/scopes", timeout=5)
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+                e.close()
+            else:
+                raise AssertionError("Prep API accepted an unauthenticated request")
+            assert process.poll() is None
+
+        if exit_on_stdin_close:
+            if process.stdin is not None:
+                process.stdin.close()
+                process.stdin = None
+            stdout, stderr = process.communicate(timeout=5)
+            assert process.returncode == 0, stderr
+        else:
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=5)
+            assert process.returncode == -signal.SIGTERM
+        assert stdout == "" and stderr == "", (stdout, stderr)
+        with socket.socket() as connection:
+            connection.settimeout(1)
+            assert connection.connect_ex(("127.0.0.1", parsed.port)) != 0, "server survived its owning process"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+test_ui_default_browser_and_detach()
+check("prep ui keeps default detached/browser behavior", True)
+test_ui_stdin_flag_requires_no_browser()
+check("prep ui stdin-close flag requires no-browser", True)
+test_ui_startup_failure_exit()
+check("prep ui no-browser startup failure exits 1 without a ready URL", True)
+test_ui_foreground_lifecycle()
+check("prep ui no-browser prints ready URL, serves until SIGTERM despite stdin EOF, closes socket", True)
+test_ui_foreground_lifecycle(exit_on_stdin_close=True)
+check("prep ui no-browser stdin-close flag exits cleanly on owner EOF and closes socket", True)
+test_ui_foreground_lifecycle(exit_on_stdin_close=True, immediate_eof=True)
+check("prep ui no-browser handles stdin EOF at startup", True)
+
 if fails:
     print(f"{len(fails)} FAILED")
     sys.exit(1)

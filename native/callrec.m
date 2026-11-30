@@ -21,6 +21,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
 #import <CoreAudio/CoreAudio.h>
+#import <WebKit/WebKit.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
@@ -1031,8 +1032,13 @@ static int cmd_permissions(void) {
 
 // ---------------------------------------------------------------- menu bar
 @interface Bar : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property BOOL opensWindowAtLaunch;
+- (NSTask *)taskFor:(NSArray *)args;
 - (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done;
 - (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done;
+- (NSString *)audioDir;
+- (void)showSetup;
+- (void)openAppURL:(NSURL *)url;
 - (NSDictionary *)rec;
 - (BOOL)flag:(NSString *)k default:(BOOL)d;
 - (void)setCfg:(NSString *)k to:(id)v;
@@ -1278,7 +1284,7 @@ static NSString *friendly_error(NSString *o) {
   if ([kind isEqual:@"perm"]) [self permission:S(arg)];
   else if ([kind isEqual:@"cli"] && [arg isKindOfClass:NSArray.class]) [self run:arg item:iid input:nil];
   else if ([kind isEqual:@"terminal"] && S(arg)) [self terminal:arg];
-  else if ([kind isEqual:@"url"] && S(arg)) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:arg]];
+  else if ([kind isEqual:@"url"] && S(arg)) [bar openAppURL:[NSURL URLWithString:arg]];
   else if ([kind isEqual:@"key"] && S(arg)) [self askKey:arg item:iid];
   else if ([kind isEqual:@"folder"]) [self addProject:iid];
 }
@@ -2617,6 +2623,8 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 }
 @end
 
+#include "app_window.h"
+
 @implementation Bar {
   NSStatusItem *item;
   NSDictionary *cfg, *state;
@@ -2637,6 +2645,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   double assistBusy;        // host_now() when a `callrec assist on/off` started, 0 when none runs
   Assist *assist;           // the live assist panel, hotkeys and socket (armed only while it runs for this recording)
   SetupWindow *setup;       // Setup Checklist… (callrec doctor)
+  AppWindow *mainWindow;    // Calls / Prep; closes back to the menu bar without stopping recording
 }
 
 - (NSString *)cfgPath {
@@ -2656,11 +2665,13 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
 }
 - (BOOL)flag:(NSString *)k default:(BOOL)d { id v = cfg[k]; return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : d; }
 - (double)resumeWindow { id v = cfg[@"resume_window_min"]; return 60 * ([v respondsToSelector:@selector(doubleValue)] ? MAX(0, [v doubleValue]) : 15); }
-- (NSString *)audioDir { return [(S(cfg[@"audio_dir"]) ?: @"~/call-recorder") stringByExpandingTildeInPath]; }
+- (NSString *)audioDir {
+  [self reloadCfgIfChanged];
+  return [(S(NSProcessInfo.processInfo.environment[@"CALLREC_DIR"]) ?: S(cfg[@"audio_dir"]) ?: @"~/call-recorder") stringByExpandingTildeInPath];
+}
 
-// Run the callrec CLI (cfg.python -m callrec, with PYTHONPATH = cfg.repo); the reply (stdout) arrives on the main queue.
-- (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done { [self call:args input:nil then:done]; }
-- (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done {
+- (NSTask *)taskFor:(NSArray *)args {
+  [self reloadCfgIfChanged];
   NSTask *t = [NSTask new];
   t.executableURL = [NSURL fileURLWithPath:S(cfg[@"python"]) ?: @"/usr/bin/python3"];
   t.arguments = [@[@"-m", @"callrec"] arrayByAddingObjectsFromArray:args];
@@ -2668,6 +2679,13 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   env[@"PATH"] = [NSString stringWithFormat:@"%@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", NSHomeDirectory()];
   if (S(cfg[@"repo"])) env[@"PYTHONPATH"] = [cfg[@"repo"] stringByExpandingTildeInPath];
   t.environment = env;
+  return t;
+}
+
+// Run the callrec CLI (cfg.python -m callrec, with PYTHONPATH = cfg.repo); the reply (stdout) arrives on the main queue.
+- (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done { [self call:args input:nil then:done]; }
+- (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done {
+  NSTask *t = [self taskFor:args];
   // Drain the pipe on its own thread while the child runs: reading only at exit deadlocks once the child writes more
   // than the pipe buffer (64 KB: a traceback, a verbose install-mic). The reply is delivered once both the output is
   // at EOF and the child has exited.
@@ -2745,10 +2763,19 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   NSString *ver = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
   if (!ax_trusted() && ![S(cfg[@"ax_prompted"]) isEqual:ver]) { [self setCfg:@"ax_prompted" to:ver]; ax_prompt(); }
   setup = [[SetupWindow alloc] initWithBar:self];
+  mainWindow = [[AppWindow alloc] initWithBar:self];
+  if (self.opensWindowAtLaunch) [self openLibrary];
   write_permissions();  // for `callrec doctor` in Terminal: the permissions are this app's, not Terminal's
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self->setup checkAtLaunch]; });
 }
 - (void)showSetup { [setup show]; }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+  [self openLibrary];
+  return YES;
+}
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return NO; }
+- (void)applicationWillTerminate:(NSNotification *)note { [mainWindow shutdown]; }
+- (void)openAppURL:(NSURL *)url { [mainWindow openURL:url]; }
 
 // A pid from state.json is alive only if it is a real positive number and kill(pid, 0) succeeds or fails with EPERM
 // (exists, not ours). ESRCH, a missing pid, 0 or a negative value (kill(0/-n) signals a process group) is not alive.
@@ -3049,12 +3076,8 @@ static BOOL pid_alive(id v) {
   if ([a runModal] == NSAlertFirstButtonReturn && f.stringValue.length) [self call:@[@"note", f.stringValue] then:nil];
 }
 
-// Everything that shows a call opens the call library in the browser (callrec open), never the .md file.
-- (void)openCallId:(NSString *)sid {
-  [self call:sid ? @[@"open", sid] : @[@"open"] then:^(NSString *o, int code) {
-    if (code) [self alert:@"Could Not Open the Call Library" text:o];
-  }];
-}
+// Every call entry point (recent calls and post-call offers too) shares the app's library window.
+- (void)openCallId:(NSString *)sid { [mainWindow openCall:sid]; }
 - (void)openLibrary { [self openCallId:nil]; }
 - (void)openCall:(NSMenuItem *)i { [self openCallId:i.representedObject]; }
 - (void)viewLast { [self hidePanel]; [self openCallId:S(D(state[@"last"])[@"id"])]; }
@@ -3090,11 +3113,7 @@ static BOOL pid_alive(id v) {
     [self tick];
   }];
 }
-- (void)prepUI {
-  [self call:@[@"prep", @"ui"] then:^(NSString *o, int code) {
-    if (code) [self alert:@"Could Not Open Prep" text:o];
-  }];
-}
+- (void)prepUI { [mainWindow showPrep]; }
 // Opens Terminal on `callrec install-mic` (it asks for your password: the plug-in goes into /Library/Audio/Plug-Ins/HAL).
 - (void)installMic {
   NSString *(^q)(NSString *) = ^(NSString *x) { return [NSString stringWithFormat:@"'%@'", [x stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]]; };
@@ -3288,6 +3307,7 @@ int main(int argc, const char *argv[]) {
       NSApplication *app = [NSApplication sharedApplication];
       app.activationPolicy = NSApplicationActivationPolicyAccessory;
       Bar *bar = [Bar new];
+      bar.opensWindowAtLaunch = !a.count;  // Finder / Launchpad opens Calls; the login item's explicit `menubar` stays quiet
       app.delegate = bar;
       [app run];
       return 0;

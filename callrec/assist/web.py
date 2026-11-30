@@ -3,7 +3,12 @@
 It serves the rebuilt library index.html and a small JSON API over callrec.assist.prep. A random token comes in the
 opened URL (?token=), is swapped for an HttpOnly SameSite=Strict cookie, and is required (with the X-Callrec header) on
 every /api request, so other local pages and other sites cannot read or write the prep store.
-Scope strings are passed to prep unchanged: "project:NAME", "company:INTEGRATION:KEY", "call:ID" or "call:next"."""
+Scope strings are passed to prep unchanged: "project:NAME", "company:INTEGRATION:KEY", "call:ID" or "call:next".
+
+`callrec prep ui --no-browser` serves in the foreground on an OS-assigned loopback port, printing only the ready
+token URL to stdout (flushed). It has no idle timeout. Add `--exit-on-stdin-close` when an owning app holds a pipe
+to stdin: closing the write end (including on an app crash) shuts down the server. Without that flag, stdin is
+ignored, including EOF; the server runs until terminated. The default CLI still detaches and opens a browser."""
 import http.server, json, os, re, secrets, subprocess, sys, tempfile, threading, time
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -47,7 +52,8 @@ class Server(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.token = token or secrets.token_urlsafe(24)
         self.idle, self.last = idle, time.time()
-        threading.Thread(target=self._watch, daemon=True).start()
+        if idle is not None:
+            threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self):
         while True:
@@ -178,6 +184,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self): self._route("GET")
     def do_POST(self): self._route("POST")
     def do_DELETE(self): self._route("DELETE")
+
+
+def serve_foreground(exit_on_stdin_close=False):
+    """Print the ready URL and serve until terminated, optionally shutting down on stdin EOF.
+
+    Keep the owner's stdin pipe open for the whole server lifetime when exit_on_stdin_close is enabled.
+    No browser, detached child, idle timer, or additional stdout output is created in this mode.
+    """
+    with Server(0, idle=None) as srv:
+        if exit_on_stdin_close:
+            def watch_stdin():
+                try:
+                    while os.read(sys.stdin.fileno(), 4096):
+                        pass
+                except (OSError, ValueError):  # a closed/unavailable stdin also means the owner is gone
+                    pass
+                srv.shutdown()
+            threading.Thread(target=watch_stdin, daemon=True).start()
+        print(srv.url, flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    return 0
 
 
 def serve_and_open(port=0, detach=False, idle=IDLE, open_browser=True):

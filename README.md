@@ -59,6 +59,12 @@ Silero VAD model into `~/.cache/call-recorder/models` (sha256-checked), builds `
 Recorder.app`, writes the `callrec` command to `~/.local/bin`, starts the menu-bar app at login and runs a 5-second
 self-test. It is safe to re-run. It never replaces the app while a call is recording.
 
+Open **Nate's Call Recorder** from Finder or Launchpad for the **Calls**, **Prep**, and **Setup** window. The menu's
+**Open Call Library**, **Recent Calls**, **View Transcript**, and **Prep Cards & Terms…** use this same app window.
+Closing it hides the Dock icon and leaves the recorder running in the menu bar; reopening the app brings it back.
+The login item starts quietly in the menu bar. External websites and Google sign-in still open in your browser.
+Terminal commands keep their browser behavior: `callrec open [call]` and `callrec prep ui`.
+
 Upgrading from the fractional-ops copy (`tools/call.py`): `install.sh` runs `callrec migrate` first. That moves
 `~/fractional-ops-calls` to `~/call-recorder` (leaving a symlink), `~/.config/fractional-ops/calls.json` to
 `~/.config/call-recorder/config.json`, and the models to the new cache folder. The bundle id stays
@@ -164,6 +170,12 @@ callrec assist on|off|status            live assist for the recording call
 callrec install-mic                     install the push-to-ask virtual mic (asks for your password)
 callrec selftest | menubar [--off] | config [--model M] | migrate
 ```
+
+For app integration, `callrec open [call] --no-browser` builds the library and prints its absolute HTML path.
+`callrec prep ui --no-browser` prints a ready localhost URL and serves in the foreground until stopped. Add
+`--exit-on-stdin-close` when the caller owns a stdin pipe: closing that pipe also stops the server. The app uses this
+mode and cleans up its Prep server on quit. To compile without installing or accessing the signing keychain, use
+`CALLREC_APP=/tmp/CallRecorderPreview.app CALLREC_SIGN_ID=- native/build.sh --force`.
 
 ## Live assist (optional)
 

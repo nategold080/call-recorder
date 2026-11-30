@@ -213,12 +213,15 @@ def open_url(url):
     subprocess.run(["open", "-b", browser() or "com.apple.Safari", url], check=False)
 
 
-def open_call(cid="latest", adir=None):
+def open_call(cid="latest", adir=None, open_browser=True):
+    """Build and open the selected call; with open_browser=False return its absolute HTML path instead."""
     adir = adir or audio_dir()
     if cid in (None, "", "latest"):
         calls = load_calls(adir)
         cid = calls[0]["id"] if calls else ""
     path = build(adir, start=cid)
+    if not open_browser:
+        return path
     url = url_for(path, cid)
     open_url(url)
     return url
