@@ -2,7 +2,9 @@
 
 Live assist shows one cue card at a time in a small floating panel during a call. Vocab terms and prepared cards
 appear automatically and need no LLM to show. Generated answers are off until you ask (↓) or turn on AUTO (↑).
-This file is the contract between the modules. Change it before you change an interface.
+Live Assist can be enabled for a personal call without a project integration. By default it starts automatically
+only for calls matched to a registered integration; turn it on manually for personal or unmatched calls. This file
+is the contract between the modules. Change it before you change an interface.
 
 ## Modules (one owner each; no other module edits these files)
 
@@ -19,7 +21,7 @@ This file is the contract between the modules. Change it before you change an in
 | `callrec/library.py`, `callrec/transcript.py` | Prep page in the library, Assist section in the transcript and library view |
 | `native/callrec.m`, `native/build.sh` | Panel, hotkeys, bare-arrow event tap, menu items, socket client, recorder flushes every 100 ms |
 | `native/vmic/*`, `native/vmic_forward.{h,m}` | "Call Recorder Mic" HAL plug-in, its installer, and the real-mic forwarder with zeroing (push-to-ask) |
-| fractional-ops `tools/call_hook.py`, `.callrecorder.json` | The `prep` integration command |
+| fractional-ops `tools/call_hook.py`, `.callrecorder.json` | Example `prep` integration command |
 
 Everything is stdlib Python (no numpy). Tests are plain scripts: `python3 tests/test_<x>.py` prints PASS lines and
 exits non-zero on failure. All imports are lazy so `callrec` without assist still starts fast.
@@ -28,7 +30,7 @@ exits non-zero on failure. All imports are lazy so `callrec` without assist stil
 
 | key | default | meaning |
 |---|---|---|
-| `assist_default` | `true` | Live assist on for every new recording matched to a project integration ("Live Assist by default"; `core.DEFAULTS`). Personal and unmatched calls start with it off: nothing goes to OpenAI or Claude unless you turn it on |
+| `assist_default` | `true` | Live assist on for every new recording matched to a project integration ("Live Assist by default"; `core.DEFAULTS`). Personal and unmatched calls start with it off: Live Assist sends nothing to OpenAI or Claude unless you turn it on |
 | `assist_decider` | `"auto"` | `"auto"` (OpenAI Decisions if `OPENAI_API_KEY`, else Jev via OpenRouter/TypeSafe, else haiku), `"openai_decisions"`, `"jev"`, `"haiku"` |
 | `assist_decision_timeout` | `2.0` | Seconds before an HTTP decision gives up (labels then use the local rule; routing is NONE) |
 | `assist_bind_wait` | `6.0` | Seconds ↓ pressed while Them is speaking waits for that utterance's final text |
@@ -236,9 +238,9 @@ sessions, the router and the socket server.
   characters), so our side chatter (for example about the panel itself) cannot become the topic.
 - Call context (session preload, `prep.call_context`, at most ~5000 chars / 1.5K tokens), in priority order: the
   calendar event title and description (`google._event` keeps `description`, HTML stripped, 1200 chars); the matched
-  integration's `context` command (fractional-ops `call_hook.py context`: our team and the company's record); the
-  prep cards and terms; otherwise "A business call; help the user answer the other party's questions about the
-  work." The haiku label session gets the same block minus cards.
+  integration's `context` command, if present (for example, fractional-ops `call_hook.py context` supplies its team
+  and the company's record); the prep cards and terms; otherwise "A call; help the user answer the other party's
+  questions about the conversation." The haiku label session gets the same block minus cards.
 - Acknowledgement: in AUTO once the decision step labels a final Them utterance `business_question_to_us`; on
   `down`/`ask` at once; on push-to-ask once the held speech is decoded. The engine sends `ack` with the question
   text, and resends the same id with a new title when the answer's `Q:` line (or a bound utterance's final) arrives.
@@ -324,7 +326,7 @@ becomes a question to the assistant.
   synthetic example
   hotkey shows "Turn on Live Assist (menu) to use this"; the push-to-ask key shows "Turn on Live Assist to use
   push-to-ask"). The "Live Assist by Default" menu item reads `assist_default` with `default:YES`, matching
-  `core.DEFAULTS` (new installs have assist on).
+  `core.DEFAULTS` (the setting is on in new installs; automatic startup still requires a matched integration).
 - **Flow.** Push-to-ask works only when `vmic_status() == 2` (a call app is reading Call Recorder Mic). On press,
   the panel calls `vmic_set_zero(true)` and sends `ptt_down`. On release, it calls `vmic_set_zero(false)` and sends
   `ptt_up`. Otherwise the press does nothing: no capture, no zeroing. It only shows a transient hud message, "Push-to-ask
@@ -332,10 +334,10 @@ becomes a question to the assistant.
   engine maps the press and release wall times to mic-track seconds, appends `{"start","end"}` to
   `<call dir>/ptt.json` (`ptt.N.json` for segment N) and calls `stt.decode_span("mic", t0, t1) -> str`. It then
   answers that text through the ↓ path, with the filler rule and trigger `"ptt"`.
-- **Transcript.** Mic lines inside ptt spans render as `**Nate** _(to assistant)_: ...`. They are left out of the
-  summary input. ptt.json, mute.json and the tracks share one clock (seconds since the recording started); the offset
-  seen in call 2026-01-01-120001 (question at 00:04:37, ptt 282.6-289.2 s) was whisper starting the segment early,
-  across the silence before it (277.2-285.0 s). `transcript.speech_start` moves a segment's start to
+- **Transcript.** Mic lines inside ptt spans render with the user's name, for example `**Nate** _(to assistant)_: ...`.
+  They are left out of the summary input. ptt.json, mute.json and the tracks share one clock (seconds since the
+  synthetic example
+  synthetic example
   `end - (0.45 s x words + 1 s)` when it runs more than 2 s longer than that, before the mute and ptt overlap tests.
 - **Mute markers.** Meet's mic button reads "Turn off microphone" while live and "Turn on microphone" while muted
   (`mute_from_label` in native/callrec.m; tests/test_mute_ax.py replays a fake AX sequence). In call

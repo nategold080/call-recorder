@@ -3,7 +3,7 @@
   callrec google connect [--credentials ~/Downloads/client_secret_XXX.json]   # one-time browser login
   callrec google status | disconnect
 
-The OAuth client is built in: callrec/google_client.json, the team's published Desktop-app client ("Example Desktop client").
+The OAuth client is built in: callrec/google_client.json, the bundled published Desktop-app client ("Example Desktop client").
 A desktop client's secret is not confidential by Google's design. Override it with --credentials <client_secret.json>
 from your own Google Cloud project; that path is then saved in the config as "google_credentials". Scopes are read-only: calendar.readonly and gmail.readonly.
 The refresh token is saved next to the config as google_token.json (mode 0600) and never leaves this Mac.

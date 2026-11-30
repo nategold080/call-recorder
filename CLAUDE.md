@@ -2,10 +2,11 @@ Read HANDOFF.md first.
 
 # call-recorder: operating manual for Claude Code
 
-A botless macOS call recorder: it records your mic and the call audio as two tracks locally, transcribes with Whisper,
-labels speakers, optionally summarises with Claude through your own Claude Code CLI, and keeps a local call library.
-Projects register as integrations (fractional-ops files calls into its hub). Setup and usage: `README.md`; Live Assist:
-`docs/LIVE_ASSIST.md`; deferred work: `docs/PARKED.md`.
+A standalone, botless personal call recorder for macOS: it records your mic and the call audio as two tracks locally,
+transcribes with Whisper, labels speakers, optionally summarises with Claude through your own Claude Code CLI, and
+keeps a local call library. Projects can optionally register as integrations; fractional-ops is one example that
+files calls into its hub. Setup and usage: `README.md`; Live Assist: `docs/LIVE_ASSIST.md`; deferred work:
+`docs/PARKED.md`.
 
 - Python package `callrec/` (CLI: `callrec ...`; `callrec doctor` shows setup state). Native menu-bar app in `native/`,
   installer `install.sh`. Tests are in `tests/` (e2e ones need the installed app and permissions).

@@ -44,7 +44,7 @@ for pair in whisper-cli:whisper-cpp ffmpeg:ffmpeg; do
 done
 echo "ok: $(command -v whisper-cli), $(command -v ffmpeg)"
 
-step "Migrate an older install (fractional-ops config, calls and models), if any"
+step "Migrate a legacy recorder install (config, calls and models), if any"
 CLI migrate
 
 # Known hashes for the default models; any other model's sha256 comes from its Hugging Face LFS pointer.
@@ -133,7 +133,11 @@ fi
 
 cat <<EOF
 
-Done. Next (optional):
+Done. Record a personal call:
+  callrec start personal
+  callrec stop
+
+Optional connections:
   callrec google connect                                             # calendar + Gmail context (see README)
-  callrec projects add ~/path/to/project                             # a repo with a .callrecorder.json
+  callrec projects add ~/path/to/project                             # file calls to a repo with a .callrecorder.json
 EOF

@@ -309,7 +309,7 @@ SUMMARY_SYSTEM = "You summarise recorded calls and meetings. Follow the requeste
 
 
 def summary_prompt(me, company=None, project=None, muted=False, gaps=False):
-    ctx = " and ".join(x for x in (f"the company or contact {company}" if company else "", f"the project {project}" if project else "") if x)
+    ctx = " and ".join(x for x in (f"the contact or organization {company}" if company else "", f"the project {project}" if project else "") if x)
     return SUMMARY_PROMPT.format(
         me=me, context=f"For context, this call is filed under {ctx}. " if ctx else "",
         muted=f" Lines marked (muted) were spoken while {me} was muted in the call app, so the others did not hear them."
@@ -461,7 +461,7 @@ def render(sid, transcript, summary, notes):
     return "\n".join(L)
 
 
-# What the project hub (a shared repo) may receive: the summary and what was actually said on the call. Never muted
+# What a project integration may receive: the summary and what was actually said on the call. Never muted
 # asides, push-to-ask lines, assist cards/terms/answers or typed notes; those stay in the local transcript.md only.
 _HUB_DROP = re.compile(r"^(?:\[\d+:\d{2}:\d{2}\] \*\*.*?\*\* _\((?:muted|to assistant)\)_: "
                        r"|> \[\d+:\d{2}:\d{2}\] Assist \u00b7|- audio: )")

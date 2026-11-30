@@ -3,72 +3,59 @@
 A botless call recorder for macOS. It records your microphone and the call audio (system output) as two separate
 tracks on your Mac, so nothing joins the call. Afterwards it transcribes them locally with Whisper, labels who said
 what (you, and everyone else on the call), optionally summarises the call with Claude Sonnet through your own
-Claude Code CLI, and adds it to a local call library you browse in your browser.
+Claude Code CLI, and adds it to a local call library.
 
 It lives in the menu bar: it offers to record when a call app starts using the mic, stops as soon as the call ends,
-and lets you resume a dropped call into the same record. Projects can register as **integrations**, so a call with
-someone they know is filed there automatically (for example, the fractional-ops team hub).
-
-## Teammate setup (Example User, Example Collaborator)
-
-About 15 minutes, once, on your own Mac. The repo is private: Nate must add your GitHub account as a collaborator first.
-
-1. **Prerequisites.** macOS 14.2+, [Homebrew](https://brew.sh), Claude Code installed and logged in (`claude` works;
-   summaries and live assist use it), and `gh auth login` done as the GitHub account Nate invited. The installer
-   brings in the Xcode command line tools prompt, Python 3.12+, `whisper-cpp` and `ffmpeg` if they are missing.
-2. **Install.** From your fractional-ops checkout run `./setup.sh` (it clones this repo to `~/git-mirrors/call-recorder`,
-   runs `install.sh`, and registers fractional-ops with `callrec projects add`). setup.sh asks for your hub name (`./setup.sh --person example-user`
-   skips the question) so your transcript label is your name, or run `callrec config --name Example User` later. Re-running it
-   pulls and installs the latest recorder. Without fractional-ops:
-   `gh repo clone nategold080/call-recorder ~/git-mirrors/call-recorder && ~/git-mirrors/call-recorder/install.sh`.
-   It downloads about 2.1 GB of models (large-v3-turbo 1.6 GB, small.en 0.5 GB, Silero VAD) once; use `--small-model`
-   on a slow Mac.
-   The first build creates a local self-signed code-signing certificate ("Call Recorder Local Signing") in your login
-   keychain; the first sign may ask for your **Mac login password** once: enter it and click **Always Allow**. Signing every
-   build with it keeps the macOS permissions across updates. If you deny it, the build still works (signed ad hoc, with a
-   warning) but macOS re-asks for permissions after each update. The installer also puts `callrec` on your PATH
-   (`~/.zshrc`): **open a new Terminal tab** after it finishes.
-   **Setup Checklist.** On first launch (and whenever something required is missing) the menu bar app opens
-   **Setup Checklist…** (also in its menu): live status and a fix button for each permission, Claude Code login,
-   Google, Call Recorder Mic, the OpenAI key, the project integration, the Whisper models and the self-test, so steps
-   3-6 can be done from there. `callrec doctor` prints the same list in Terminal (`--json` for scripts).
-3. **Accept the permission prompts** when the 5-second self-test runs: **Microphone**, **System Audio Recording**
-   (System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only) and
-   **Accessibility** (add Nate's Call Recorder by hand; it is optional but gives mute markers and participant names).
-   Re-run `callrec selftest` after granting; it says what is still missing.
-4. **Connect Google:** `callrec google connect`, approve in the browser (read-only Calendar and Gmail; the team's
-   built-in client is used. If Google says the app is unverified: Advanced > Go to Example Desktop client).
-5. **Push-to-ask mic:** `callrec install-mic` (a macOS password dialog; sound blips for a second). Then in Meet
-   choose **Call Recorder Mic** as the microphone (Zoom: Settings > Audio).
-6. **Two-minute self-test:** run `callrec selftest` (it must pass: mic, system audio, transcript). Add two prep
-   cards (`callrec prep add-card "How much does it cost?" "Starts at ..."`), start a Meet with a friend or a second
-   device, turn on **Live Assist** in the menu bar, have them ask your card question, and check the card appears.
-   Hang up and check `callrec open` shows the transcript.
+and lets you resume a dropped call into the same record. Use it on its own for personal calls, or optionally register
+projects as **integrations** to file matching calls into them automatically.
 
 ## Install
 
-Needs macOS 14.2+ (for system audio), Homebrew and the Xcode command line tools. Python 3.12+ is installed with Homebrew if missing (the macOS-bundled python3 is too old).
+Install from this repository on your own Mac. You need macOS 14.2+ (for system audio),
+[Homebrew](https://brew.sh), and the Xcode command line tools (`xcode-select --install` if they are missing).
+Python 3.12+ is installed with Homebrew if needed (the macOS-bundled python3 is too old). Claude Code, installed and
+logged in, is used for optional summaries and Live Assist. The repository is private, so cloning requires access.
 
 ```sh
 git clone https://github.com/nategold080/call-recorder ~/git-mirrors/call-recorder
-~/git-mirrors/call-recorder/install.sh            # --name Example User, --small-model for older Macs, --no-menubar, --no-selftest
+cd ~/git-mirrors/call-recorder
+./install.sh  # options: --name Alex, --small-model, --no-menubar, --no-selftest
 ```
 
-`install.sh` installs `whisper-cpp` and `ffmpeg`, downloads the Whisper model (large-v3-turbo by default) and the
-Silero VAD model into `~/.cache/call-recorder/models` (sha256-checked), builds `~/Applications/Nate's Call
-Recorder.app`, writes the `callrec` command to `~/.local/bin`, starts the menu-bar app at login and runs a 5-second
-self-test. It is safe to re-run. It never replaces the app while a call is recording.
+`install.sh` installs `whisper-cpp` and `ffmpeg`, downloads the Whisper and Silero VAD models into
+`~/.cache/call-recorder/models` (resumable and SHA-256 checked), builds `~/Applications/Nate's Call Recorder.app`,
+puts `callrec` in `~/.local/bin`, starts the menu-bar app at login and runs a 5-second self-test. The default models
+take about 2.1 GB (large-v3-turbo 1.6 GB and small.en 0.5 GB); `--small-model` uses the smaller model on a slow Mac.
+The installer is safe to re-run and never replaces the app while a call is recording. Open a new Terminal tab after
+installation so `callrec` is on your PATH.
 
 Open **Nate's Call Recorder** from Finder or Launchpad for the **Calls**, **Prep**, and **Setup** window. The menu's
-**Open Call Library**, **Recent Calls**, **View Transcript**, and **Prep Cards & Terms…** use this same app window.
+**Open Call Library**, **Recent Calls**, **View Transcript**, **Prep Cards & Terms…** and **Setup Checklist…** use this same
+app window, and `callrec open [call]` shows the call there too (`--browser` opens it in a web browser instead).
 Closing it hides the Dock icon and leaves the recorder running in the menu bar; reopening the app brings it back.
 The login item starts quietly in the menu bar. External websites and Google sign-in still open in your browser.
-Terminal commands keep their browser behavior: `callrec open [call]` and `callrec prep ui`.
 
-Upgrading from the fractional-ops copy (`tools/call.py`): `install.sh` runs `callrec migrate` first. That moves
-`~/fractional-ops-calls` to `~/call-recorder` (leaving a symlink), `~/.config/fractional-ops/calls.json` to
-`~/.config/call-recorder/config.json`, and the models to the new cache folder. The bundle id stays
-`com.fractional-ops.callrecorder`, so macOS keeps the Microphone and System Audio grants.
+The first build creates a local self-signed code-signing certificate ("Call Recorder Local Signing") in your login
+keychain. If prompted for your **Mac login password**, enter it and click **Always Allow**: using the same certificate
+keeps macOS permissions across updates. If denied, the build uses ad-hoc signing and macOS may ask again after updates.
+
+## Set up and record
+
+1. Open the app's **Setup** tab (or **Setup Checklist…** from the menu bar). It shows status and fixes for permissions, models, Claude Code, and
+   the self-test, as well as optional Google, Call Recorder Mic, OpenAI key, and project integration setup. It also
+   opens on first launch and when a required item is missing. `callrec doctor` shows the same list in Terminal
+   (`--json` for scripts).
+2. Allow **Microphone** and **System Audio Recording** when prompted by the installer self-test. Add Nate's Call
+   Recorder to **Accessibility** if you want mute markers and participant names. See [Permissions](#permissions).
+   After granting access, run `callrec selftest` again and check that the mic, system audio and transcript pass.
+3. Start recording from the menu bar prompt or menu, or use `callrec start`; stop from the menu or with
+   `callrec stop`. When processing finishes, browse the library from the app or with `callrec open` / `callrec library`.
+   Calls stay in your personal library unless you file them to an integration.
+4. Optionally [connect Google](#google-calendar-and-gmail-optional) for calendar and email context, set up
+   [Live Assist](#live-assist-optional), or add a [project integration](#integrations). For push-to-ask, run
+   `callrec install-mic` (a macOS password dialog; sound blips for a second), then choose **Call Recorder Mic** in
+   Meet or Zoom. To check Live Assist, add a prep card, start a test call with a second device, enable Live Assist,
+   ask the card question and check that the card appears; then check the transcript in the library.
 
 ## Permissions
 
@@ -86,10 +73,10 @@ System Settings > Privacy & Security:
 
 With Google connected, the calendar event happening at the start of a call gives the title, the attendees and the
 Meet link. Attendee emails are used to match the call to an integration, and recent email threads with the attendees
-(subjects and snippets only, capped) are given to the summary as background. Without Google, everything still works:
-you just pick who the call was with afterwards.
+(subjects and snippets only, capped) are given to the summary as background. Without Google you can still record
+and browse calls, and choose a registered integration manually when filing them.
 
-Run `callrec google connect` and approve in the browser. No Google Cloud setup is needed. callrec ships the team's
+Run `callrec google connect` and approve in the browser. No Google Cloud setup is needed. callrec ships a
 published Desktop-app OAuth client (`callrec/google_client.json`, project "Example Desktop client"; a desktop client's
 secret is not confidential by Google's design). To use your own client instead, run
 `callrec google connect --credentials ~/path/to/client_secret.json`. The Calendar API and the Gmail API must be
@@ -107,7 +94,7 @@ Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is sto
 - **Who it was with**: at the start it looks up the calendar event, then asks each integration whether it knows the
   attendees (or the participant names seen in the call window). One clear match files the call there with no
   questions. Otherwise, after the call a card asks who it was with, offering the matched candidates first. A call
-  that matches nothing stays **personal**: kept on this Mac only.
+  that matches nothing stays **personal** in the local library, without being filed to an integration.
 - **Stop**: recording stops as soon as the call app releases the mic (about 1 s debounce, so a device switch doesn't
   end it). You get "Call ended. Recording stopped." and, if needed, the who-was-it-with card. Then it transcribes,
   summarises and files in the background; the menu bar shows progress and a View Transcript card when done.
@@ -119,16 +106,46 @@ Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is sto
 
 ## Integrations
 
-A project opts in by putting a `.callrecorder.json` at its root; you register it with `callrec projects add <path>`
-(`projects list`, `projects remove <path>`).
+A project opts in by putting a `.callrecorder.json` at its root; register it with `callrec projects add <path>`
+(`projects list`, `projects remove <path>`). Integrations are optional: without one, calls remain in your personal
+library.
+
+### Example integration: my-project
+
+For a minimal project that files calls from `example.com` into its own `calls/` directory, create
+`my-project/.callrecorder.json` (replace the example domain with one you want to match):
 
 ```json
-{"name": "fractional-ops",
- "match": {"domains": [], "title_keywords": [], "lookup": ["python3", "tools/call_hook.py", "lookup"]},
- "file": ["python3", "tools/call_hook.py", "file"],
- "context": ["python3", "tools/call_hook.py", "context"],
- "suggest": ["python3", "tools/call_hook.py", "suggest"]}
+{
+  "name": "my-project",
+  "match": {"domains": ["example.com"]},
+  "file": ["python3", ".callrecorder/hook.py", "file"]
+}
 ```
+
+Create `my-project/.callrecorder/hook.py`:
+
+```python
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+payload = json.load(sys.stdin)
+call_id = re.sub(r"[^A-Za-z0-9_-]+", "-", str(payload.get("id") or "call")).strip("-") or "call"
+destination = Path("calls") / f"{call_id}.md"
+destination.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(sys.argv[2], destination)  # shareable transcript copy, supplied by callrec
+print(json.dumps({"ref": str(destination)}))
+```
+
+Run `callrec projects add ~/path/to/my-project`. With Google connected, a single matching non-free-mail attendee
+domain can file automatically; or file manually with `callrec file latest my-project:example.com`. The stable call
+ID makes a resumed call update the same file. The hook copies the shareable transcript, so consider who can access
+or sync your project's `calls/` directory.
+
+### Integration reference
 
 Matching uses any of: attendee email `domains`, `title_keywords` in the calendar event title, or a `lookup` command.
 A call is filed without asking only on an exact attendee email or a non-free-mail attendee domain (gmail.com and the
@@ -141,14 +158,23 @@ Every command runs in the project folder with JSON on stdin:
 | `lookup` | `{"emails", "names", "title", "query"}` | JSON list `[{"key", "label", "project"?}]`, best first; `[]` = no match. For `query` (text you typed) it resolves domains, emails or names; for emails/names it returns only what it already knows. |
 | `suggest` | `{}` | JSON list `[{"key", "label"}]`, recent first, for the picker |
 | `context` | `{"key", "label", "emails", "names", "title"}` | plain text added to the summary prompt (capped at 2000 chars) |
-| `file` | payload (a fixed whitelist): `id, key, label, project, started, date, duration, participants, attendees` (`[{"name","email"}]`)`, recorded_by, me, source, ref, transcript`; argv gets `<hub.md> <hub_meta.json>` (the shareable copy and the same whitelisted fields, never the full `meta.json`) | `{"ref", "label"?, "project"?}`; non-zero exit = not filed |
+| `file` | payload (a fixed whitelist): `id`, `key`, `label`, `project`, `started`, `date`, `duration`, `participants`, `attendees` (`[{"name", "email"}]`), `recorded_by`, `me`, `source`, `ref`, `transcript` (the shareable copy's path); argv gets `<hub.md> <hub_meta.json>` (the shareable copy and the same whitelisted metadata, never the full `meta.json`) | `{"ref", "label"?, "project"?}`; non-zero exit = not filed |
 
 `ref` is set when a resumed call is re-filed: the hook should update that record instead of creating a new one.
-Example: fractional-ops (`tools/call_hook.py`) writes `hub/calls/<you>/<date>-<company>.md`, emits a `call_held`
-event and pushes to the team hub.
-
-A target in the CLI is `personal`, `<integration>:<key>` (e.g. `fractional-ops:acme.com`), or free text that the
+A target in the CLI is `personal`, `<integration>:<key>` (e.g. `my-project:example.com`), or free text that the
 integrations' `lookup` resolves.
+
+### Example integration: fractional-ops
+
+From a fractional-ops checkout, `./setup.sh` installs this recorder and registers the project;
+`./setup.sh --person example-user` supplies the hub name without prompting. Its `tools/call_hook.py` writes
+`hub/calls/<you>/<date>-<company>.md`, emits a `call_held` event and pushes to the team hub. Re-running setup pulls
+and installs the latest recorder.
+
+When upgrading from its older `tools/call.py` recorder, `install.sh` runs `callrec migrate`: it moves
+`~/fractional-ops-calls` to `~/call-recorder` (leaving a symlink), `~/.config/fractional-ops/calls.json` to
+`~/.config/call-recorder/config.json`, and the models to the new cache folder. The bundle ID remains
+`com.fractional-ops.callrecorder` so macOS keeps the Microphone and System Audio grants.
 
 ## CLI
 
@@ -181,7 +207,8 @@ mode and cleans up its Prep server on quit. To compile without installing or acc
 
 A small floating panel shows one cue card at a time during a call. It never steals focus from the call app, it is
 excluded from screen sharing, and you can drag it anywhere (it remembers where). Turn it on per call from the menu
-(**Live Assist** while recording) or for every call in Settings > **Live Assist by Default** (it is off by default).
+(**Live Assist** while recording). Settings > **Live Assist by Default** is on initially and starts it automatically
+for calls matched to a project integration; turn it on manually for personal or unmatched calls.
 
 - **Before the call:** add cue cards (a trigger question plus your answer) and vocab terms (a term plus an optional
   definition; missing definitions are generated before the call).
@@ -191,7 +218,7 @@ excluded from screen sharing, and you can drag it anywhere (it remembers where).
   - Use the library's Prep page (menu > **Prep Cards & Terms…**, or `callrec prep ui`), or the CLI:
     `callrec prep add-card "How much does it cost?" "Starts at ..."`, `callrec prep add-term EBITDA`,
     `callrec prep import cards.md|cards.csv`, `callrec prep list`.
-  - Scope: per project (the default), `--company fractional-ops:acme.com`, or `--call next`.
+  - Scope: per project (the default), `--company my-project:example.com`, or `--call next`.
   - Integrations can supply cards through a `prep` command in `.callrecorder.json`.
   - Every term is added to Whisper's prompt for the call. The prompt holds about 224 tokens: the call's own terms
     come first, and any overflow is noted in the call's assist log.
@@ -232,7 +259,7 @@ excluded from screen sharing, and you can drag it anywhere (it remembers where).
 
 ## Customize it
 
-Everything here is meant to be tweaked. You have write access to this repo; change the code too and push, or tell your Claude agent what you want changed.
+Everything here is meant to be tweaked. You can adjust the settings below or change the code in your checkout.
 
 There is no `callrec config set` command (`callrec config` only writes the initial file). Edit
 `~/.config/call-recorder/config.json` (or the path in `$CALLREC_CONFIG`) and save. Keys are plain JSON values; a
@@ -255,7 +282,7 @@ Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_
 | `summary` | `true` | Write a summary after transcription |
 | `mic_echo_cancel` | `true` | Cancel the speakers' echo of the other side from your recorded mic track (menu: Cancel Speaker Echo in My Track; see [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md#echo-cancellation)) |
 | `summary_model` | `sonnet` | Claude model for the summary |
-| `assist_default` | `true` | Turn Live Assist on for each recording |
+| `assist_default` | `true` | Turn Live Assist on automatically for calls matched to a project integration |
 | `assist_format` | `sentences` | Answer format: `sentences` or `bullets` (menu: Bullet-Point Answers) |
 | `ptt_sounds` | `true` | Soft Tink on push-to-ask press and Pop on release (local output only, never in the call) |
 | `ptt_show_level` | `true` | Live mic level meter on the red "Listening to you" card while you hold the key |
@@ -295,18 +322,20 @@ edit `native/callrec.m` itself (`native/build.sh`).
 ## Privacy
 
 - Audio never leaves your Mac. Transcription is local (whisper.cpp).
-- Transcripts stay local unless a call is filed to an integration. The hook then gets `hub.md`: the summary and what
-  was said on the call. Lines you said while muted, push-to-ask lines to the assistant, every assist item (cards,
-  terms, answers) and your typed notes stay in the local `transcript.md` only, and the summary is written without
-  muted and push-to-ask lines. The hook gets only the whitelisted metadata above, never the audio.
+- Transcript files stay in the local library unless a call is filed to an integration. For summaries, the spoken
+  transcript and typed notes are passed to Claude Code; Live Assist can send speech-derived text to its configured
+  answer and decision services. An integration's hook gets `hub.md`: the summary and what was said on the call.
+  Muted and push-to-ask lines, assist items (cards, terms, answers) and the typed-notes section are excluded from
+  that copy; the summary input excludes muted and push-to-ask lines but includes typed notes and background. The hook
+  gets only the whitelisted metadata above, never the audio.
 - Recordings are private to your macOS account: call folders are 0700 and files 0600, both from the Python side
   (umask 077) and the native recorder. `callrec migrate` tightens folders made before this fix.
 - The summary is made by your own Claude Code CLI (a lean run: no tools, no MCP, no settings). Turn it off in
   Settings > Summarize Calls with Claude.
 - Google access is read-only; only the current event and the subjects/snippets of a few recent threads with the
   attendees are read, and only to identify the call and give the summary context.
-- Participant names and the mute state are read locally from the call window through Accessibility; nothing is sent
-  anywhere and failures are silent.
+- Participant names and the mute state are read locally from the call window through Accessibility; names can be
+  used to identify or file a call. Accessibility failures are silent.
 
 ## Troubleshooting
 
