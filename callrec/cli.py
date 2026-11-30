@@ -1,7 +1,7 @@
 """callrec: a personal call recorder with optional summaries and project integrations.
 Botless: audio is captured on this Mac and nothing joins the call.
 
-  callrec start [target] [--app A]        record your mic + system audio; keeps going if the terminal closes
+  callrec start [target] [--app A] [--event ID]  record your mic + system audio, optionally for a chosen meeting
   callrec note "text"                     timestamped note into the running call
   callrec stop [target]                   stop, transcribe, optionally summarise and file to a matched project
   callrec resume [call]                   continue a call that dropped (new audio segment, same call record)
@@ -11,8 +11,9 @@ Botless: audio is captured on this Mac and nothing joins the call.
   callrec open [call] | library           the call library (in the app window; --browser for a web browser)
   callrec open [call] --no-browser        rebuild the library and print its absolute HTML path
   callrec prep ui [--no-browser [--exit-on-stdin-close]]  Prep UI; browser-free mode serves in the foreground
-  callrec projects add|remove|list [path] project integrations (a repo with a .callrecorder.json)
-  callrec google connect [--credentials F] | status | disconnect     calendar + Gmail (read-only), optional
+  callrec projects init|add|remove|list [path] project notes or command-hook integrations
+  callrec meetings [--days N] [--json]    recent and upcoming Calendar meetings, with recorded status
+  callrec google connect [--credentials F] | status | disconnect     Calendar (read-only), optional
   callrec event                           the calendar event and project match the recorder would use right now
   callrec selftest                        5-second check: plays a phrase through the speakers and records it
   callrec menubar [--off]                 Nate's Call Recorder in the menu bar, starts at login
@@ -21,7 +22,7 @@ Botless: audio is captured on this Mac and nothing joins the call.
   callrec doctor [--json]                 setup checklist: permissions, models, Claude, Google, mic, keys, self-test
   callrec models fetch                    download any missing Whisper model (resumable, verified)
 
-<target> is "personal", "<project>:<key>" (e.g. my-project:example.com) or a domain, email or company name that a
+<target> is "personal", a notes project name, "<project>:<key>" (e.g. my-project:example.com) or a domain, email or company name that a
 registered project knows. <call> is an id from `list`, or "latest". A call that matches no project stays personal:
 kept on this Mac only. Data: ~/call-recorder/ (browse it in the call library); config: ~/.config/call-recorder/."""
 import difflib, fcntl, json, math, os, re, shutil, signal, subprocess, sys, time
@@ -105,7 +106,7 @@ def rec_info(sid):
 
 
 def set_target(sid, integration, key, label, project=None):
-    m = meta(sid, integration=integration, key=key, label=label, **({"project": project} if project else {}))
+    m = meta(sid, integration=integration, key=key, label=label, project=project)
     r = state().get("recording") or {}
     if r.get("id") == sid:
         state(recording=dict(r, company=label or ""))
@@ -115,7 +116,7 @@ def set_target(sid, integration, key, label, project=None):
 def candidates(ev, names=(), extra_emails=()):
     """-> (candidates, auto pick or None). Only an exact attendee EMAIL or a (non-free-mail) attendee email DOMAIN may
     file a call without asking: the project lookup sees just the invited addresses for that. Names (attendee display
-    names, names seen in the call window) and addresses guessed from them in Gmail are only suggestions for the
+    names and names seen in the call window) are only suggestions for the
     company picker (via "name"), so someone with the same name never auto-files to an unrelated project contact."""
     mine = core.cfg().get("my_emails") or []
     strict_ev = dict(ev, attendees=[{"email": a.get("email"), "self": a.get("self")} for a in ev.get("attendees") or []
@@ -124,7 +125,7 @@ def candidates(ev, names=(), extra_emails=()):
     seen = {(c["integration"], c["key"]) for c in strong}
     weak = [dict(c, via="name") for c in integrations.match(ev, names=names, extra_emails=extra_emails, my_emails=mine)
             if c.get("key") and (c["integration"], c["key"]) not in seen] if (names or extra_emails or ev) else []
-    return strong + weak, integrations.decide([c for c in strong if c.get("via") in ("domain", "lookup")])
+    return strong + weak, integrations.decide([c for c in strong if c.get("via") in ("domain", "email", "lookup")])
 
 
 def identify(sid, now=None, names=()):
@@ -134,20 +135,17 @@ def identify(sid, now=None, names=()):
     m = meta(sid)
     ev = m.get("event")
     if not ev and google.connected():
-        ev = google.current_event(now or m.get("started") or time.time(), app=m.get("app"))
+        ev = google.current_event(now if now is not None else m.get("started") or time.time(), app=m.get("app"))
         if ev:
             m = meta(sid, event=ev)
-    extra = []
-    if names and not ev and google.connected():          # impromptu call: names from the call window -> email addresses
-        extra = list((google.emails_for_names(list(names)) or {}).values())
-    cands, pick = candidates(ev, names=names, extra_emails=extra)
+    cands, pick = candidates(ev, names=names)
     m = meta(sid, candidates=cands)
     if pick and not m.get("key"):
         m = set_target(sid, pick["integration"], pick["key"], pick["label"], pick.get("project"))
     return m
 
 
-def start(target=None, app=None, quiet=False, watch_end=True, now=None):
+def start(target=None, app=None, quiet=False, watch_end=True, now=None, event_id=None):
     if core.recording():
         sys.exit(f"already recording ({core.recording()['id']}); stop it first: callrec stop")
     integ = key = label = None
@@ -156,12 +154,19 @@ def start(target=None, app=None, quiet=False, watch_end=True, now=None):
             integ, key, label = integrations.resolve(target)
         except ValueError as e:
             sys.exit(f"callrec: {e}")
+    chosen_event = None
+    if event_id:
+        chosen_event = google.event(event_id)
+        if not chosen_event:
+            sys.exit("callrec: that Calendar meeting is unavailable; refresh Meetings and try again")
     sid = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     d = sdir(sid)
     os.makedirs(d)
     t0 = time.time()
     m = meta(sid, started=t0, key=key, label=label, integration=integ, app=app, source="recorded", status="recording",
              segments=[{"n": 1, "started": t0}])
+    if chosen_event:
+        m = meta(sid, event=chosen_event)
     pid, mode = launch(d)
     info = rec_info(sid)
     state(recording={"id": sid, "pid": pid, "started": m["started"], "company": label or "", "sys": info.get("sys", mode), "segment": 1})
@@ -169,12 +174,11 @@ def start(target=None, app=None, quiet=False, watch_end=True, now=None):
     assist_hook(sid)
     if watch_end and mode == "app" and core.cfg().get("auto_stop"):
         bg(["watch", sid], os.path.join(d, "watch.log"))
-    if not target:
-        try:
-            m = identify(sid, now)
-        except Exception as e:                    # never let identification break a recording
-            print(f"callrec: identify skipped ({e})", file=sys.stderr)
-            m = meta(sid)
+    try:
+        m = identify(sid, now)  # An explicit filing target still gets the Calendar title and attendees.
+    except Exception as e:                    # never let identification break a recording
+        print(f"callrec: identify skipped ({e})", file=sys.stderr)
+        m = meta(sid)
     if not quiet:
         sysmsg = "mic + system audio" if info.get("sys") == "ok" else f"mic only ({info.get('sys') or mode})"
         ev = (m.get("event") or {}).get("title")
@@ -338,7 +342,7 @@ def rec_gaps(sid, n):
 
 
 def background(sid, m):
-    """Calendar, recent email and project context for the summary (all optional)."""
+    """Calendar and project context for the summary (all optional)."""
     parts = []
     ev = m.get("event") or {}
     if ev.get("title"):
@@ -347,8 +351,6 @@ def background(sid, m):
     if m.get("names"):
         parts.append("Names seen in the call window: " + ", ".join(m["names"]))
     emails = [a["email"] for a in ev.get("attendees") or [] if a.get("email") and not a.get("self")]
-    if emails and google.connected():
-        parts.append(google.recent_threads(emails) or "")
     i = integrations.by_name(m.get("integration")) if m.get("integration") else None
     if i and m.get("key") and m.get("key") != "personal":
         ctx = i.context({"key": m["key"], "label": m.get("label"), "emails": emails, "names": m.get("names") or [],
@@ -553,10 +555,23 @@ def open_library(ref=None, open_browser=True, force_browser=False):
 
 # ---------------------------------------------------------------- filing
 def file_call(sid):
-    """Hand the finished call to its project's file hook (new record, or an update after a resume)."""
+    """Write project notes or call its file hook (new record, or an update after a resume)."""
     m = meta(sid)
     i = integrations.by_name(m.get("integration")) or (_ for _ in ()).throw(RuntimeError(f"project {m.get('integration')!r} is not registered"))
     hub_md, hub_meta, payload = write_hub_copy(sid, m)
+    if i.builtin:
+        ev = m.get("event") or {}
+        summary_path = os.path.join(sdir(sid), "summary.md")
+        summary = ""
+        if os.path.isfile(summary_path):
+            with open(summary_path, encoding="utf-8") as f:
+                summary = tr.strip_actions(f.read())
+        payload.update(meeting_title=ev.get("title") or m.get("label") or "Call",
+                       event_id=ev.get("id"), summary=summary)
+        # Notes projects include the complete invitation list; legacy hook payloads stay unchanged.
+        invited = [{"name": a.get("name"), "email": a.get("email")} for a in ev.get("attendees") or []
+                   if a.get("name") or a.get("email")]
+        payload["attendees"] = invited + [a for a in payload["attendees"] if a not in invited]
     res = i.file(hub_md, hub_meta, payload)
     upd = {"filed": res["ref"], "refile": False, "file_error": None}
     if res.get("label"):
@@ -612,29 +627,116 @@ def file_cmd(ref, target):
         integ, key, label = integrations.resolve(target)
     except ValueError as e:
         sys.exit(f"callrec: {e}")
-    m = meta(sid)
-    if m.get("filed") and (integ, key) != (m.get("integration"), m.get("key")):
-        sys.exit(f"already filed to {m.get('integration')} as {m['filed']}; move it there by hand if needed")
     with open(os.path.join(sdir(sid), ".lock"), "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        m = meta(sid, integration=integ, key=key, label=label)
+        before = meta(sid)
+        changed = (integ, key) != (before.get("integration"), before.get("key"))
+        updates = {"integration": integ, "key": key, "label": label}
+        if changed:
+            updates.update(filed=None, project=None, refile=False, file_error=None)
+        m = meta(sid, **updates)
         if key == "personal":
-            print(f"{sid}: personal, kept on this Mac only")
-        elif m.get("status") == "done" and not m.get("filed"):
+            print(f"{sid}: personal, future updates stay in the local library")
+        elif m.get("status") == "done":
             try:
                 print(f"filed to {integ}: {file_call(sid)}")
-            except RuntimeError as e:
+            except (RuntimeError, OSError, ValueError) as e:
+                meta(sid, **{k: before.get(k) for k in (*updates, "filed", "refile", "file_error", "project")})
                 sys.exit(f"callrec: {integ} could not file it: {e}")
         elif m.get("filed"):
             print(f"already filed: {integ}: {m['filed']}")
         else:
             print(f"{sid} will be filed to {label} ({integ}) when transcription finishes")
+        if changed and before.get("filed"):
+            print(f"Previous copy remains in {before.get('integration')}: {before['filed']}")
     refresh_library()
 
 
 def suggest(sid=None):
     cands = meta(sid).get("candidates") or [] if sid and os.path.isdir(sdir(sid)) else []
     return integrations.suggestions(cands)
+
+
+def meetings(days=7, now=None):
+    """Calendar events with locally recorded call IDs, for the CLI and native Meetings tab."""
+    if not 1 <= days <= 365:
+        raise ValueError("--days must be between 1 and 365")
+    connected = google.connected()
+    events = google.meetings(days=days, now=now) if connected else []
+    recorded = {}
+    for sid in core.sessions():
+        m = meta(sid)
+        event_id = (m.get("event") or {}).get("id")
+        if event_id and m.get("source") == "recorded":
+            recorded.setdefault(event_id, []).append(sid)
+    return {"connected": connected,
+            "meetings": [dict(ev, recorded=bool(recorded.get(ev.get("id"))),
+                              call_ids=recorded.get(ev.get("id"), [])) for ev in events]}
+
+
+def meetings_cmd(args, json_output=False):
+    import argparse
+    parser = argparse.ArgumentParser(prog="callrec meetings")
+    parser.add_argument("--days", type=int, default=7, help="days before and after now (1–365; default 7)")
+    options = parser.parse_args(args)
+    try:
+        result = meetings(days=options.days)
+    except ValueError as e:
+        parser.error(str(e))
+    if json_output:
+        print(json.dumps(result))
+        return
+    if not result["connected"]:
+        print("Connect Google Calendar to see meetings: callrec google connect --credentials <client.json>")
+    elif not result["meetings"]:
+        print("No Calendar meetings found in this window.")
+    for ev in result["meetings"]:
+        start = datetime.fromtimestamp(ev["start"]).astimezone().strftime("%a %b %d %I:%M %p %Z")
+        end = datetime.fromtimestamp(ev["end"]).astimezone().strftime("%b %d %I:%M %p %Z")
+        print(f"{start} – {end}  {ev['title'] or '(Untitled meeting)'}  "
+              f"[{'recorded: ' + ', '.join(ev['call_ids']) if ev['recorded'] else 'not recorded'}]")
+        attendees = "; ".join(tr.who_line(a) for a in ev.get("attendees") or [])
+        if attendees:
+            print(f"  Attendees: {attendees}")
+        if ev.get("meet"):
+            print(f"  Join: {ev['meet']}")
+        print(f"  Event: {ev['id']}")
+
+
+def projects_init(args):
+    import argparse
+    parser = argparse.ArgumentParser(prog="callrec projects init")
+    parser.add_argument("path", nargs="?", default=".")
+    parser.add_argument("--name")
+    parser.add_argument("--notes-dir")
+    parser.add_argument("--domain", action="append", default=[])
+    parser.add_argument("--title-keyword", action="append", default=[])
+    parser.add_argument("--email", action="append", default=[])
+    parser.add_argument("--no-input", action="store_true", help="use defaults for omitted options")
+    options = parser.parse_args(args)
+    default_name = os.path.basename(os.path.abspath(os.path.expanduser(options.path)))
+    interactive = sys.stdin.isatty() and not options.no_input
+    name, notes_dir = options.name, options.notes_dir
+    if interactive:
+        if name is None:
+            name = input(f"Project name [{default_name}]: ").strip() or default_name
+        if notes_dir is None:
+            notes_dir = input("Notes directory [calls]: ").strip() or "calls"
+        for flag, title in (("domain", "Attendee domains"), ("title_keyword", "Meeting title keywords"), ("email", "Attendee emails")):
+            if not getattr(options, flag):
+                value = input(f"{title} (comma-separated; Enter to skip): ").strip()
+                setattr(options, flag, [x.strip() for x in value.split(",") if x.strip()])
+    try:
+        project = integrations.init_project(options.path, name=name or default_name, notes_dir=notes_dir or "calls",
+                                            domains=options.domain, title_keywords=options.title_keyword, emails=options.email)
+    except (ValueError, OSError, RuntimeError) as e:
+        parser.error(str(e))
+    notes_dir = project.m["notes_dir"]
+    print(f"Registered {project.name} ({project.path}). Call notes: {notes_dir}/")
+    print("\nPaste into your project's CLAUDE.md or AGENTS.md:\n")
+    print(f"Call notes live in {notes_dir}/; read {notes_dir}/INDEX.md for recent calls before follow-ups. "
+          "Use each call's summary and transcript as context. The recorder never drafts or sends email; "
+          "follow-ups are this project's agents' job.")
 
 
 # ---------------------------------------------------------------- commands
@@ -1127,7 +1229,11 @@ def main(argv=None):
     a = [x for x in a if x not in flags]
     target, app = opt(a, "--company") or opt(a, "--target"), opt(a, "--app")
     if cmd == "start":
-        start(target or (a[0] if a else None), app=app, quiet="--quiet" in flags)
+        event_requested = "--event" in a
+        event_id = opt(a, "--event")
+        if event_requested and (not event_id or event_id.startswith("--")):
+            sys.exit("usage: callrec start [target] [--event EVENT_ID]")
+        start(target or (a[0] if a else None), app=app, quiet="--quiet" in flags, event_id=event_id)
     elif cmd == "stop":
         stop(target or (a[0] if a else None), detach="--detach" in flags)
     elif cmd == "resume":
@@ -1151,6 +1257,8 @@ def main(argv=None):
         status("--json" in flags)
     elif cmd == "list":
         list_calls()
+    elif cmd == "meetings":
+        meetings_cmd(a, json_output="--json" in flags)
     elif cmd == "suggest":
         s = suggest(opt(a, "--call"))
         print(json.dumps(s) if "--json" in flags else "\n".join(f"{x['label']}  [{x['key']}]" for x in s))
@@ -1173,14 +1281,22 @@ def main(argv=None):
         migrate()
     elif cmd == "projects":
         sub = a.pop(0) if a else "list"
-        if sub == "add":
+        if sub == "init":
+            projects_init(a)
+        elif sub == "add":
             i = integrations.add_project(a[0] if a else ".")
             print(f"registered {i.name} ({i.path})")
         elif sub == "remove":
             print(f"removed {integrations.remove_project(a[0] if a else sys.exit('usage: callrec projects remove <name|path>'))}")
-        else:
+        elif sub == "list":
             ps = integrations.projects()
-            print("\n".join(f"{i.name}  {i.path}" for i in ps) or "no projects registered (callrec projects add <path>)")
+            if "--json" in flags:
+                print(json.dumps([{"name": i.name, "path": i.path, "notes_dir": i.m.get("notes_dir"),
+                                   "target": i.name if i.builtin else None} for i in ps]))
+            else:
+                print("\n".join(f"{i.name}  {i.path}" for i in ps) or "no projects registered (callrec projects init <path>)")
+        else:
+            sys.exit("usage: callrec projects init|add|remove|list [path]")
     elif cmd == "google":
         sub = a.pop(0) if a else "status"
         if sub == "connect":

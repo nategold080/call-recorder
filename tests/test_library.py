@@ -50,6 +50,15 @@ def test_company_from_meta(tmp_path):
     assert got == {"c1": "Acme", "c2": "Unfiled"}  # filed after processing -> meta wins; no company is not "Personal"
 
 
+def test_meeting_title_for_personal_and_project_calls(tmp_path):
+    for i, key in enumerate(("personal", None, "acme.com")):
+        cid = f"c{i}"
+        mk(tmp_path, cid, "Personal", i, personal=True)
+        (tmp_path / cid / "meta.json").write_text(json.dumps(
+            {"id": cid, "started": i, "key": key, "label": "Acme", "event": {"id": "ev1", "title": "Roadmap review"}}))
+    assert {c["company"] for c in cl.load_calls(str(tmp_path))} == {"Roadmap review"}
+
+
 def test_open_uses_browser_and_fragment(tmp_path):
     mk(tmp_path, "2026-10-23-004207", "Acme", 5)
     runs = []

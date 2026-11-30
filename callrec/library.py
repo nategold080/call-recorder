@@ -108,7 +108,10 @@ def parse_call(d):
     # meta.json is current (a call can be filed after its transcript was written); the transcript header is the fallback.
     company = head.get("company", "")
     key = meta.get("key")
-    if key == "personal" or (not key and company.lower().startswith("personal")):
+    meeting_title = (meta.get("event") or {}).get("title")
+    if meeting_title:
+        company = meeting_title
+    elif key == "personal" or (not key and company.lower().startswith("personal")):
         company = "Personal"
     elif meta.get("label") or key:
         company = meta.get("label") or key

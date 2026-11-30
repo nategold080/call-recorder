@@ -238,11 +238,9 @@ check("suggest with no call: the project's recent list", [s["key"] for s in cli.
 
 
 # ---- 4. calendar-based identification (Google mocked)
-def fake_google(event, emails_for=None):
+def fake_google(event):
     google.connected = lambda: True
     google.current_event = lambda now=None, app=None: event
-    google.emails_for_names = lambda names, **k: emails_for or {}
-    google.recent_threads = lambda emails, **k: "Recent email threads with the attendees:\n- Audit quote: numbers attached" if emails else ""
 
 
 def new_call(sid, app="Chrome", started=1792700000.0, **m):
@@ -263,10 +261,10 @@ new_call("2026-10-22-110000")
 m = cli.identify("2026-10-22-110000")
 check("ambiguous: no target, candidates kept for the question (offered first)", not m.get("key") and len(m["candidates"]) == 2
       and [s["key"] for s in cli.suggest("2026-10-22-110000")][:2] == ["demo:acme.com", "demo:beta.io"])
-fake_google(None, emails_for={"Raj Patel": "raj@beta.io"})
+fake_google(None)
 new_call("2026-10-22-120000")
 m = cli.identify("2026-10-22-120000", names=["Raj Patel"])
-check("impromptu call: a name-only match (Gmail guess / known contact name) is a suggestion, never auto-filed",
+check("impromptu call: a known contact name is a suggestion, never auto-filed",
       not m.get("key") and not m.get("event") and [(c["key"], c["via"]) for c in m["candidates"]] == [("beta.io", "name")]
       and cli.suggest("2026-10-22-120000")[0]["key"] == "demo:beta.io")
 fake_google({"id": "e9", "title": "Chat", "attendees": [{"email": "raj.patel@gmail.com", "name": "Raj Patel"}]})
@@ -618,7 +616,8 @@ check("summary context: calendar event and the project's context command", "Cale
       and "Acme Storage: stage CALL_BOOKED" in stdin and "Background" in stdin)
 fake_google(ev("jo@acme.com"))
 bg = cli.background("x", {"event": ev("jo@acme.com", title="T"), "integration": "demo", "key": "acme.com", "label": "Acme Storage"})
-check("summary context: Gmail threads with the attendees when Google is connected", "Audit quote: numbers attached" in bg)
+check("summary context: Calendar and project records without email access", "Calendar event: T" in bg
+      and "Acme Storage: stage CALL_BOOKED" in bg and "email threads" not in bg)
 google.connected = lambda: False
 check("summary context: nothing known -> no background block", cli.background("x", {}) == "")
 open(os.path.join(TMP, "claude-fail"), "w").close()
