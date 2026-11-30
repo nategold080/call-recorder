@@ -188,7 +188,9 @@ def words(t):
 
 
 def sentences(t):
-    return len([p for p in re.split(r"[.!?]+(?:\s+|$)", t) if p.strip()])
+    toks = t.split()
+    return sum(sentence_end(w, toks[i + 1] if i + 1 < len(toks) else "") for i, w in enumerate(toks)) \
+        + int(bool(toks) and not sentence_end(toks[-1]))
 
 
 def speech_start(s, e, text, per_word=0.45, slack=1.0, margin=2.0):
@@ -269,8 +271,22 @@ def load_ptt(path):
         return []
 
 
-_END = re.compile(r"[.?!][\"')\]]*$")
+_CLOSERS = "\"')]}\u201d\u2019"
 _CAP = re.compile(r"(?!I\b|I')[A-Z]")
+_TITLES = {"mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr."}
+_ABBREVIATIONS = {"e.g.", "i.e.", "etc.", "vs.", "a.m.", "p.m."}
+
+
+def continues_abbreviation(word, following):
+    word = word.rstrip(_CLOSERS)
+    return bool(following) and (word.lower() in _TITLES or bool(re.fullmatch(r"[A-Z]\.", word))
+        or (word.lower() in _ABBREVIATIONS or bool(re.fullmatch(r"(?:[A-Za-z]\.){2,}", word)))
+        and following[0].islower())
+
+
+def sentence_end(word, following=""):
+    word = word.rstrip(_CLOSERS)
+    return word.endswith((".", "?", "!")) and not word.endswith("...") and not continues_abbreviation(word, following)
 
 def resegment(segs, pause=2.0, max_words=45):
     """synthetic example
@@ -280,6 +296,8 @@ def resegment(segs, pause=2.0, max_words=45):
     capital letter (a new sentence after one whisper left unpunctuated), and one longer than `max_words` words is
     split at the comma nearest its middle (or, with no comma, at its middle). Words keep their whisper word times when
     the segment has them, else they are spread evenly over the segment. -> [(s, e, text, word_times)]"""
+    if max_words < 1:
+        raise ValueError("max_words must be positive")
     words_ = []   # (start, end, word, starts a new whisper segment)
     for seg in segs:
         s, e, text = seg[0], seg[1], seg[2]
@@ -299,13 +317,14 @@ def resegment(segs, pause=2.0, max_words=45):
             for part in _split_long(cur, max_words):
                 out.append((part[0][0], part[-1][1], " ".join(x[2] for x in part), [x[:3] for x in part]))
             cur.clear()
-    for w in words_:
+    for i, w in enumerate(words_):
         # a new whisper segment that starts with a capital (not "I", "I'm", ...) starts a new sentence, even when the
         # one before had no closing punctuation
-        if cur and (w[0] - cur[-1][1] >= pause or w[3] and _CAP.match(w[2])):
+        if cur and (w[0] - cur[-1][1] >= pause or w[3] and _CAP.match(w[2].lstrip("\"'([\u201c\u2018"))
+                    and not continues_abbreviation(cur[-1][2], w[2])):
             flush()
         cur.append(w)
-        if _END.search(w[2]) and not w[2].endswith("..."):
+        if sentence_end(w[2], words_[i + 1][2] if i + 1 < len(words_) else ""):
             flush()
     flush()
     return out
@@ -378,7 +397,7 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted
 
     def prep(segs):
         return resegment(sorted(((start(x), x[1], x[2], x[3] if len(x) > 3 else None) for x in segs if words(x[2])),
-                                key=lambda x: x[0]))
+                                key=lambda x: x[0]), max_words=max_words)
     edges = [x for a, b in list(ptt) + list(muted) for x in (a, b) if x != float("inf")]
     mic = [p for s, e, t, wt in prep(mic) for p in split_at_edges(s, e, t, edges, wt)]
     sys_ = prep(sys_)
@@ -392,7 +411,8 @@ def merge(mic, sys_, me="Me", them="Them", gap=1.5, window=1.0, echo=0.85, muted
         if not touches_ptt and len(w) >= 2:   # even a short, unsplit push-to-ask overlap must never be dropped
             # A long system sentence may overlap now but contain the matching phrase much later. Use only its
             # nearby words, keeping token times through resegmentation (estimated times for old JSON).
-            theirs = " ".join(word for _, _, _, wt in sys_ for a, b, word in wt if a < e + window and b > s - window)
+            theirs = " ".join(word for ss, se, _, wt in sys_ if ss < e + window and se > s - window
+                              for a, b, word in wt if a < e + window and b > s - window)
             if theirs and echo_signature(text) == echo_signature(theirs) and mirror(text, theirs) >= echo:
                 dropped.append([round(s, 1), text.strip(), theirs])
                 continue
