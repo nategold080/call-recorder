@@ -587,7 +587,7 @@ def unsupported_numbers(summary, source, notes=()):
 
 
 def background_block(parts):
-    """Optional background (calendar, email, project records) for the summary; capped."""
+    """Optional background (calendar and project records) for the summary; capped."""
     parts = [p.strip() for p in parts if p and p.strip()]
     if not parts:
         return ""
