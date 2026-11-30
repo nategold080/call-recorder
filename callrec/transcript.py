@@ -497,16 +497,46 @@ def summary_prompt(me, company=None, project=None, muted=False, gaps=False, star
         gaps=" A line like \"— reconnected after 2 min —\" marks where the call dropped and was rejoined; it is one call." if gaps else "")
 
 
-NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+NUM = re.compile(r"\d+(?:,\d+)*(?:\.\d+)?")
+SOURCE_STAMP = re.compile(r"^\s*\[\d+:\d{2}(?::\d{2})?\]\s*")
+CALENDAR_DATE = re.compile(r"\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+                           r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])\]", re.I)
 
 
-def unsupported_numbers(summary, source):
-    """Numbers in the summary found nowhere in `source` (the transcript, the notes and the prompt with its call date): a
-    cheap guard against an invented figure. Bracketed calendar dates ("[Fri Oct 30]") are skipped: they are worked out
-    from the call date on purpose. -> sorted list of the numbers as written."""
-    have = {n.replace(",", "") for n in NUM.findall(source or "")}
+def number_source(transcript, notes=()):
+    """Only utterances and typed notes authorize figures, never their recording metadata.
+
+    `transcript` is the plain_line() text passed to summarize(), or an unlabelled text import. Strip timestamp and
+    speaker prefixes, reconnect/audio-gap markers, and the timestamps attached to notes. Keep numbers inside the
+    actual text, including brackets and spoken times. Prompt/calendar/background context must not be passed here.
+    """
+    out = []
+    for line in (transcript or "").splitlines():
+        if SOURCE_STAMP.match(line):
+            line = SOURCE_STAMP.sub("", line, count=1)
+            speaker, sep, text = line.partition(": ")
+            if sep:
+                if speaker == AUDIO_GAP:
+                    continue
+                line = text
+        if re.fullmatch(r"_?— reconnected after \d+ (?:min|s) —_?", line.strip()):
+            continue
+        out.append(line)
+    for note in notes:
+        out.extend(SOURCE_STAMP.sub("", line, count=1) for line in note.splitlines())
+    return "\n".join(out)
+
+
+def unsupported_numbers(summary, source, notes=()):
+    """Digits in the summary absent from the actual transcript/notes: a cheap lexical figure guard.
+
+    Only calendar annotations like "[Fri Oct 30]" are exempt, not arbitrary bracketed quantities. Figures spelled
+    out in words should stay as spoken (per the prompt); this does not infer conversions or validate their meaning.
+    -> sorted list of the unsupported numbers as written.
+    """
+    have = {n.replace(",", "") for n in NUM.findall(number_source(source, notes))}
     out = set()
-    for n in NUM.findall(re.sub(r"\[[^\]]*\]", " ", summary or "")):
+    for n in NUM.findall(CALENDAR_DATE.sub(" ", summary or "")):
         v = n.replace(",", "")
         if v not in have and (v.lstrip("0") or "0") not in have:
             out.add(n)
@@ -695,23 +725,30 @@ def summarize(sid, transcript, notes, me, company, show, project=None, muted=Fal
         return None
     usage = [j]
     text = text[text.index("### Summary"):]
-    bad = unsupported_numbers(text, noted + transcript)
+    bad = unsupported_numbers(text, transcript, notes)
     if bad:   # a figure the call never mentioned: one more pass to check each against the transcript
         show("checking the summary")
         fix = (body + "\n\nYour summary was:\n\n" + text + "\n\nThese figures in it are not written that way anywhere in "
                "the transcript or the notes: " + ", ".join(bad) + ". Check each against the transcript. Keep a figure "
-               "only if the transcript says it (in words or digits) and remove it otherwise. Reply with the corrected "
+               "only if the transcript or notes say it, written as said; timestamps, speaker labels, recording gaps "
+               "and background context are not evidence for quantities. Remove unsupported figures. Reply with the corrected "
                "summary in the same format and nothing else.")
         t2, j2 = claude_lean(fix, SUMMARY_SYSTEM, model, cwd=core.sdir(sid))
         if t2 and "### Summary" in t2:
             text, usage = t2[t2.index("### Summary"):], usage + [j2]
+    remaining = unsupported_numbers(text, transcript, notes) if bad else []
     us = [x.get("usage") or {} for x in usage]
     core.write_json(os.path.join(core.sdir(sid), "summary_usage.json"), {
         "model": ", ".join(j.get("modelUsage") or {}) or model,
         "total_cost_usd": round(sum(x.get("total_cost_usd") or 0 for x in usage), 6) if any(x.get("total_cost_usd") for x in usage) else None,
         **{k: sum(u.get(k) or 0 for u in us) if any(u.get(k) is not None for u in us) else None
            for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")},
-        **({"checked_figures": bad} if bad else {})})
+        **({"checked_figures": bad} if bad else {}),
+        **({"unsupported_figures": remaining} if remaining else {})})
+    if remaining:
+        print("callrec: summary skipped (unsupported figures after one correction pass: " + ", ".join(remaining) + ")",
+              file=sys.stderr)
+        return None
     open(p, "w").write(text + "\n")
     return text
 
