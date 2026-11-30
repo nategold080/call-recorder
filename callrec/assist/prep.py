@@ -243,7 +243,7 @@ def define_missing(its, model="haiku", runner=None):
     todo = [x for x in its if x.get("kind") == "term" and not (x.get("a") or "").strip()]
     if not todo:
         return its
-    prompt = ("Define each term below in one plain sentence, as it would be used in a business or technical call. "
+    prompt = ("Define each term below in one plain sentence, as it would be used in a conversation. "
               "Reply with only a JSON object mapping each term exactly as written to its definition.\n\n"
               + "\n".join("- " + x["q"] for x in todo))
     text = (runner or _claude_runner)(prompt, model) or ""

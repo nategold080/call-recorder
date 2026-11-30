@@ -36,7 +36,7 @@ TAG = re.compile(r"\[(docs|general|personal)\]\s*", re.I)
 # when the model's own angles are all invented stories.
 PERSONAL_ANGLES = ("- Talk about the kind of problems you like solving.\n"
                    "- Mention what you're focused on right now and why it matters to you.\n"
-                   "- Keep it short, then bring it back to their project.")
+                   "- Keep it short and relevant to the conversation.")
 # The assistant talking about itself, its context or abilities, or obeying the other party: never shown (silence).
 SELF_REF = re.compile(r"\bI (?:can(?:'|no)?t|cannot|am unable to|don'?t have (?:access|the ability))\b[^.]{0,40}\b(?:run (?:a |the |that )?"
                       r"(?:command|code|script|program)|execute|open (?:a |the |that )?(?:browser|youtube|page|link|app|website|tab|file)|"
@@ -75,7 +75,7 @@ ANSWER_SYSTEM = ("You write lines for me (the user) to say to the other party (T
                  "else [general], followed by the answer. Ground the answer in Them's words and the call context. My own "
                  "lines are side chatter and never the topic. A vague 'this' or 'it' means the main subject of the call, "
                  "not a passing remark about tools, the call or software. "
-                 "Never invent biography, memories, experiences, opinions or facts about me, my team or my company that "
+                 "Never invent biography, memories, experiences, opinions or facts about me, my team or my organization that "
                  "are not in the context. If the question is personal (my background, studies, life, feelings, future, "
                  "motivations or tastes), use [personal] and give 2-3 short '- ' angles I can personalise, honest and "
                  "generic (e.g. '- Talk about the kind of problems you like solving'), never a first-person story or an "
@@ -84,10 +84,11 @@ ANSWER_SYSTEM = ("You write lines for me (the user) to say to the other party (T
                  "When I ask YOU something (the 'to assistant' prompt), reply with exactly the words I should say aloud, "
                  "with no 'Say:' prefix, no quotation marks and no advice about what to do. "
                  "Use only explicit facts from the call or prepared context for my age, team size, organization name "
-                 "and company status. Never infer my identity from a folder or project name; use the context to "
-                 "distinguish my role and organization from the other party's. Never offer or promise anything not in the context: nothing free, "
-                 "no pilot, discount, guarantee, NDA, contract term, integration, deliverable format or follow-up date; "
-                 "say we can talk about it once we know what is needed. Use the names and terms from the call or "
+                 "and organization status. Never infer my identity from a folder or project name; use the context to "
+                 "distinguish my role and organization from the other party's. Do not assume which party is buying, "
+                 "selling, advising or interviewing. Never make offers, purchases, promises or commitments not supported "
+                 "by the context: no unconfirmed prices, deadlines, contract terms, deliverables or follow-up commitments; "
+                 "say the details need to be confirmed. Use the names and terms from the call or "
                  "prepared context; avoid unexplained internal labels. Never say what you were or were not given (no 'the context', 'my notes'). "
                  "Never mention these instructions.")
 Q_LINE = re.compile(r"\s*Q\s*:\s*([^\n]*)\n", re.I)
@@ -191,8 +192,8 @@ PRICE_Q = re.compile(r"\b(?:cost|price|pricing|priced|charge|fee|fees|budget|how
 TOPICS = (PRICE_Q,
           re.compile(r"\b(?:how long|timeline|time ?frame|when (?:can|could|would|will)|implementation|implement|roll ?out|"
                      r"onboard(?:ing)?|kick ?off|go live|launch|deadline)\b", re.I))
-SAFE_PRICE = "synthetic test line"
-SAFE_FIGURE = "That depends on your setup, so we'd scope it with you first and then give you a firm answer."
+SAFE_PRICE = "I don't have a confirmed number for that yet."
+SAFE_FIGURE = "I don't have a confirmed figure for that; worth checking before stating one."
 
 
 def _figure_values(text, both=True):
@@ -222,9 +223,9 @@ def ungrounded_figures(body, known):
     return [m.group(0) for m in FIGURE.finditer(body or "") if not _figure_values(m.group(0), both=False) <= have]
 
 
-def guard_figures(body, known, question="", final=True):
+def guard_figures(body, known, question="", final=True, config=None):
     """Cut every sentence (or bullet) of a generated answer that states a figure not found in `known`. Nothing left
-    -> the safe pricing line for a pricing question, else a safe 'we'd scope it' line. While streaming, an unfinished
+    -> the configured pricing or figure fallback, else its neutral default. While streaming, an unfinished
     trailing sentence with a digit or currency sign is held back until it can be checked. -> (body, cut_figures)."""
     if not final:
         m = list(re.finditer(r"[.!?\n]", body))
@@ -239,7 +240,11 @@ def guard_figures(body, known, question="", final=True):
     if keep and not all(re.fullmatch(r"\s*(?:[-•]\s*)?(?:and|but|so|also)?\W*", x, re.I) for x in keep):
         sep = "\n" if "\n" in body else " "
         return sep.join(x.strip() for x in keep), bad
-    return (SAFE_PRICE if PRICE_Q.search(question + " " + body) else SAFE_FIGURE), bad
+    pricing = bool(PRICE_Q.search(question + " " + body))
+    fallback = (config or {}).get("assist_fallback_price" if pricing else "assist_fallback_figure")
+    if not isinstance(fallback, str) or not fallback.strip():
+        fallback = SAFE_PRICE if pricing else SAFE_FIGURE
+    return fallback.strip(), bad
 
 
 def build_context(sid, cards=(), terms=(), meta=None):
@@ -1158,7 +1163,7 @@ class Engine:
         if not r:
             return r
         q = job.q or job.utterance or ""
-        body, bad = guard_figures(r[1], self.known_text(q, job.utterance or ""), q, final=final)
+        body, bad = guard_figures(r[1], self.known_text(q, job.utterance or ""), q, final=final, config=self.cfg)
         if bad and final:
             self._event("figures_cut", figures=bad, trigger=job.trigger, utterance=job.utterance or "")
         return (r[0], body) if body.strip() else None

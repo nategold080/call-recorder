@@ -933,6 +933,37 @@ def test_figure_guard_unit():
     assert E.guard_figures("We are $4", k, final=False)[0] == ""                     # unfinished: held back
 
 
+def test_figure_guard_configurable_fallbacks():
+    config = {"assist_fallback_price": "Let's confirm the amount first.",
+              "assist_fallback_figure": "I'll check that figure before sharing it."}
+    cases = (("It costs $5,000.", "How much?", "assist_fallback_price", E.SAFE_PRICE),
+             ("It takes 9 weeks.", "How long?", "assist_fallback_figure", E.SAFE_FIGURE))
+    for body, question, key, default in cases:
+        for final in (False, True):
+            assert E.guard_figures(body, "", question, final=final, config=config)[0] == config[key]
+        for invalid in (None, "", "  ", False, 123, ["not a line"]):
+            assert E.guard_figures(body, "", question, config={key: invalid})[0] == default
+        assert E.guard_figures(body, body, question, config=config) == (body, [])
+    assert E.guard_figures("It costs $5,000. I'll check.", "", config=config)[0] == "I'll check."
+    assert E.SAFE_PRICE == "I don't have a confirmed number for that yet."
+    assert E.SAFE_FIGURE == "I don't have a confirmed figure for that; worth checking before stating one."
+
+
+def test_engine_uses_configured_figure_fallbacks():
+    config = {"assist_fallback_price": "Let's confirm the amount first.",
+              "assist_fallback_figure": "Let's check that figure before sharing it."}
+    for raw, question, key in (("It costs $4,500.", "How much is it?", "assist_fallback_price"),
+                               ("It takes 9 weeks.", "How long does it take?", "assist_fallback_figure")):
+        eng, clk, out = mk(llm=FakeLLM("[general] " + raw), config=config)
+        eng.on_cmd({"cmd": "ask", "text": question})
+        assert eng.join()
+        answers = [m for m in cards(out) if m["kind"] == "ANSWER"]
+        assert answers and answers[-1]["text"] == config[key], answers
+        assert all(not E.ungrounded_figures(m["text"], "") for m in answers), answers
+        assert not answers[-1]["streaming"]
+        assert len([event for event, _ in eng.log.events if event == "figures_cut"]) == 1
+
+
 def test_answer_never_states_an_invented_price():
     eng, clk, out = mk(llm=FakeLLM("[general] Our plans start at $4,500 a month. We tailor it to your volume."))
     utt(eng, clk, "What would something like this cost us?")
@@ -1090,14 +1121,15 @@ def test_answer_rules_glanceable_and_facts_about_us():
     assert "at most 25 words" in E.FORMATS["sentences"] and "at most 30 words" in E.FORMATS["bullets"]
     s = E.ANSWER_SYSTEM
     assert "Use only explicit facts" in s and "Never infer my identity from a folder or project name" in s
-    assert "distinguish my role and organization from the other party's" in s and "nothing free, no pilot" in s
+    assert "distinguish my role and organization from the other party's" in s and "no unconfirmed prices" in s
+    assert "Do not assume which party is buying, selling, advising or interviewing" in s
     assert "no 'the context', 'my notes'" in s
 
 
 def test_age_team_trust_questions_are_business_labels():
     from callrec.assist import decide
     b, p = decide.LABELS["business_question_to_us"], decide.LABELS["personal_question"]
-    assert "our age" in b and "team size" in b and "trust" in b and "Age, team size, company or trust" in p
+    assert "our age" in b and "team size" in b and "trust" in b and "Age, team size, organization or trust" in p
     assert "college" in p and "asks nothing of us" in decide.LABELS["statement_or_reaction"]
     for t in ("How old are you guys?", "Why would I trust a couple of teenagers with my business data?",
               "How many people are on your team?"):

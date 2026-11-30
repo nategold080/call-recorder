@@ -276,13 +276,13 @@ def make(cfg=None, keys=None, transport=None):
 
 # ---------------------------------------------------------------- (a) utterance labels
 LABELS = {
-    "business_question_to_us": "The other party asks US a real question about the meeting's subject or about us as the "
-                               "people doing the work: our offer, demo, data, price, process, timeline, terms, a concept "
-                               "to explain, who we are, our age, team size, company status, references, or why they "
-                               "should trust or choose us (a skeptical 'why would I...?' still counts).",
-    "personal_question": "A question about the user's private life, not the work: hobbies, upbringing, school or college "
-                         "('are you in college?'), feelings, tastes, plans. Age, team size, company or trust questions "
-                         "are business, not personal.",
+    "business_question_to_us": "The other party asks US a real question about the conversation's subject or about us in "
+                               "relation to it: data, a price, a process, a timeline, terms, a concept to explain, who "
+                               "we are, our age, team size, organization status, references, or why they should trust "
+                               "us (a skeptical 'why would I...?' still counts).",
+    "personal_question": "A question about the user's private life: hobbies, upbringing, school or college "
+                         "('are you in college?'), feelings, tastes, plans. Age, team size, organization or trust "
+                         "questions count as business_question_to_us.",
     "small_talk": "Pleasantries, greetings, how-are-you, weather, audio checks.",
     "statement_or_reaction": "A statement, remark, complaint or reaction (\"what? oh my god\", \"that's unacceptable\", "
                              "\"most of these lists are garbage\") that asks nothing of us, even if it ends in a question "
