@@ -385,11 +385,9 @@ def _sentence(ks):
 def whisper_prompt(terms, max_tokens=224):
     """'We talked about A, B and C.' with terms in priority order, stopping before the token budget.
     -> (prompt, overflow).
-    synthetic example
-    synthetic example
-    of similar-sounding speech: "synthetic test line" came out "EBITDA had auto on" (call 2026-01-01-120001). On the
-    synthetic example
-    synthetic example"""
+    Sentence framing provides context for uncommon terms without encouraging a glossary-style completion.
+    Synthetic illustration: a 'quorum' entry should not overwrite 'The forum opens after lunch.' in unrelated speech.
+    The prompt supplies vocabulary context; it is not text for the transcriber to repeat."""
     names = [(x.get("q") if isinstance(x, dict) else str(x)) for x in terms]
     kept = []
     for n, t in enumerate(names):

@@ -89,8 +89,7 @@ def whisper_threads(n_files, cpus=None, recording=None):
 
 def transcribe(files, show, language=None):
     """Whisper (local, offline) on each WAV in parallel; segments cached beside it as <name>.json.
-    files: [wav path] -> {wav path: [(s, e, text[, word_times])]}. synthetic example
-    synthetic example
+    files: [wav path] -> {wav path: [(s, e, text[, word_times])]}. Uses greedy decoding (-bs 1);
     -ojf keeps token times for resegment()."""
     exe = shutil.which("whisper-cli") or sys.exit("callrec: whisper-cli missing (run install.sh)")
     vad = os.path.join(core.MODELS, "ggml-silero-v5.1.2.bin")
@@ -194,9 +193,9 @@ def sentences(t):
 
 
 def speech_start(s, e, text, per_word=0.45, slack=1.0, margin=2.0):
-    """synthetic example
-    synthetic example
-    synthetic example
+    """Whisper can pull a segment's start back across the silence before it while its end stays put.
+    Synthetic example: "Which folder contains the workshop agenda?" spans 10-18 s with push-to-ask held over 15-20 s.
+    When a segment runs more than `margin` s longer than its words take to say, start it where the speech
     plausibly began: `e - (per_word * words + slack)`. Other segments are unchanged."""
     need = per_word * max(1, len(words(text))) + slack
     return e - need if e - s > need + margin else s
@@ -289,8 +288,8 @@ def sentence_end(word, following=""):
     return word.endswith((".", "?", "!")) and not word.endswith("...") and not continues_abbreviation(word, following)
 
 def resegment(segs, pause=2.0, max_words=45):
-    """synthetic example
-    synthetic example
+    """Whisper can cut a monologue into fixed-size pieces without respecting sentence boundaries. In a synthetic
+    example, "The workshop starts next" / "Tuesday. Bring a notebook." splits a sentence across segments.
     Re-cut the word stream of consecutive segments [(s, e, text[, word_times])] into sentences: a sentence ends at
     . ? or !, where the speaker paused `pause` s or more between words, or where a whisper segment starts with a
     capital letter (a new sentence after one whisper left unpunctuated), and one longer than `max_words` words is

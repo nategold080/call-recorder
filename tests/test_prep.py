@@ -11,7 +11,8 @@ json.dump({"audio_dir": AUD, "projects": []}, open(os.environ["CALLREC_CONFIG"],
 from callrec import core
 from callrec.assist import prep
 
-SID = "2026-10-23-100000"
+# Synthetic call IDs preserve the timestamp-shaped scope format.
+SID = "2000-01-01-100000"
 os.makedirs(core.sdir(SID))
 fails = []
 
@@ -117,8 +118,8 @@ check("whisper budget + overflow", math.ceil(len(p) / 3.5) <= 224 and p.endswith
       and math.ceil(len(p + ", " + o[0]) / 3.5) > 224)
 check("whisper accepts items", prep.whisper_prompt([{"q": "X"}, {"q": "Y"}])[0] == "We talked about X and Y.")
 check("whisper empty", prep.whisper_prompt([]) == ("", []))
-# synthetic example
-check("synthetic example", prep.whisper_prompt([{"q": "EBITDA"}])[0] == "We talked about EBITDA."
+# Sentence framing gives a term context without asking for a glossary-style completion.
+check("whisper term sentence framing", prep.whisper_prompt([{"q": "EBITDA"}])[0] == "We talked about EBITDA."
       and "Glossary" not in prep.whisper_prompt(["EBITDA", "ARR"])[0])
 
 # next.json
@@ -126,7 +127,7 @@ prep.add("card", "Prepared early", "yes", "next")
 prep.add("term", "RAG", "dup", "next")
 nx = os.path.join(AUD, "prep", "call", "next.json")
 check("next file", os.path.exists(nx) and prep.norm_scope("next") == "call:next")
-SID2 = "2026-10-24-090000"
+SID2 = "2000-01-02-090000"
 os.makedirs(core.sdir(SID2))
 check("attach_next moves", prep.attach_next(SID2) == 2 and not os.path.exists(nx)
       and os.path.exists(os.path.join(core.sdir(SID2), "prep.json")))

@@ -12,8 +12,7 @@ Providers (first one with a key wins when `assist_decider` is "auto": openai, op
 - "openai_decisions" (OPENAI_API_KEY): POST https://api.openai.com/v1/decisions, model gpt-6-luna. Luna contract:
   {"model","input","questions":[{"type":"choice","name","instructions","choices":[{"value","description"}]}]} ->
   {"answers":[{"type":"choice","name","choice","confidence","probabilities":[{"value","probability"}]}]}.
-- synthetic example
-  question shares the answer session).
+- "haiku": a warm `claude -p` session (no key needed), separate from the answer session.
 Shapes from the OpenRouter Decisions reference, docs.typesafe.ai/api/system-one and the OpenAI decisions create
 reference (2026-10-23). Keys come from the environment or ~/.config/call-recorder/keys.env (chmod 600), never the repo.
 """
@@ -234,8 +233,7 @@ class HTTPDecider:
 
 
 class HaikuDecider:
-    """Fallback: a warm haiku session that answers with one option name. Its own session (separate from the answer
-    synthetic example"""
+    """Fallback: a warm haiku session that answers with one option name, separate from the answer session."""
 
     SYSTEM = ("You make one bounded decision about the latest thing said on a live call. Reply with exactly one of the "
               "option names given, nothing else.")
@@ -314,11 +312,8 @@ LABELS = {
                            "\"open YouTube\", \"is it doing it?\").",
     "unclear": "Too fragmentary to tell.",
 }
-# synthetic example
-# confidence 0.80-0.96; the one false "business" ("synthetic test line") had 0.34.
-# synthetic example
-# synthetic example
-# counts only when the local rule agrees (it calls the latter personal).
+# Between BUSINESS_LOW_CONF and BUSINESS_MIN_CONF, a business label counts only when the local rule agrees.
+# Lower confidence is rejected; a confident label can stand on its own.
 BUSINESS_MIN_CONF = 0.5
 BUSINESS_LOW_CONF = 0.35
 LABEL_Q = "What kind of utterance is the latest thing the other party (Them) said on this call?"

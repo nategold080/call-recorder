@@ -83,13 +83,10 @@ API:
   results are stored at company scope (project scope when there is no key) with source `"our docs"`, replacing the
   previous `"our docs"` items in that scope.
 - `whisper_prompt(terms, max_tokens=224) -> (prompt, overflow)`: a natural sentence, `"We talked about A, B and C."`,
-  synthetic example
-  synthetic example
-  fixed that but made whisper write the term over similar-sounding speech ("synthetic test line" became "EBITDA had
-  synthetic example
-  synthetic example
-  synthetic example
-  only the prompt read back. Terms fire only on a whole-word match in a final utterance.
+  with the terms in the given priority order. Sentence framing provides context for uncommon terms without
+  encouraging a glossary-style completion. As a synthetic illustration, a `quorum` vocabulary entry should not
+  overwrite "The forum opens after lunch." in unrelated speech. `stt.clean_text` drops output that is only the
+  prompt read back. Terms fire only on a whole-word match in a final utterance.
   It estimates tokens as `ceil(len(text)/3.5)` and stops before the budget. `overflow` lists the terms left out.
 - CLI: `callrec prep add-card "Q" "A" [--project N|--company I:K|--call ID|next]`,
   `add-term "T" ["def"] [scope]`, `import <file> [scope]`, `list [scope] [--json]`, `rm <id>`, `define [scope]`,
@@ -146,8 +143,7 @@ Decision(choice, confidence, ms, provider)`; `choice` is an option name or None.
   `~typesafe/jev-latest`) or `https://api.typesafe.ai/v1/systemone` (model `jev-latest`), body
   `{"model","state","questions":{"pick":{"type":"choice","instructions","criteria":{name: description}}}}`, reply
   `{"answers":{"pick":{"type":"choice","choice","confidence","probabilities":{name: p}}}}`.
-- synthetic example
-  question shares the answer session, so it is never the answer session.
+- `HaikuDecider`: a separate warm haiku session (no key), so classification does not share the answer session.
 - Keys: environment or `~/.config/call-recorder/keys.env` (mode 600, never in the repo): `callrec keys set
   openai|openrouter|typesafe [KEY]` (no KEY: read hidden from the terminal), `callrec keys list`.
 - Uses: (a) `Classifier(decider).label(text, recent)` -> `business_question_to_us | personal_question | small_talk |
@@ -155,11 +151,7 @@ Decision(choice, confidence, ms, provider)`; `choice` is an option name or None.
   any error falls back to `local_label`, a conservative free rule); (b) `route.DecisionRouter(cards, decider)`: card
   ids plus `NONE`, same lexical fast path as `HaikuRouter`; (c) `Fillers(decider=...).choose(text)`: a decided filler
   (never a question-praising one after a statement), computed off the engine lock; the rotation is the fallback.
-- synthetic example
-  synthetic example
-  synthetic example
-  synthetic example
-  `warm()` opens the connection at engine start.
+- The first request pays the TLS handshake, so `warm()` opens the connection at engine start.
 
 ## Routing (`route.py`)
 
@@ -329,10 +321,10 @@ becomes a question to the assistant.
   so it can be tested.
 - **Recorder.** `callrec record` always records the REAL mic. If the default input is the Call Recorder Mic, it
   picks the built-in or another physical input.
-- synthetic example
-  synthetic example
+- **Assist off.** With Live Assist off no engine runs, so only the panel can answer the hotkey. While recording
+  without assist, native handles the hotkeys in standby: any assist
   hotkey shows "Turn on Live Assist (menu) to use this"; the push-to-ask key shows "Turn on Live Assist to use
-  push-to-ask"). The "Live Assist by Default" menu item reads `assist_default` with `default:NO`, matching
+  push-to-ask". The "Live Assist by Default" menu item reads `assist_default` with `default:NO`, matching
   `core.DEFAULTS` (the setting is off in new installs).
 - **Flow.** Push-to-ask works only when `vmic_status() == 2` (a call app is reading Call Recorder Mic). On press,
   the panel calls `vmic_set_zero(true)` and sends `ptt_down`. On release, it calls `vmic_set_zero(false)` and sends
@@ -343,12 +335,13 @@ becomes a question to the assistant.
   answers that text through the ↓ path, with the filler rule and trigger `"ptt"`.
 - **Transcript.** Mic lines inside ptt spans render with the user's name, for example `**Nate** _(to assistant)_: ...`.
   They are left out of the summary input. ptt.json, mute.json and the tracks share one clock (seconds since the
-  synthetic example
-  synthetic example
-  `end - (0.45 s x words + 1 s)` when it runs more than 2 s longer than that, before the mute and ptt overlap tests.
+  recording started). Whisper can start a segment early, across the silence before speech. `transcript.speech_start`
+  moves a segment's start to `end - (0.45 s x words + 1 s)` when it runs more than 2 s longer than that, before the
+  mute and ptt overlap tests. In a synthetic example, "Which folder contains the workshop agenda?" spans 10-18 s
+  with push-to-ask held over 15-20 s; correcting its start to 14.3 s puts most of its speech inside the held span.
 - **Mute markers.** Meet's mic button reads "Turn off microphone" while live and "Turn on microphone" while muted
-  (`mute_from_label` in native/callrec.m; tests/test_mute_ax.py replays a fake AX sequence). In call
-  synthetic example
+  (`mute_from_label` in native/callrec.m; tests/test_mute_ax.py replays a fake AX sequence). For an invented
+  10-20 s muted interval, the UI state and mute.json should agree on those bounds.
 
 ## Echo cancellation
 
@@ -392,7 +385,7 @@ which live assist also reads); the call itself and the "Them" track are untouche
   mic to `mic-raw.wav` (the self-test uses it for its mic check and prints the echo reduction); `tap_exclude_pids`
   leaves given processes out of the tap (the e2e speaker that plays "our" voice). `native/tests/aec_sim` re-runs the
   canceller offline on a recorded `mic-raw.wav` + `sys.wav` pair, and `--selftest` checks it on synthetic echo.
-- synthetic example
+- **Measured.** See `tests/e2e/RESULTS.md` for A/B metrics: Them speech left in the mic track, how
   many Them lines whisper transcribes from it, and our own line's word accuracy and level.
 
 ## Reliability (long and messy calls; tests/test_reliability.py, tests/test_processing_reliability.py)
