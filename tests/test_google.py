@@ -1,191 +1,379 @@
 #!/usr/bin/env python3
-"""Tests for callrec/google.py with canned Calendar / Gmail responses (no network, no real token).
+"""Calendar-only Google tests: mocked HTTP/OAuth, temporary config, no real token or browser.
 
-  python3 tests/test_google.py"""
-import json, os, shutil, sys, tempfile, time
-from datetime import datetime, timezone
+  CALLREC_NO_APP=1 python3 tests/test_google.py
+"""
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+import urllib.parse
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-TMP = tempfile.mkdtemp(prefix="callrec-google-")
-os.environ["CALLREC_CONFIG"] = os.path.join(TMP, "config.json")
-os.environ.pop("CALLREC_NO_GOOGLE", None)
 from callrec import google  # noqa: E402
 
-FAILS = []
-
-
-def check(name, cond):
-    print(("PASS " if cond else "FAIL ") + name)
-    if not cond:
-        FAILS.append(name)
+NOW = 1792760400.0
+CAL_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+LEGACY_SCOPE = CAL_SCOPE + " https://www.googleapis.com/auth/gmail.readonly"
+EVENTS = google.CAL + "calendars/primary/events"
+TOKEN = "https://oauth2.googleapis.com/token"
 
 
 def rfc(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-NOW = 1792760400.0  # fixed clock
-calls = []
-ROUTES = {}
+def ev(event_id, start=NOW - 60, end=NOW + 1800, **fields):
+    return dict({"id": event_id, "summary": "Event " + event_id, "status": "confirmed",
+                 "start": {"dateTime": rfc(start)} if isinstance(start, (int, float)) else start,
+                 "end": {"dateTime": rfc(end)} if isinstance(end, (int, float)) else end,
+                 "attendees": [{"email": "nate@example.com", "self": True, "responseStatus": "accepted"}]}, **fields)
 
 
-def fake_http(url, params=None, data=None, headers=None):
-    calls.append((url, params, data, headers))
-    for prefix, resp in ROUTES.items():
-        if url.startswith(prefix) or url.endswith(prefix):
-            r = resp(url, params, data) if callable(resp) else resp
-            if isinstance(r, Exception):
-                raise r
-            return r
-    raise RuntimeError("no route for " + url)
+class GoogleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="callrec-google-")
+        self.addCleanup(self.tmp.cleanup)
+        self.patch(mock.patch.dict(os.environ, {"CALLREC_CONFIG": os.path.join(self.tmp.name, "config.json")}))
+        os.environ.pop("CALLREC_NO_GOOGLE", None)
+        self.patch(mock.patch.dict(google._cache, {"token": None, "exp": 0.0, "refresh": None}, clear=True))
+        self.calls = []
+        self.routes = {TOKEN: {"access_token": "AT1", "expires_in": 3600}}
+        self.patch(mock.patch.object(google, "_http", side_effect=self.fake_http))
+        self.patch(mock.patch.object(google.urllib.request, "urlopen", side_effect=AssertionError("real HTTP forbidden")))
+        self.patch(mock.patch.object(google.webbrowser, "open", side_effect=AssertionError("real browser forbidden")))
+        self.patch(mock.patch.object(google.http.server, "HTTPServer", side_effect=AssertionError("real server forbidden")))
+
+    def patch(self, patcher):
+        value = patcher.start()
+        self.addCleanup(patcher.stop)
+        return value
+
+    def fake_http(self, url, params=None, data=None, headers=None):
+        self.calls.append((url, dict(params) if params else params, data, headers))
+        response = self.routes.get(url, RuntimeError("no mock route for " + url))
+        if callable(response):
+            response = response(url, params, data)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def write_json(self, path, value):
+        with open(path, "w") as f:
+            json.dump(value, f)
+
+    def read_json(self, path):
+        with open(path) as f:
+            return json.load(f)
+
+    def connected(self, scope=CAL_SCOPE):
+        self.write_json(google.token_path(), {"client_id": "cid", "client_secret": "sec", "token_uri": TOKEN,
+                                             "refresh_token": "RT", "scope": scope})
+        self.write_json(google.config_path(), {"my_emails": ["Nate@Example.com"]})
+
+    def calendar(self, items):
+        self.routes[EVENTS] = {"items": items}
+
+    def calendar_calls(self):
+        return [c for c in self.calls if c[0] == EVENTS]
+
+    def test_disconnected_and_removed_email_api(self):
+        self.assertEqual(google.SCOPES, (CAL_SCOPE,))
+        for name in ("GMAIL", "recent_threads", "emails_for_names", "_others", "_header", "email"):
+            self.assertFalse(hasattr(google, name), name)
+        self.assertFalse(google.connected())
+        self.assertIsNone(google.access_token())
+        self.assertEqual(google.meetings(now=NOW), [])
+        self.assertIsNone(google.current_event(NOW))
+        self.assertIsNone(google.event("id"))
+        self.assertEqual(self.calls, [])
+
+    def test_legacy_extra_scope_token_remains_functional_and_unchanged(self):
+        self.connected(LEGACY_SCOPE)
+        before = self.read_json(google.token_path())
+        self.calendar([ev("live")])
+        self.assertTrue(google.connected())
+        self.assertEqual(google.current_event(NOW)["id"], "live")
+        self.assertEqual([e["id"] for e in google.meetings(now=NOW)], ["live"])
+        self.assertEqual(self.read_json(google.token_path()), before)
+        status = google.status()
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["scopes"], LEGACY_SCOPE.split())
+        self.assertEqual(status["emails"], ["nate@example.com"])
+        self.assertEqual(self.calls[0][2], {"client_id": "cid", "client_secret": "sec", "refresh_token": "RT",
+                                            "grant_type": "refresh_token"})
+        self.assertEqual(self.calendar_calls()[0][3], {"Authorization": "Bearer AT1"})
+        self.assertTrue(all(url == TOKEN or url.startswith(google.CAL) for url, *_ in self.calls))
+
+    def test_access_token_cache_and_near_expiry_refresh(self):
+        self.connected()
+        self.assertEqual(google.access_token(), "AT1")
+        self.assertEqual(google.access_token(), "AT1")
+        self.assertEqual(len(self.calls), 1)
+        google._cache["exp"] = time.time() + 30
+        self.routes[TOKEN] = {"access_token": "AT2", "expires_in": 3600}
+        self.assertEqual(google.access_token(), "AT2")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_discovery_uses_only_primary_calendar(self):
+        self.connected()
+        primary = google.CAL + "calendars/primary"
+        self.routes[primary] = {"id": " Nate@Example.com "}
+        self.assertEqual(google._discover_emails(), ["nate@example.com"])
+        self.assertEqual([c[0] for c in self.calls], [TOKEN, primary])
+        for response in ({}, {"id": 42}, {"id": "not-an-email"}, None, [], RuntimeError("403")):
+            with self.subTest(response=response):
+                self.routes[primary] = response
+                self.assertEqual(google._discover_emails(), [])
+
+    def client_file(self, name, client_id, kind="installed"):
+        path = os.path.join(self.tmp.name, name)
+        self.write_json(path, {kind: {"client_id": client_id, "client_secret": "fake-secret"}})
+        return path
+
+    def connect_oauth(self, default_path, credentials_path=None):
+        browser_urls = []
+
+        class FakeServer:
+            server_port = 34567
+
+            def __init__(self, address, handler):
+                self.handler = handler
+
+            def handle_request(self):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(browser_urls[-1]).query)
+                request = SimpleNamespace(path="/?" + urllib.parse.urlencode({"code": "fake-code", "state": query["state"][0]}),
+                                          send_response=lambda status: None, end_headers=lambda: None, wfile=io.BytesIO())
+                self.handler.do_GET(request)
+
+        self.routes[TOKEN] = {"refresh_token": "new-RT", "access_token": "new-AT", "expires_in": 3600}
+        self.routes[google.CAL + "calendars/primary"] = {"id": "Nate@Example.com"}
+        output = io.StringIO()
+        with mock.patch.object(google, "DEFAULT_CLIENT", default_path), \
+                mock.patch.object(google.http.server, "HTTPServer", FakeServer), \
+                mock.patch.object(google.webbrowser, "open", side_effect=browser_urls.append), redirect_stdout(output):
+            mine = google.connect(credentials_path)
+        return mine, urllib.parse.parse_qs(urllib.parse.urlsplit(browser_urls[0]).query), output.getvalue()
+
+    def test_bundled_client_fallback_requests_only_calendar(self):
+        # DEFAULT_CLIENT is a fake fixture; never open the real bundled client.
+        default = self.client_file("bundled-fixture.json", "bundled-id")
+        self.write_json(google.config_path(), {"keep": "other setting"})
+        mine, query, output = self.connect_oauth(default)
+        self.assertEqual(mine, ["nate@example.com"])
+        self.assertEqual(query["client_id"], ["bundled-id"])
+        self.assertEqual(query["scope"], [CAL_SCOPE])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertIn("read-only Calendar access", output)
+        self.assertNotIn("Gmail", output)
+        self.assertEqual(self.read_json(google.config_path()), {"keep": "other setting", "my_emails": mine})
+        token = self.read_json(google.token_path())
+        self.assertEqual((token["client_id"], token["scope"]), ("bundled-id", CAL_SCOPE))
+        self.assertEqual(stat.S_IMODE(os.stat(google.token_path()).st_mode), 0o600)
+        self.assertTrue(all(url == TOKEN or url == google.CAL + "calendars/primary" for url, *_ in self.calls))
+
+    def test_credentials_override_wins_and_is_reused(self):
+        default = self.client_file("bundled-fixture.json", "bundled-id")
+        override = self.client_file("custom-fixture.json", "custom-id", kind="web")
+        self.write_json(google.config_path(), {"google_credentials": default, "keep": True})
+        for explicit in (override, None):
+            with self.subTest(explicit=explicit):
+                _, query, _ = self.connect_oauth(default, explicit)
+                self.assertEqual(query["client_id"], ["custom-id"])
+                self.assertEqual(query["scope"], [CAL_SCOPE])
+                cfg = self.read_json(google.config_path())
+                self.assertEqual(cfg["google_credentials"], override)
+                self.assertTrue(cfg["keep"])
+                self.assertEqual(self.read_json(google.token_path())["client_id"], "custom-id")
+
+    def test_meetings_pagination_sort_and_exact_seven_day_window(self):
+        self.connected()
+        lower, upper = NOW - 7 * 86400, NOW + 7 * 86400
+        first = [ev("future", NOW + 86400, NOW + 90000), ev("past", NOW - 86400, NOW - 80000),
+                 ev("overlap", lower - 100, lower + 100), ev("too-old", lower - 100, lower),
+                 ev("too-new", upper, upper + 100)]
+        second = [ev("z", summary="Same"), ev("a", summary="Same")]
+        self.routes[EVENTS] = lambda u, p, d: ({"items": first, "nextPageToken": "page-2"}
+                                              if not p.get("pageToken") else {"items": second})
+        meetings = google.meetings(now=NOW)
+        self.assertEqual([e["id"] for e in meetings], ["overlap", "past", "a", "z", "future"])
+        requests = self.calendar_calls()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0][1], {"timeMin": rfc(lower), "timeMax": rfc(upper), "singleEvents": "true",
+                                          "orderBy": "startTime", "maxResults": 2500})
+        self.assertEqual(requests[1][1], dict(requests[0][1], pageToken="page-2"))
+        first.reverse()
+        second.reverse()
+        self.assertEqual(google.meetings(now=NOW), meetings)
+
+    def test_meetings_custom_days_default_clock_and_invalid_windows(self):
+        self.connected()
+        self.calendar([ev("live")])
+        with mock.patch.object(google.time, "time", return_value=NOW):
+            self.assertEqual(google.meetings(days=2)[0]["id"], "live")
+        query = self.calendar_calls()[0][1]
+        self.assertEqual((query["timeMin"], query["timeMax"]), (rfc(NOW - 2 * 86400), rfc(NOW + 2 * 86400)))
+        self.calls.clear()
+        for days, now in ((0, NOW), (-1, NOW), (None, NOW), (float("inf"), NOW), (float("nan"), NOW),
+                          (1, "invalid"), (1, float("nan"))):
+            with self.subTest(days=days, now=now):
+                self.assertEqual(google.meetings(days=days, now=now), [])
+        self.assertEqual(self.calls, [])
+
+    def test_invalid_events_do_not_hide_valid_entries(self):
+        self.connected()
+        bad = [None, [], "wrong", {}, ev("cancelled", status="cancelled"),
+               ev("declined", attendees=[{"self": True, "responseStatus": "declined"}]),
+               ev("day", start={"date": "2026-10-23"}, end={"date": "2026-10-24"}),
+               ev("bad-start", start={"dateTime": "not-a-date"}), ev("no-end", end=None),
+               ev("bad-attendees", attendees={"email": "a@example.com"}),
+               ev("naive", start={"dateTime": "2026-10-23T10:00:00"}),
+               ev("backwards", NOW + 100, NOW - 100), ev("empty", NOW, NOW), dict(ev("missing-id"), id=None)]
+        self.calendar(bad + [ev("valid")])
+        self.assertEqual([e["id"] for e in google.meetings(now=NOW)], ["valid"])
+        self.assertEqual(google.current_event(NOW)["id"], "valid")
+
+    def test_normalized_event_contract_and_description(self):
+        self.connected()
+        raw = ev("details", attendees=[
+            {"email": " Ann@Acme.com ", "displayName": "Ann Lee", "responseStatus": "declined"},
+            {"email": "room@resource.calendar.google.com", "resource": True}, None, {"email": 42},
+            {"email": ""}, {"email": "bob@acme.com"}, {"email": "Nate@Example.com", "self": True}],
+            description="<p>Agenda &amp; notes</p>\n<b>Second topic</b>")
+        self.routes[EVENTS + "/details"] = raw
+        self.assertEqual(google.event("details"), {
+            "id": "details", "title": "Event details", "start": NOW - 60, "end": NOW + 1800, "meet": None,
+            "description": "Agenda & notes Second topic", "attendees": [
+                {"email": "ann@acme.com", "name": "Ann Lee", "self": False},
+                {"email": "bob@acme.com", "name": "", "self": False},
+                {"email": "nate@example.com", "name": "", "self": True}]})
+        raw["description"] = "long " * 500
+        self.assertEqual(len(google.event("details")["description"]), 1200)
+        raw.update(description=[], summary=None, conferenceData=["bad"], location=42)
+        result = google.event("details")
+        self.assertEqual((result["title"], result["description"], result["meet"]), ("", "", None))
+        raw["start"] = {"dateTime": datetime.fromtimestamp(NOW - 60, timezone(timedelta(hours=-4))).isoformat()}
+        self.assertEqual(google.event("details")["start"], NOW - 60)
+
+    def test_meet_and_zoom_links_and_fallback_precedence(self):
+        self.connected()
+        meet = "https://meet.google.com/abc-defg-hij"
+        zoom = "https://us02web.zoom.us/j/123?pwd=secret&from=calendar"
+        video = {"entryPoints": [None, {"entryPointType": "phone", "uri": "tel:+1"},
+                                  {"entryPointType": "video", "uri": zoom}]}
+        cases = [({"hangoutLink": meet, "conferenceData": video}, meet),
+                 ({"conferenceData": video, "location": meet}, zoom),
+                 ({"location": "Join Zoom: (" + zoom + ").", "description": meet}, zoom),
+                 ({"description": '<p><a href="' + zoom.replace("&", "&amp;") + '">Join</a></p>'}, zoom),
+                 ({"description": "Join " + meet + "."}, meet),
+                 ({"location": "https://zoom.us.evil.example/j/1 https://example.com/", "description": meet}, meet),
+                 ({"location": "https://agency.zoomgov.com/j/123"}, "https://agency.zoomgov.com/j/123"),
+                 ({"hangoutLink": "javascript:bad", "conferenceData": {"entryPoints": "invalid"},
+                   "description": meet}, meet),
+                 ({"conferenceData": {"entryPoints": [{"entryPointType": "video", "uri": "https://video.example/join"}]}},
+                  "https://video.example/join"), ({"location": "Room", "description": "No link"}, None)]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                self.routes[EVENTS + "/link"] = ev("link", **fields)
+                self.assertEqual(google.event("link")["meet"], expected)
+
+    def test_current_event_prefers_live_then_video_then_nearest(self):
+        self.connected()
+        cases = [([ev("upcoming", NOW + 300, NOW + 2100, hangoutLink="https://meet.google.com/upcoming"),
+                   ev("live", NOW - 600, NOW + 1200)], "live"),
+                 ([ev("plain", NOW - 300, NOW + 1500),
+                   ev("video", NOW - 400, NOW + 1500, location="https://zoom.us/j/123")], "video"),
+                 ([ev("far", NOW + 800, NOW + 2000), ev("near", NOW + 120, NOW + 2000)], "near"),
+                 ([ev("ended", NOW - 1800, NOW - 599)], "ended"),
+                 ([ev("too-old", NOW - 1800, NOW - 600), ev("too-new", NOW + 900, NOW + 1200)], None),
+                 ([ev("z"), ev("a")], "a"), ([], None)]
+        for items, expected in cases:
+            with self.subTest(expected=expected):
+                self.calendar(items)
+                self.assertEqual((google.current_event(NOW, app="Zoom") or {}).get("id"), expected)
+        query = self.calendar_calls()[-1][1]
+        self.assertEqual((query["timeMin"], query["timeMax"]), (rfc(NOW - 600), rfc(NOW + 900)))
+
+    def test_current_event_checks_later_pages(self):
+        self.connected()
+        self.routes[EVENTS] = lambda u, p, d: ({"items": [ev("upcoming", NOW + 60, NOW + 1200)], "nextPageToken": "2"}
+                                              if not p.get("pageToken") else {"items": [ev("live")]})
+        self.assertEqual(google.current_event(NOW)["id"], "live")
+        self.assertEqual(len(self.calendar_calls()), 2)
+
+    def test_event_fetches_encoded_id_without_time_restriction(self):
+        self.connected()
+        event_id = "recurring/id?date=foo"
+        url = EVENTS + "/" + urllib.parse.quote(event_id, safe="")
+        self.routes[url] = ev(event_id, NOW + 90 * 86400, NOW + 90 * 86400 + 1800)
+        self.assertEqual(google.event(event_id)["id"], event_id)
+        self.assertEqual(self.calls[-1][:2], (url, None))
+        self.calls.clear()
+        for invalid in (None, "", "  ", 42):
+            self.assertIsNone(google.event(invalid))
+        self.assertEqual(self.calls, [])
+
+    def test_event_rejects_invalid_cancelled_declined_and_all_day(self):
+        self.connected()
+        for response in (None, [], {}, ev("id", status="cancelled"),
+                         ev("id", attendees=[{"self": True, "responseStatus": "declined"}]),
+                         ev("id", start={"date": "2026-10-23"}, end={"date": "2026-10-24"}),
+                         ev("id", end={"dateTime": "broken"}), RuntimeError("404")):
+            with self.subTest(response=response):
+                self.routes[EVENTS + "/id"] = response
+                self.assertIsNone(google.event("id"))
+
+    def test_failed_or_malformed_list_responses_are_quiet(self):
+        self.connected()
+        for response in (RuntimeError("503"), None, [], "invalid", {"items": "invalid"}, {"nextPageToken": 42}):
+            with self.subTest(response=response):
+                self.routes[EVENTS] = response
+                self.assertEqual(google.meetings(now=NOW), [])
+                self.assertIsNone(google.current_event(NOW))
+        self.routes[EVENTS] = {"items": [ev("live")], "nextPageToken": "repeated"}
+        self.calls.clear()
+        self.assertEqual(google.meetings(now=NOW), [])
+        self.assertEqual(len(self.calendar_calls()), 2)
+        self.routes[EVENTS] = lambda u, p, d: ({"items": [ev("live")], "nextPageToken": "2"}
+                                              if not p.get("pageToken") else RuntimeError("page 2 failed"))
+        self.assertEqual(google.meetings(now=NOW), [])
+        self.assertIsNone(google.current_event(NOW))
+
+    def test_disabled_and_failed_refresh_are_quiet(self):
+        self.connected()
+        self.calendar([ev("live")])
+        with mock.patch.dict(os.environ, {"CALLREC_NO_GOOGLE": "1"}):
+            self.assertFalse(google.connected())
+            self.assertIsNone(google.access_token())
+            self.assertEqual(google.meetings(now=NOW), [])
+            self.assertIsNone(google.current_event(NOW))
+            self.assertIsNone(google.event("live"))
+            self.assertEqual(self.calls, [])
+        self.routes[TOKEN] = RuntimeError("invalid_grant")
+        self.assertIsNone(google.access_token())
+        self.assertEqual(google.meetings(now=NOW), [])
+        self.assertIsNone(google.current_event(NOW))
+        self.assertIsNone(google.event("live"))
+
+    def test_disconnect_removes_only_temporary_token(self):
+        self.connected()
+        google.access_token()
+        with redirect_stdout(io.StringIO()):
+            google.disconnect()
+        self.assertFalse(os.path.exists(google.token_path()))
+        self.assertFalse(google.connected())
+        self.assertEqual(google._cache, {"token": None, "exp": 0.0, "refresh": None})
+        self.assertTrue(os.path.exists(google.config_path()))
 
 
-google._http = fake_http
-ROUTES["oauth2.googleapis.com/token"] = {"access_token": "AT1", "expires_in": 3600}
-
-# ---- not connected: everything degrades quietly
-check("not connected -> connected() False", google.connected() is False)
-check("not connected -> current_event None", google.current_event(NOW) is None)
-check("not connected -> recent_threads ''", google.recent_threads(["a@acme.com"]) == "")
-check("not connected -> emails_for_names {}", google.emails_for_names(["Ann Lee"]) == {})
-check("not connected -> no HTTP at all", calls == [])
-
-# ---- connected: token file + my emails in config
-json.dump({"client_id": "cid", "client_secret": "sec", "token_uri": "https://oauth2.googleapis.com/token",
-           "refresh_token": "RT", "scope": " ".join(google.SCOPES)}, open(google.token_path(), "w"))
-json.dump({"my_emails": ["Nate@Example.com"]}, open(os.environ["CALLREC_CONFIG"], "w"))
-check("token file -> connected", google.connected())
-check("me() lower-cases my_emails", google.me() == ["nate@example.com"])
-
-# token refresh caching
-calls.clear()
-t1, t2 = google.access_token(), google.access_token()
-check("access token refreshed once, then cached", t1 == t2 == "AT1"
-      and sum(1 for c in calls if "token" in c[0]) == 1 and calls[0][2]["grant_type"] == "refresh_token")
-google._cache["exp"] = time.time() + 30  # within a minute of expiry -> refresh again
-ROUTES["oauth2.googleapis.com/token"] = {"access_token": "AT2", "expires_in": 3600}
-check("near-expiry token is refreshed", google.access_token() == "AT2")
-
-
-# ---- calendar choice
-def ev(id_, start, end, meet=False, declined=False, all_day=False, attendees=None, status="confirmed", conf=False):
-    e = {"id": id_, "summary": f"Event {id_}", "status": status}
-    if all_day:
-        e["start"], e["end"] = {"date": "2026-10-23"}, {"date": "2026-10-24"}
-    else:
-        e["start"], e["end"] = {"dateTime": rfc(start)}, {"dateTime": rfc(end)}
-    if meet:
-        e["hangoutLink"] = f"https://meet.google.com/{id_}"
-    if conf:
-        e["conferenceData"] = {"entryPoints": [{"entryPointType": "phone", "uri": "tel:+1"},
-                                               {"entryPointType": "video", "uri": f"https://zoom.us/j/{id_}"}]}
-    att = list(attendees or [])
-    att.append({"email": "nate@example.com", "self": True, "responseStatus": "declined" if declined else "accepted"})
-    e["attendees"] = att
-    return e
-
-
-def cal(items):
-    ROUTES["calendars/primary/events"] = {"items": items}
-
-
-cal([ev("upcoming", NOW + 300, NOW + 2100, meet=True), ev("live", NOW - 600, NOW + 1200)])
-check("in-progress beats upcoming (even one with a Meet link)", (google.current_event(NOW) or {}).get("id") == "live")
-cal([ev("plain", NOW - 300, NOW + 1500), ev("withmeet", NOW - 120, NOW + 1500, meet=True)])
-check("among in-progress, the one with a Meet link wins", (google.current_event(NOW) or {}).get("id") == "withmeet")
-cal([ev("far", NOW + 800, NOW + 2000), ev("near", NOW + 120, NOW + 2000)])
-check("among upcoming, nearest start wins", (google.current_event(NOW) or {}).get("id") == "near")
-cal([ev("no", NOW - 300, NOW + 1500, declined=True), ev("day", 0, 0, all_day=True),
-     ev("gone", NOW - 300, NOW + 1500, status="cancelled")])
-check("declined, all-day and cancelled events skipped -> None", google.current_event(NOW) is None)
-cal([])
-check("no events -> None", google.current_event(NOW) is None)
-cal([ev("z", NOW - 60, NOW + 1800, conf=True, attendees=[
-    {"email": "Ann@Acme.com", "displayName": "Ann Lee", "responseStatus": "accepted"},
-    {"email": "room-1@resource.calendar.google.com", "displayName": "Room 1", "resource": True},
-    {"email": "bob@acme.com"}])])
-e = google.current_event(NOW)
-check("event fields: title, start/end epoch, video link from conferenceData",
-      e and e["title"] == "Event z" and abs(e["start"] - (NOW - 60)) < 1 and e["meet"] == "https://zoom.us/j/z")
-check("attendees parsed: emails lower-cased, names kept, self flagged, resource rooms dropped",
-      e and e["attendees"] == [{"email": "ann@acme.com", "name": "Ann Lee", "self": False},
-                               {"email": "bob@acme.com", "name": "", "self": False},
-                               {"email": "nate@example.com", "name": "", "self": True}])
-q = [c for c in calls if "events" in c[0]][-1][1]
-check("calendar query window is [now-10 min, now+15 min], single events", q["timeMin"] == rfc(NOW - 600)
-      and q["timeMax"] == rfc(NOW + 900) and q["singleEvents"] == "true")
-check("bearer token sent", [c for c in calls if "events" in c[0]][-1][3] == {"Authorization": "Bearer AT2"})
-ROUTES["calendars/primary/events"] = RuntimeError("HTTP 500")
-check("calendar HTTP error -> None", google.current_event(NOW) is None)
-
-# ---- gmail threads
-ROUTES[google.GMAIL + "threads/"] = lambda u, p, d: {"messages": [{"payload": {"headers": [
-    {"name": "Subject", "value": "Re: Quote for " + u.rsplit("/", 1)[1]}]}}]}
-ROUTES[google.GMAIL + "threads"] = {"threads": [{"id": "t1", "snippet": "Thanks &amp; see you   Thursday"},
-                                                 {"id": "t2", "snippet": "Here is the rent roll"}]}
-calls.clear()
-txt = google.recent_threads(["ann@acme.com", "NATE@example.com", "ann@acme.com"])
-check("recent_threads formats subject: snippet lines (entities unescaped)",
-      txt == "Recent email threads with the attendees:\n- Re: Quote for t1: Thanks & see you Thursday\n- Re: Quote for t2: Here is the rent roll")
-lq = [c for c in calls if c[0] == google.GMAIL + "threads"][0][1]
-check("my own address excluded from the query, duplicates collapsed",
-      "nate@example.com" not in lq["q"] and lq["q"].count("ann@acme.com") == 2 and "newer_than:30d" in lq["q"])
-check("only my own address -> '' and no request", google.recent_threads(["nate@example.com"]) == "")
-ROUTES[google.GMAIL + "threads"] = {"threads": [{"id": f"x{i}", "snippet": "word " * 200} for i in range(5)]}
-big = google.recent_threads(["ann@acme.com"])
-check("recent_threads capped at 1500 chars", 0 < len(big) <= 1500 and big.endswith("…"))
-ROUTES[google.GMAIL + "threads"] = {"threads": [{"id": f"y{i}", "snippet": "s"} for i in range(9)]}
-check("at most max_threads threads", google.recent_threads(["ann@acme.com"], max_threads=3).count("\n- ") == 3)
-ROUTES[google.GMAIL + "threads"] = {}
-check("no threads -> ''", google.recent_threads(["ann@acme.com"]) == "")
-ROUTES[google.GMAIL + "threads"] = RuntimeError("HTTP 403")
-check("gmail HTTP error -> ''", google.recent_threads(["ann@acme.com"]) == "")
-
-# ---- names -> emails
-FROM = {"m1": '"Ann Lee" <Ann@Acme.com>', "m2": "Someone Else <x@y.com>", "m3": "Bob Ray <bob@beta.io>",
-        "m4": "Nate G <nate@example.com>"}
-ROUTES[google.GMAIL + "messages/"] = lambda u, p, d: {"payload": {"headers": [{"name": "From", "value": FROM[u.rsplit("/", 1)[1]]}]}}
-
-
-def msgs(u, p, d):
-    if '"Ann Lee"' in p["q"]:
-        return {"messages": [{"id": "m2"}, {"id": "m1"}]}
-    if '"Bob Ray"' in p["q"]:
-        return {"messages": [{"id": "m3"}]}
-    if '"Nate G"' in p["q"]:
-        return {"messages": [{"id": "m4"}]}
-    if '"Ann Smith"' in p["q"] or '"Ann"' in p["q"]:
-        return {"messages": [{"id": "m1"}]}
-    if '"Boom"' in p["q"]:
-        raise RuntimeError("HTTP 500")
-    return {}
-
-
-ROUTES[google.GMAIL + "messages"] = msgs
-got = google.emails_for_names(["Ann Lee", "Bob Ray", "Nobody Here", "Nate G", "Boom"])
-check("emails_for_names: From: matched on the name, own address and errors skipped",
-      got == {"Ann Lee": "ann@acme.com", "Bob Ray": "bob@beta.io"})
-check("emails_for_names: a full name needs every word in the sender's name (Ann Smith is not Ann Lee)",
-      google.emails_for_names(["Ann Smith"]) == {} and google.emails_for_names(["Ann"]) == {"Ann": "ann@acme.com"})
-check("emails_for_names respects max_names", len(google.emails_for_names(["Ann Lee", "Bob Ray"], max_names=1)) == 1)
-
-# ---- CALLREC_NO_GOOGLE and a failing token refresh
-os.environ["CALLREC_NO_GOOGLE"] = "1"
-calls.clear()
-check("CALLREC_NO_GOOGLE disables everything", not google.connected() and google.current_event(NOW) is None
-      and google.recent_threads(["ann@acme.com"]) == "" and calls == [])
-del os.environ["CALLREC_NO_GOOGLE"]
-google._cache.update(token=None, exp=0)
-ROUTES["oauth2.googleapis.com/token"] = RuntimeError("invalid_grant")
-cal([ev("live", NOW - 600, NOW + 1200)])
-check("refresh failure -> None, not an exception", google.access_token() is None and google.current_event(NOW) is None)
-st = google.status()
-check("status reports connection, emails, scopes", st["connected"] and st["emails"] == ["nate@example.com"]
-      and len(st["scopes"]) == 2)
-google.disconnect()
-check("disconnect removes the token", not os.path.exists(google.token_path()) and not google.connected())
-
-shutil.rmtree(TMP, ignore_errors=True)
-print(f"\n{'ALL PASSED' if not FAILS else str(len(FAILS)) + ' FAILED'}")
-sys.exit(1 if FAILS else 0)
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

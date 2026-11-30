@@ -232,7 +232,7 @@ def checks(now=None, claude=None, which=shutil.which, keys=None, vmic_dir=HAL_DR
 
     g = google.connected()
     out.append(item("google", "Google connected", "ok" if g else "optional", False,
-                    (", ".join(google.me()) or "connected") if g else "optional: names calls from your calendar",
+                    (", ".join(google.me()) or "connected") if g else "optional: links calls to read-only Calendar meetings",
                     "" if g else "callrec google connect", None if g else fix("Connect…", "cli", ["google", "connect"])))
 
     v = os.path.isdir(vmic_dir)
