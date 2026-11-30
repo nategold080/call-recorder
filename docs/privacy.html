@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="How Nate's Call Recorder accesses, uses, stores, and shares data.">
+  <title>Privacy Policy | Nate's Call Recorder</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1d2923; background: #f7f8f4; }
+    * { box-sizing: border-box; }
+    body { margin: 0; line-height: 1.7; }
+    a { color: #175c43; text-underline-offset: 0.18em; }
+    a:hover { color: #0b3627; }
+    a:focus-visible { outline: 3px solid #4a9271; outline-offset: 4px; }
+    .wrap { width: min(100% - 3rem, 760px); margin: 0 auto; }
+    header { border-bottom: 1px solid #dce4dc; }
+    header .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1.5rem; padding: 1.25rem 0; }
+    .brand { color: #1d2923; font-weight: 700; text-decoration: none; }
+    nav { display: flex; flex-wrap: wrap; gap: 1.25rem; font-size: 0.94rem; }
+    main { padding: 3.5rem 0 4rem; }
+    .eyebrow { margin: 0 0 0.7rem; color: #286b4f; font-size: 0.78rem; font-weight: 750; letter-spacing: 0.1em; text-transform: uppercase; }
+    h1 { margin: 0 0 1rem; font-size: clamp(2.3rem, 6vw, 3.25rem); letter-spacing: -0.04em; line-height: 1.12; }
+    h2 { margin: 2.2rem 0 0.55rem; font-size: 1.25rem; line-height: 1.3; }
+    p { margin: 0 0 1rem; }
+    li { margin-bottom: 0.55rem; }
+    code { overflow-wrap: anywhere; font-size: 0.92em; }
+    .notice { padding: 1rem 1.1rem; border-left: 3px solid #4a9271; background: #edf3ec; }
+    footer { border-top: 1px solid #dce4dc; color: #58695e; font-size: 0.9rem; }
+    footer .wrap { padding: 1.5rem 0 2rem; }
+    @media (max-width: 480px) { main { padding-top: 2.5rem; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="index.html">Nate's Call Recorder</a>
+      <nav aria-label="Site navigation"><a href="index.html">Home</a><a href="terms.html">Terms</a></nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <p class="eyebrow">Nate's Call Recorder</p>
+    <h1>Privacy policy</h1>
+    <p>Nate's Call Recorder is a macOS app developed by Nathan Goldberg for a private pilot. This policy describes the Calendar-only pilot version and how it handles your information.</p>
+    <p class="notice">Older code also requested Gmail read access and could use email headers for contact matching and email subjects and snippets as summary context. Do not connect that version. Revoke any older, broader Google grant before connecting the Calendar-only version.</p>
+
+    <h2>Information the app accesses</h2>
+    <p>The app records your microphone and system audio, including other sounds playing on your Mac. It creates transcripts, notes, summaries, and call metadata. With your permission, it can also read participant names and mute state from the call window.</p>
+    <p>Google Calendar connection is optional. The Calendar-only version requests only <code>https://www.googleapis.com/auth/calendar.readonly</code>. It reads your primary calendar's ID, which can be your email address, and recent and upcoming events to show meetings and connect recordings to them. Event information can include IDs, titles, times, locations, attendees' names and email addresses, video links, and descriptions. The app shortens descriptions used as context. The scope permits broader read access than these uses; the app does not create or edit events.</p>
+
+    <h2>How information is used and stored</h2>
+    <p>Recordings and Whisper transcription run locally on your Mac. Audio, transcripts, summaries, and call metadata are stored in your local call library, normally at <code>~/call-recorder/</code>. The Google token is normally stored in <code>~/.config/call-recorder/google_token.json</code> with owner-only file permissions. Your settings may use different locations.</p>
+    <p>Calendar details help identify calls, show meetings, and match or file notes to projects you register. The app sends tokens to Google's services to authenticate and refresh access. It does not send Google tokens or calendar data to a server run by Nathan Goldberg.</p>
+
+    <h2>Sharing and service providers</h2>
+    <p>The developer does not sell your data. Some features can send or make call and calendar information available to others:</p>
+    <ul>
+      <li>When summaries are enabled and Claude Code is available and signed in, the app sends transcript text, typed notes, and available calendar and project context through your Claude account. Summaries are enabled by default; you can turn them off in the app's settings.</li>
+      <li>Live Assist is off by default. If enabled, it can send speech-derived text and context, including calendar details, to Claude. It can also send speech-derived text and prepared card information to a configured decision service such as OpenAI, OpenRouter, or TypeSafe.</li>
+      <li>Notes and selected metadata filed into a project can be seen by people or services with access to that folder. Registered project hooks can also receive meeting titles and attendee details for matching before a call is filed, even if it remains personal. Hooks run with your permissions; hooks, sync tools, and backups may copy or upload information. Review a project before registering it.</li>
+    </ul>
+    <p>The services and accounts you choose have their own data-handling terms. Audio transcription remains local.</p>
+    <p>Nate's Call Recorder's use and transfer of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the <a href="https://developers.google.com/terms/api-services-user-data-policy#limited-use">Limited Use requirements</a>.</p>
+
+    <h2>Retention and deletion</h2>
+    <p>The app does not automatically expire recordings. To delete a call, stop recording, wait for processing to finish, and delete its folder from the call library, then run <code>callrec library</code> to rebuild the local index. Delete copies in project folders, exports, and backups separately. Removing local files does not remove content already sent to a provider or collaborator; check with that provider or collaborator about its copies.</p>
+    <p>To disconnect Google, run <code>callrec google disconnect</code> to delete the local token. Also <a href="https://myaccount.google.com/permissions">revoke the app's access in your Google Account</a>; disconnecting alone does not revoke Google's authorization. Neither action deletes calendar details already saved in call files or shared through the features above. To delete saved account details and settings as well, remove the app's configuration directory, normally <code>~/.config/call-recorder/</code>, when you no longer need them.</p>
+
+    <h2>Recording consent</h2>
+    <p>You are responsible for obtaining any consent required to record and for following the laws that apply to your calls. The app does not announce recording or obtain consent for you. Ask everyone before recording and explain any planned AI processing or sharing.</p>
+
+    <h2>Contact</h2>
+    <p>Contact Nathan Goldberg at <a href="mailto:nathanmauricegoldberg@gmail.com">nathanmauricegoldberg@gmail.com</a>.</p>
+  </main>
+  <footer><div class="wrap"><a href="index.html">Home</a> &middot; <a href="terms.html">Terms</a></div></footer>
+</body>
+</html>

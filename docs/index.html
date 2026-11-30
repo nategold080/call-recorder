@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A private-pilot macOS call recorder that keeps recordings on your Mac and organizes notes for your projects.">
+  <title>Nate's Call Recorder</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1d2923; background: #f7f8f4; }
+    * { box-sizing: border-box; }
+    body { margin: 0; line-height: 1.65; }
+    a { color: #175c43; text-underline-offset: 0.18em; }
+    a:hover { color: #0b3627; }
+    a:focus-visible { outline: 3px solid #4a9271; outline-offset: 4px; }
+    .wrap { width: min(100% - 3rem, 760px); margin: 0 auto; }
+    header { border-bottom: 1px solid #dce4dc; }
+    header .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1.5rem; padding: 1.25rem 0; }
+    .brand { color: #1d2923; font-weight: 700; text-decoration: none; }
+    nav { display: flex; flex-wrap: wrap; gap: 1.25rem; font-size: 0.94rem; }
+    main { padding: 4.5rem 0 4rem; }
+    .eyebrow { margin: 0 0 1rem; color: #286b4f; font-size: 0.78rem; font-weight: 750; letter-spacing: 0.1em; text-transform: uppercase; }
+    h1 { max-width: 17ch; margin: 0 0 1.25rem; font-size: clamp(2.5rem, 7vw, 4rem); letter-spacing: -0.045em; line-height: 1.08; }
+    .lead { max-width: 58ch; margin: 0; color: #45564c; font-size: 1.18rem; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; margin: 2rem 0 3.5rem; }
+    .button { display: inline-block; padding: 0.7rem 1.1rem; border-radius: 0.45rem; background: #175c43; color: white; font-weight: 650; text-decoration: none; }
+    .button:hover { background: #0b3627; color: white; }
+    .details { border-top: 1px solid #dce4dc; padding-top: 1.5rem; }
+    h2 { margin: 1.25rem 0 0.35rem; font-size: 1.17rem; }
+    p { margin: 0 0 1rem; }
+    footer { border-top: 1px solid #dce4dc; color: #58695e; font-size: 0.9rem; }
+    footer .wrap { padding: 1.5rem 0 2rem; }
+    @media (max-width: 480px) { main { padding-top: 3rem; } .actions { margin-bottom: 2.5rem; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="index.html">Nate's Call Recorder</a>
+      <nav aria-label="Site navigation"><a href="privacy.html">Privacy</a><a href="terms.html">Terms</a></nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <p class="eyebrow">A private pilot for macOS</p>
+    <h1>Make room for the conversation.</h1>
+    <p class="lead">Nate's Call Recorder records calls on your Mac, turns them into useful notes, and keeps them connected to the projects they belong to.</p>
+    <div class="actions">
+      <a class="button" href="https://github.com/nategold080/call-recorder">View the repository</a>
+      <a href="privacy.html">Read the privacy policy</a>
+    </div>
+    <div class="details">
+      <h2>Record locally</h2>
+      <p>The app records your microphone and call audio on your Mac without a bot joining the meeting. Whisper transcribes the audio locally; optional summaries use your Claude account.</p>
+      <h2>Keep projects in context</h2>
+      <p>File call notes in your project folders so the agents working in those projects can use them for follow-ups. The app does not draft or send email. The Calendar-only pilot can also show meetings and link recordings to events with read-only Google Calendar access.</p>
+      <h2>Made for a small pilot</h2>
+      <p>The app is being shared with a private group of pilot users. The repository may require an invitation. Developed by Nathan Goldberg.</p>
+    </div>
+  </main>
+  <footer><div class="wrap">Questions? <a href="mailto:nathanmauricegoldberg@gmail.com">nathanmauricegoldberg@gmail.com</a></div></footer>
+</body>
+</html>

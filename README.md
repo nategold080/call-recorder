@@ -1,5 +1,7 @@
 # Nate's Call Recorder
 
+Public site: [nategold080.github.io/call-recorder](https://nategold080.github.io/call-recorder/).
+
 A botless call recorder for macOS. It records your microphone and the call audio (system output) as two separate
 tracks on your Mac, so nothing joins the call. Afterwards it transcribes them locally with Whisper, labels who said
 what (you, and everyone else on the call), optionally summarises the call with Claude Sonnet through your own
