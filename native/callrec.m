@@ -1037,6 +1037,7 @@ static int cmd_permissions(void) {
 - (void)call:(NSArray *)args then:(void (^)(NSString *out, int code))done;
 - (void)call:(NSArray *)args input:(NSString *)input then:(void (^)(NSString *out, int code))done;
 - (NSString *)audioDir;
+- (NSDictionary *)metaFor:(NSString *)sid;
 - (void)showSetup;
 - (NSView *)setupContent;
 - (void)openAppURL:(NSURL *)url;
@@ -2664,7 +2665,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   double assistBusy;        // host_now() when a `callrec assist on/off` started, 0 when none runs
   Assist *assist;           // the live assist panel, hotkeys and socket (armed only while it runs for this recording)
   SetupWindow *setup;       // Setup Checklist… (callrec doctor)
-  AppWindow *mainWindow;    // Calls / Prep; closes back to the menu bar without stopping recording
+  AppWindow *mainWindow;    // Calls / Meetings / Prep; closes back to the menu bar without stopping recording
 }
 
 - (NSString *)cfgPath {
@@ -2801,6 +2802,7 @@ static NSInteger num(id v, NSInteger d) { return [v respondsToSelector:@selector
   for (NSURL *u in urls) {
     if (![u.scheme isEqual:@"callrec"]) continue;
     if ([u.host isEqual:@"setup"]) { [self showSetup]; continue; }
+    if ([u.host isEqual:@"meetings"]) { [mainWindow showMeetings]; continue; }
     NSString *sid = [u.path stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
     [mainWindow openCall:sid.length ? sid : nil];
   }
@@ -2907,7 +2909,8 @@ static BOOL pid_alive(id v) {
 - (NSString *)titleForCall:(NSString *)sid {  // "Acme · Today at 2:10 PM · 24 min"
   NSDictionary *m = sid ? [self metaFor:sid] : nil;
   if (!m) return nil;
-  NSString *who = [m[@"key"] isEqual:@"personal"] ? @"Personal" : S(m[@"label"]) ?: S(m[@"key"]) ?: S(D(m[@"event"])[@"title"]) ?: @"Unfiled";
+  NSString *eventTitle = S(D(m[@"event"])[@"title"]);
+  NSString *who = [m[@"key"] isEqual:@"personal"] ? eventTitle ?: @"Personal" : S(m[@"label"]) ?: S(m[@"key"]) ?: eventTitle ?: @"Unfiled";
   static NSDateFormatter *f;
   if (!f) { f = [NSDateFormatter new]; f.dateStyle = NSDateFormatterMediumStyle; f.timeStyle = NSDateFormatterShortStyle; f.doesRelativeDateFormatting = YES; }
   NSMutableArray *parts = [NSMutableArray arrayWithObject:who];
@@ -2964,6 +2967,7 @@ static BOOL pid_alive(id v) {
   [m addItem:NSMenuItem.separatorItem];
 
   add(m, @"Open Call Library", @selector(openLibrary), @"l");
+  add(m, @"Meetings…", @selector(showMeetings), nil);
   add(m, @"Prep Cards & Terms…", @selector(prepUI), nil);
   [setup refresh];  // async: the count below is from the previous check
   add(m, setup.missing > 0 ? [NSString stringWithFormat:@"Setup Checklist (%ld to Fix)…", (long)setup.missing] : @"Setup Checklist…",
@@ -3108,6 +3112,7 @@ static BOOL pid_alive(id v) {
 // Every call entry point (recent calls and post-call offers too) shares the app's library window.
 - (void)openCallId:(NSString *)sid { [mainWindow openCall:sid]; }
 - (void)openLibrary { [self openCallId:nil]; }
+- (void)showMeetings { [mainWindow showMeetings]; }
 - (void)openCall:(NSMenuItem *)i { [self openCallId:i.representedObject]; }
 - (void)viewLast { [self hidePanel]; [self openCallId:S(D(state[@"last"])[@"id"])]; }
 - (void)resetAssistPanel { [assist resetPanel]; }

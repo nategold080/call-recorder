@@ -1,6 +1,7 @@
-// The app's Calls / Prep window. Included after Bar and SetupWindow are declared in callrec.m.
+// The app's Calls / Meetings / Prep window. Included after Bar and SetupWindow are declared in callrec.m.
 // Recording and Live Assist remain owned by Bar; this window only owns its local Prep server.
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 
@@ -34,10 +35,72 @@ static BOOL app_loopback_url(NSURL *url) {
   return ([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) &&
     ([host isEqual:@"127.0.0.1"] || [host isEqual:@"localhost"] || [host isEqual:@"::1"] || [host isEqual:@"[::1]"]);
 }
+static BOOL app_library_file(NSURL *url, NSString *audioDir) {
+  return app_local_file(url, audioDir) && [app_resolved_path(url.path)
+      isEqual:app_resolved_path([audioDir stringByAppendingPathComponent:@"index.html"])];
+}
+static BOOL app_call_id(id value) {
+  NSString *sid = S(value);
+  return sid.length == 17 && [sid rangeOfString:@"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$"
+      options:NSRegularExpressionSearch].location == 0;
+}
+static BOOL app_external_web_url(NSURL *url) {
+  NSString *scheme = url.scheme.lowercaseString;
+  return ([scheme isEqual:@"https"] || [scheme isEqual:@"http"]) && url.host.length && !url.user && !url.password;
+}
+static BOOL app_same_prep_origin(NSURL *url, NSURL *origin) {
+  return app_loopback_url(url) && app_loopback_url(origin) &&
+      [url.scheme.lowercaseString isEqual:origin.scheme.lowercaseString] &&
+      [url.host.lowercaseString isEqual:origin.host.lowercaseString] &&
+      (url.port == origin.port || [url.port isEqual:origin.port]);
+}
+static NSArray<NSString *> *app_project_choices(NSArray *projects) {
+  NSMutableArray *choices = [NSMutableArray arrayWithObject:@"personal"];
+  for (id value in projects) {
+    NSDictionary *p = D(value);
+    NSString *name = S(p[@"name"]);
+    if (!name) continue;
+    NSString *target = S(p[@"target"]) ?: [name stringByAppendingString:@":key"];
+    if (![choices containsObject:target]) [choices addObject:target];
+  }
+  return choices;
+}
+static NSString *app_project_target(NSDictionary *meta, NSArray *choices) {
+  NSString *key = S(meta[@"key"]), *integration = S(meta[@"integration"]);
+  if ([key isEqual:@"personal"]) return @"personal";
+  if (integration && key) {
+    if ([choices containsObject:integration]) return integration;
+    return [NSString stringWithFormat:@"%@:%@", integration, key];
+  }
+  return key ?: @"";
+}
+static NSString *app_project_hint(void) {
+  return @"Assigning changes where future updates are filed; prior project copies remain. Personal keeps future updates in your local library. For project:key, replace key with the contact or filing key.";
+}
+// Today includes a meeting spanning midnight; the other sections show future days and past days.
+static NSInteger app_meeting_section(NSDictionary *meeting, NSDate *now, NSCalendar *calendar) {
+  double today = [calendar startOfDayForDate:now].timeIntervalSince1970;
+  double tomorrow = [calendar dateByAddingUnit:NSCalendarUnitDay value:1
+      toDate:[calendar startOfDayForDate:now] options:0].timeIntervalSince1970;
+  double start = [meeting[@"start"] doubleValue], end = [meeting[@"end"] doubleValue];
+  if (start < tomorrow && (start >= today || end > today)) return 0;
+  return start >= tomorrow ? 1 : 2;
+}
 
-@interface AppWindow : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+// WKUserContentController retains its handler. Forward weakly so closing the app can release this window.
+@interface AppSelectionBridge : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) id<WKScriptMessageHandler> target;
+@end
+@implementation AppSelectionBridge
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+  [self.target userContentController:controller didReceiveScriptMessage:message];
+}
+@end
+
+@interface AppWindow : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 - (instancetype)initWithBar:(Bar *)bar;
 - (void)openCall:(NSString *)sid;
+- (void)showMeetings;
 - (void)showPrep;
 - (void)showSetupTab;
 - (void)openURL:(NSURL *)url;
@@ -49,9 +112,18 @@ static BOOL app_loopback_url(NSURL *url) {
   NSWindow *win;
   NSSegmentedControl *tabs;
   WKWebView *callsView, *prepView;
-  NSView *setupView;
+  NSView *callsPane, *setupView;
+  NSScrollView *meetingsView;
+  NSStackView *meetingRows;
   NSTextField *status;
-  NSString *callsStatus, *prepStatus;
+  NSTextField *selectedCallLabel, *projectMessage;
+  NSComboBox *projectPicker;
+  NSButton *assignButton;
+  NSArray *projectChoices;
+  NSString *callsStatus, *meetingsStatus, *prepStatus;
+  NSString *selectedCall, *startingMeeting;
+  NSArray *meetings;
+  BOOL loadingMeetings, calendarConnected, loadingProjects, filingCall;
   BOOL buildingCalls, stopping;
   NSUInteger libraryRequest;
   NSString *wantedCall;
@@ -65,12 +137,12 @@ static BOOL app_loopback_url(NSURL *url) {
   return self;
 }
 
-- (WKWebView *)webView {
+- (WKWebView *)webViewForCalls:(BOOL)isCalls {
   WKWebViewConfiguration *config = [WKWebViewConfiguration new];
   // Keep local Prep's token cookie in this app session, separate from the system browser.
   config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
   // The same HTML also runs in a browser. Its existing Calls/Prep buttons select the native tabs here, and are hidden
-  // because the window's own Calls/Prep/Setup control already does that (two sets of tabs looked duplicated).
+  // because the window's own tab control already does that.
   NSString *script = @"for (const [id, tab] of [['bcalls', 'calls'], ['bprep', 'prep']]) {"
     "const b = document.getElementById(id); if (b) b.addEventListener('click', e => {"
     "e.preventDefault(); e.stopImmediatePropagation(); location.href = 'callrec-app://' + tab; }, true); }"
@@ -79,6 +151,19 @@ static BOOL app_loopback_url(NSURL *url) {
     "if (location.hostname === '127.0.0.1') { const s = document.getElementById('side'); if (s) s.style.display = 'none'; }";
   [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:script
       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES]];
+  if (isCalls) {
+    AppSelectionBridge *bridge = [AppSelectionBridge new];
+    bridge.target = self;
+    [config.userContentController addScriptMessageHandler:bridge name:@"callrecSelection"];
+    // route() selects the first call on a wide window even when the hash is empty. Read that selection too.
+    NSString *selection = @"(() => { const sync = () => {"
+      "const id = typeof cur === 'string' ? cur : '';"
+      "const c = typeof CALLS !== 'undefined' && Array.isArray(CALLS) ? CALLS.find(c => c.id === id) : null;"
+      "window.webkit.messageHandlers.callrecSelection.postMessage({id: c ? c.id : '', title: c ? c.company : ''});"
+      "}; addEventListener('hashchange', () => setTimeout(sync, 0)); sync(); })();";
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:selection
+        injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES]];
+  }
   WKWebView *view = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
   view.navigationDelegate = self;
   view.UIDelegate = self;
@@ -95,7 +180,7 @@ static BOOL app_loopback_url(NSURL *url) {
   win.delegate = self;
   [win center];
   [win setFrameAutosaveName:@"CallRecorderMainWindow"];
-  tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"Calls", @"Prep", @"Setup"]
+  tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"Calls", @"Meetings", @"Prep", @"Setup"]
       trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTab:)];
   tabs.selectedSegment = 0;
   tabs.segmentStyle = NSSegmentStyleRounded;
@@ -104,9 +189,11 @@ static BOOL app_loopback_url(NSURL *url) {
   head.edgeInsets = NSEdgeInsetsMake(10, 16, 10, 16);
   head.spacing = 12;
   NSView *content = [NSView new];
-  callsView = [self webView]; prepView = [self webView];
+  callsView = [self webViewForCalls:YES]; prepView = [self webViewForCalls:NO];
+  callsPane = [self buildCallsPane];
+  meetingsView = [self buildMeetingsPane];
   setupView = [NSView new];  // filled with the Setup Checklist's content on first use
-  for (NSView *v in @[callsView, prepView, setupView]) {
+  for (NSView *v in @[callsPane, meetingsView, prepView, setupView]) {
     v.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:v];
     [NSLayoutConstraint activateConstraints:@[
@@ -136,6 +223,74 @@ static BOOL app_loopback_url(NSURL *url) {
   [self buildMenu];
 }
 
+- (NSView *)buildCallsPane {
+  NSView *pane = [NSView new];
+  selectedCallLabel = [NSTextField labelWithString:@"Select a recorded call to assign it to a project."];
+  selectedCallLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+  selectedCallLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+  projectPicker = [NSComboBox new];
+  projectPicker.editable = YES;
+  projectPicker.completes = NO;
+  projectPicker.placeholderString = @"Choose a project, or enter project:key";
+  projectPicker.accessibilityLabel = @"Project for selected call";
+  [projectPicker addItemWithObjectValue:@"personal"];
+  projectPicker.stringValue = @"personal";
+  assignButton = [NSButton buttonWithTitle:@"Assign Project" target:self action:@selector(assignProject:)];
+  assignButton.enabled = NO;
+  NSStackView *pick = [NSStackView stackViewWithViews:@[
+      [NSTextField labelWithString:@"Project:"], projectPicker, assignButton]];
+  pick.spacing = 10;
+  [projectPicker setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  projectMessage = [NSTextField wrappingLabelWithString:app_project_hint()];
+  projectMessage.font = [NSFont systemFontOfSize:11];
+  projectMessage.textColor = NSColor.secondaryLabelColor;
+  NSStackView *header = [NSStackView stackViewWithViews:@[selectedCallLabel, pick, projectMessage]];
+  header.orientation = NSUserInterfaceLayoutOrientationVertical;
+  header.alignment = NSLayoutAttributeLeading;
+  header.spacing = 6;
+  header.edgeInsets = NSEdgeInsetsMake(10, 16, 10, 16);
+  for (NSView *v in @[header, callsView]) {
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    [pane addSubview:v];
+  }
+  [NSLayoutConstraint activateConstraints:@[
+    [header.topAnchor constraintEqualToAnchor:pane.topAnchor],
+    [header.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+    [header.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+    [selectedCallLabel.widthAnchor constraintEqualToAnchor:header.widthAnchor constant:-32],
+    [pick.widthAnchor constraintEqualToAnchor:header.widthAnchor constant:-32],
+    [projectMessage.widthAnchor constraintEqualToAnchor:header.widthAnchor constant:-32],
+    [projectPicker.widthAnchor constraintGreaterThanOrEqualToConstant:240],
+    [callsView.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+    [callsView.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+    [callsView.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+    [callsView.bottomAnchor constraintEqualToAnchor:pane.bottomAnchor]]];
+  return pane;
+}
+
+- (NSScrollView *)buildMeetingsPane {
+  NSScrollView *scroll = [NSScrollView new];
+  scroll.hasVerticalScroller = YES;
+  scroll.drawsBackground = NO;
+  NSView *doc = [SetupFlipped new];
+  doc.translatesAutoresizingMaskIntoConstraints = NO;
+  meetingRows = [NSStackView new];
+  meetingRows.orientation = NSUserInterfaceLayoutOrientationVertical;
+  meetingRows.alignment = NSLayoutAttributeLeading;
+  meetingRows.spacing = 12;
+  meetingRows.edgeInsets = NSEdgeInsetsMake(18, 24, 24, 24);
+  meetingRows.translatesAutoresizingMaskIntoConstraints = NO;
+  [doc addSubview:meetingRows];
+  scroll.documentView = doc;
+  [NSLayoutConstraint activateConstraints:@[
+    [meetingRows.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor],
+    [meetingRows.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor],
+    [meetingRows.topAnchor constraintEqualToAnchor:doc.topAnchor],
+    [meetingRows.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
+    [doc.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor]]];
+  return scroll;
+}
+
 - (void)buildMenu {
   NSMenu *menu = [NSMenu new];
   NSMenu *(^submenu)(NSString *) = ^(NSString *title) {
@@ -152,6 +307,7 @@ static BOOL app_loopback_url(NSURL *url) {
   [app addItemWithTitle:[@"Quit " stringByAppendingString:APP_NAME] action:@selector(terminate:) keyEquivalent:@"q"];
   NSMenu *file = submenu(@"File");
   [file addItemWithTitle:@"Open Call Library" action:@selector(openLibrary) keyEquivalent:@"l"].target = bar;
+  [file addItemWithTitle:@"Meetings…" action:@selector(showMeetings) keyEquivalent:@""].target = self;
   [file addItemWithTitle:@"Prep Cards & Terms…" action:@selector(prepUI) keyEquivalent:@"p"].target = bar;
   [file addItemWithTitle:@"Setup Checklist…" action:@selector(showSetup) keyEquivalent:@","].target = bar;
   [file addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
@@ -177,19 +333,23 @@ static BOOL app_loopback_url(NSURL *url) {
   [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 - (void)updateTab {
-  callsView.hidden = tabs.selectedSegment != 0;
-  prepView.hidden = tabs.selectedSegment != 1;
-  setupView.hidden = tabs.selectedSegment != 2;
-  status.stringValue = tabs.selectedSegment == 0 ? callsStatus ?: @"" : tabs.selectedSegment == 1 ? prepStatus ?: @"" : @"";
+  callsPane.hidden = tabs.selectedSegment != 0;
+  meetingsView.hidden = tabs.selectedSegment != 1;
+  prepView.hidden = tabs.selectedSegment != 2;
+  setupView.hidden = tabs.selectedSegment != 3;
+  status.stringValue = tabs.selectedSegment == 0 ? callsStatus ?: @"" :
+      tabs.selectedSegment == 1 ? meetingsStatus ?: @"" : tabs.selectedSegment == 2 ? prepStatus ?: @"" : @"";
 }
 - (void)selectTab:(id)sender {
   if (tabs.selectedSegment == 0) [self openCall:nil];
-  else if (tabs.selectedSegment == 1) [self showPrep];
+  else if (tabs.selectedSegment == 1) [self showMeetings];
+  else if (tabs.selectedSegment == 2) [self showPrep];
   else [self showSetupTab];
 }
 - (void)refresh:(id)sender {
-  if (tabs.selectedSegment == 0) [self openCall:wantedCall];
-  else if (tabs.selectedSegment == 1) {
+  if (tabs.selectedSegment == 0) [self openCall:selectedCall ?: wantedCall];
+  else if (tabs.selectedSegment == 1) [self loadMeetings];
+  else if (tabs.selectedSegment == 2) {
     if (prepTask.running && prepURL) [prepView loadRequest:[NSURLRequest requestWithURL:prepURL]];
     else [self showPrep];
   } else [self showSetupTab];
@@ -197,7 +357,7 @@ static BOOL app_loopback_url(NSURL *url) {
 
 - (void)showSetupTab {
   [self show];
-  tabs.selectedSegment = 2;
+  tabs.selectedSegment = 3;
   if (!setupView.subviews.count) {
     NSView *v = [bar setupContent];
     if (v) {
@@ -210,14 +370,278 @@ static BOOL app_loopback_url(NSURL *url) {
   } else [bar setupContent];  // refresh
   [self updateTab];
 }
+
+- (void)clearCallSelection {
+  selectedCall = nil;
+  selectedCallLabel.stringValue = @"Select a recorded call to assign it to a project.";
+  assignButton.enabled = NO;
+}
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+  // A transcript, another local service, or an iframe must never choose the call that a native action will file.
+  if (stopping || buildingCalls || message.webView != callsView || !message.frameInfo.isMainFrame ||
+      ![message.name isEqual:@"callrecSelection"] || !app_library_file(message.frameInfo.request.URL, bar.audioDir) ||
+      !app_library_file(callsView.URL, bar.audioDir)) return;
+  NSDictionary *body = D(message.body);
+  if (!app_call_id(body[@"id"])) { [self clearCallSelection]; return; }
+  BOOL changed = ![selectedCall isEqual:body[@"id"]];
+  selectedCall = [body[@"id"] copy];
+  if (changed) projectPicker.stringValue = app_project_target([bar metaFor:selectedCall], projectChoices);
+  selectedCallLabel.stringValue = [NSString stringWithFormat:@"Selected call: %@ · %@", S(body[@"title"]) ?: @"Recorded call", selectedCall];
+  assignButton.enabled = !loadingProjects && !filingCall && !buildingCalls;
+}
+- (void)loadProjects {
+  if (loadingProjects || stopping) return;
+  loadingProjects = YES;
+  assignButton.enabled = NO;
+  projectMessage.stringValue = @"Loading projects…";
+  [bar call:@[@"projects", @"list", @"--json"] then:^(NSString *out, int code) {
+    self->loadingProjects = NO;
+    if (self->stopping) return;
+    id json = [NSJSONSerialization JSONObjectWithData:[out dataUsingEncoding:NSUTF8StringEncoding] ?: NSData.data options:0 error:nil];
+    if (code || ![json isKindOfClass:NSArray.class]) {
+      self->projectMessage.stringValue = [@"Could not load projects. " stringByAppendingString:
+          code ? friendly_error(out) : @"Click Refresh to retry. You can still enter a project target."];
+    } else {
+      NSString *typed = self->projectPicker.stringValue;
+      NSDictionary *meta = self->selectedCall ? [self->bar metaFor:self->selectedCall] : nil;
+      NSString *previous = app_project_target(meta, self->projectChoices);
+      [self->projectPicker removeAllItems];
+      self->projectChoices = app_project_choices(json);
+      [self->projectPicker addItemsWithObjectValues:self->projectChoices];
+      self->projectPicker.stringValue = self->selectedCall && [typed isEqual:previous] ? app_project_target(meta, self->projectChoices) : typed;
+      self->projectMessage.stringValue = [json count] ? app_project_hint() :
+          [@"No projects registered yet. Create one with callrec projects init. " stringByAppendingString:app_project_hint()];
+    }
+    self->assignButton.enabled = self->selectedCall.length && !self->filingCall && !self->buildingCalls;
+  }];
+}
+- (void)assignProject:(id)sender {
+  if (filingCall || !app_call_id(selectedCall) || !app_library_file(callsView.URL, bar.audioDir)) return;
+  NSString *target = [projectPicker.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (!target.length) {
+    projectMessage.stringValue = @"Choose a project, enter project:key, or choose personal.";
+    return;
+  }
+  NSString *sid = selectedCall;
+  filingCall = YES;
+  assignButton.enabled = NO;
+  assignButton.title = @"Assigning…";
+  projectMessage.stringValue = [NSString stringWithFormat:@"Assigning %@ to %@…", sid, target];
+  [bar call:@[@"file", sid, target] then:^(NSString *out, int code) {
+    self->filingCall = NO;
+    if (self->stopping) return;
+    self->assignButton.title = @"Assign Project";
+    self->assignButton.enabled = self->selectedCall.length && !self->loadingProjects && !self->buildingCalls;
+    if (code) {
+      self->projectMessage.stringValue = [@"Could not assign this call. " stringByAppendingString:friendly_error(out)];
+      return;
+    }
+    self->projectMessage.stringValue = [NSString stringWithFormat:@"Assigned %@ to %@. Prior project copies remain; future updates use this target.", sid, target];
+    // The user may have selected another call while the hook was running. Refresh without changing that selection.
+    if (self->tabs.selectedSegment == 0) {
+      self->wantedCall = self->selectedCall ?: sid;
+      self->libraryRequest++;
+      [self clearCallSelection];
+      self->callsStatus = @"Refreshing calls…";
+      [self updateTab];
+      [self loadCalls];
+    }
+  }];
+}
+
+- (void)showMeetings {
+  [self show];
+  tabs.selectedSegment = 1;
+  [self updateTab];
+  [self loadMeetings];
+}
+- (void)addMeetingView:(NSView *)view {
+  [meetingRows addArrangedSubview:view];
+  view.translatesAutoresizingMaskIntoConstraints = NO;
+  [view.widthAnchor constraintEqualToAnchor:meetingRows.widthAnchor constant:-48].active = YES;
+}
+- (NSTextField *)meetingLabel:(NSString *)text size:(CGFloat)size weight:(NSFontWeight)weight {
+  NSTextField *label = [NSTextField wrappingLabelWithString:text];
+  label.font = [NSFont systemFontOfSize:size weight:weight];
+  return label;
+}
+- (NSString *)timeForMeeting:(NSDictionary *)meeting {
+  NSDate *start = [NSDate dateWithTimeIntervalSince1970:[meeting[@"start"] doubleValue]];
+  NSDate *end = [NSDate dateWithTimeIntervalSince1970:[meeting[@"end"] doubleValue]];
+  NSDateFormatter *date = [NSDateFormatter new];
+  date.dateStyle = NSDateFormatterMediumStyle;
+  date.timeStyle = NSDateFormatterShortStyle;
+  date.doesRelativeDateFormatting = YES;
+  NSDateFormatter *time = [NSDateFormatter new];
+  time.timeStyle = NSDateFormatterShortStyle;
+  NSString *until = [NSCalendar.currentCalendar isDate:start inSameDayAsDate:end] ? [time stringFromDate:end] : [date stringFromDate:end];
+  return [NSString stringWithFormat:@"%@ – %@", [date stringFromDate:start], until];
+}
+- (NSView *)rowForMeeting:(NSDictionary *)meeting {
+  NSTextField *title = [self meetingLabel:S(meeting[@"title"]) ?: @"Untitled meeting" size:16 weight:NSFontWeightSemibold];
+  NSTextField *time = [self meetingLabel:[self timeForMeeting:meeting] size:12 weight:NSFontWeightRegular];
+  time.textColor = NSColor.secondaryLabelColor;
+  NSMutableArray *names = [NSMutableArray array];
+  for (id value in [meeting[@"attendees"] isKindOfClass:NSArray.class] ? meeting[@"attendees"] : @[]) {
+    NSDictionary *a = D(value);
+    NSString *name = S(a[@"name"]), *email = S(a[@"email"]);
+    NSString *text = name && email ? [NSString stringWithFormat:@"%@ <%@>", name, email] : name ?: email;
+    if (text) [names addObject:[text stringByAppendingString:[a[@"self"] respondsToSelector:@selector(boolValue)] && [a[@"self"] boolValue] ? @" (you)" : @""]];
+  }
+  NSTextField *people = [self meetingLabel:names.count ? [@"Attendees: " stringByAppendingString:[names componentsJoinedByString:@", "]] :
+      @"No attendees listed" size:12 weight:NSFontWeightRegular];
+  people.textColor = NSColor.secondaryLabelColor;
+  BOOL starting = [startingMeeting isEqual:meeting[@"id"]];
+  NSButton *record = [NSButton buttonWithTitle:starting ? @"Starting…" : @"Record" target:self action:@selector(recordMeeting:)];
+  record.identifier = meeting[@"id"];
+  record.enabled = !startingMeeting && !loadingMeetings;
+  NSMutableArray *actions = [NSMutableArray arrayWithObject:record];
+  NSMutableArray *callIds = [NSMutableArray array];
+  for (id sid in [meeting[@"call_ids"] isKindOfClass:NSArray.class] ? meeting[@"call_ids"] : @[]) if (app_call_id(sid)) [callIds addObject:sid];
+  if ([meeting[@"recorded"] boolValue] || callIds.count) {
+    NSTextField *recorded = [NSTextField labelWithString:callIds.count > 1 ? [NSString stringWithFormat:@"Recorded · %lu calls", (unsigned long)callIds.count] : @"Recorded"];
+    recorded.textColor = NSColor.systemGreenColor;
+    [actions addObject:recorded];
+    if (callIds.count) {
+      NSButton *open = [NSButton buttonWithTitle:@"Open recorded call" target:self action:@selector(openRecordedMeeting:)];
+      open.identifier = [[callIds sortedArrayUsingSelector:@selector(compare:)] lastObject];
+      open.toolTip = @"Open the most recent recording of this meeting";
+      [actions addObject:open];
+    }
+  }
+  NSStackView *buttons = [NSStackView stackViewWithViews:actions];
+  buttons.spacing = 10;
+  NSStackView *row = [NSStackView stackViewWithViews:@[title, time, people, buttons]];
+  row.orientation = NSUserInterfaceLayoutOrientationVertical;
+  row.alignment = NSLayoutAttributeLeading;
+  row.spacing = 7;
+  row.edgeInsets = NSEdgeInsetsMake(14, 16, 14, 16);
+  row.wantsLayer = YES;
+  row.layer.cornerRadius = 8;
+  row.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor;
+  NSURL *link = S(meeting[@"meet"]) ? [NSURL URLWithString:meeting[@"meet"]] : nil;
+  if (app_external_web_url(link)) {
+    NSButton *open = [NSButton buttonWithTitle:@"Open meeting link" target:self action:@selector(openMeetingLink:)];
+    open.identifier = link.absoluteString;
+    open.toolTip = link.absoluteString;
+    NSTextField *url = [self meetingLabel:link.absoluteString size:11 weight:NSFontWeightRegular];
+    url.textColor = NSColor.secondaryLabelColor;
+    [row addArrangedSubview:url];
+    [row addArrangedSubview:open];
+    [url.widthAnchor constraintEqualToAnchor:row.widthAnchor constant:-32].active = YES;
+  } else {
+    NSTextField *noLink = [self meetingLabel:@"No meeting link" size:11 weight:NSFontWeightRegular];
+    noLink.textColor = NSColor.secondaryLabelColor;
+    [row addArrangedSubview:noLink];
+  }
+  for (NSView *v in @[title, time, people]) [v.widthAnchor constraintEqualToAnchor:row.widthAnchor constant:-32].active = YES;
+  return row;
+}
+- (void)renderMeetings {
+  for (NSView *view in meetingRows.arrangedSubviews.copy) { [meetingRows removeArrangedSubview:view]; [view removeFromSuperview]; }
+  [self addMeetingView:[self meetingLabel:@"Meetings" size:24 weight:NSFontWeightSemibold]];
+  NSTextField *range = [self meetingLabel:@"Your calendar, from the past 7 days through the next 7 days." size:12 weight:NSFontWeightRegular];
+  range.textColor = NSColor.secondaryLabelColor;
+  [self addMeetingView:range];
+  if (loadingMeetings || !meetings || !calendarConnected || !meetings.count) {
+    NSString *text = loadingMeetings ? @"Loading meetings…" : !meetings ? meetingsStatus : !calendarConnected ?
+        @"Google Calendar is disconnected. Connect Calendar in Setup to see your meetings." : @"No meetings in the past or next 7 days.";
+    [self addMeetingView:[self meetingLabel:text ?: @"Click Refresh to load meetings." size:14 weight:NSFontWeightRegular]];
+    if (!loadingMeetings && !calendarConnected && meetings) {
+      NSButton *setup = [NSButton buttonWithTitle:@"Open Setup" target:self action:@selector(showSetupTab)];
+      [meetingRows addArrangedSubview:setup];
+    }
+    return;
+  }
+  NSArray *sectionNames = @[@"Today", @"Upcoming", @"Recent"];
+  NSDate *now = NSDate.date;
+  for (NSInteger section = 0; section < 3; section++) {
+    NSMutableArray *group = [NSMutableArray array];
+    for (NSDictionary *meeting in meetings) if (app_meeting_section(meeting, now, NSCalendar.currentCalendar) == section) [group addObject:meeting];
+    [group sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      NSComparisonResult order = [a[@"start"] compare:b[@"start"]];
+      return section == 2 ? -order : order;
+    }];
+    [self addMeetingView:[self meetingLabel:sectionNames[section] size:17 weight:NSFontWeightSemibold]];
+    if (!group.count) {
+      NSArray *empty = @[@"No meetings today.", @"No upcoming meetings in the next 7 days.", @"No earlier meetings in the past 7 days."];
+      [self addMeetingView:[self meetingLabel:empty[section] size:12 weight:NSFontWeightRegular]];
+    }
+    for (NSDictionary *meeting in group) [self addMeetingView:[self rowForMeeting:meeting]];
+  }
+}
+- (void)loadMeetings {
+  if (loadingMeetings || stopping) return;
+  loadingMeetings = YES;
+  meetingsStatus = @"Loading meetings…";
+  [self renderMeetings];
+  [self updateTab];
+  [bar call:@[@"meetings", @"--json"] then:^(NSString *out, int code) {
+    self->loadingMeetings = NO;
+    if (self->stopping) return;
+    NSDictionary *json = D([NSJSONSerialization JSONObjectWithData:[out dataUsingEncoding:NSUTF8StringEncoding] ?: NSData.data options:0 error:nil]);
+    if (code || ![json[@"connected"] isKindOfClass:NSNumber.class] || ![json[@"meetings"] isKindOfClass:NSArray.class]) {
+      self->meetings = nil;
+      self->meetingsStatus = [@"Could not load meetings. " stringByAppendingString:code ? friendly_error(out) : @"Click Refresh to retry, or check Setup."];
+    } else {
+      self->calendarConnected = [json[@"connected"] boolValue];
+      NSMutableArray *valid = [NSMutableArray array];
+      BOOL invalid = NO;
+      for (id value in json[@"meetings"]) {
+        NSDictionary *m = D(value);
+        if (!S(m[@"id"]) || ![m[@"start"] isKindOfClass:NSNumber.class] || ![m[@"end"] isKindOfClass:NSNumber.class] ||
+            !isfinite([m[@"start"] doubleValue]) || !isfinite([m[@"end"] doubleValue]) || [m[@"end"] doubleValue] < [m[@"start"] doubleValue] ||
+            ![m[@"recorded"] isKindOfClass:NSNumber.class]) { invalid = YES; continue; }
+        [valid addObject:m];
+      }
+      self->meetings = self->calendarConnected ? valid : @[];
+      self->meetingsStatus = invalid ? @"Some meetings could not be shown. Click Refresh to retry." : @"";
+      if (self->calendarConnected && invalid && !valid.count) {
+        self->meetings = nil;
+        self->meetingsStatus = @"Could not read these meetings. Click Refresh to retry, or check Setup.";
+      }
+    }
+    [self renderMeetings];
+    [self updateTab];
+  }];
+}
+- (void)recordMeeting:(NSButton *)sender {
+  if (startingMeeting || loadingMeetings || stopping) return;
+  NSDictionary *meeting = nil;
+  for (NSDictionary *candidate in meetings) if ([candidate[@"id"] isEqual:sender.identifier]) { meeting = candidate; break; }
+  if (!meeting) return;
+  startingMeeting = [sender.identifier copy];
+  meetingsStatus = [NSString stringWithFormat:@"Starting recording for %@…", S(meeting[@"title"]) ?: @"this meeting"];
+  [self renderMeetings];
+  [self updateTab];
+  [bar call:@[@"start", @"--event", startingMeeting] then:^(NSString *out, int code) {
+    self->startingMeeting = nil;
+    if (self->stopping) return;
+    if (code) {
+      self->meetingsStatus = [@"Could not start recording. " stringByAppendingString:friendly_error(out)];
+      [self renderMeetings];
+      [self updateTab];
+    } else [self loadMeetings];
+  }];
+}
+- (void)openRecordedMeeting:(NSButton *)sender {
+  if (app_call_id(sender.identifier)) [self openCall:sender.identifier];
+}
+- (void)openMeetingLink:(NSButton *)sender {
+  NSURL *url = [NSURL URLWithString:sender.identifier];
+  if (app_external_web_url(url)) [NSWorkspace.sharedWorkspace openURL:url];
+}
+
 - (void)openCall:(NSString *)sid {
   [self show];
   tabs.selectedSegment = 0;
   wantedCall = [sid copy];
+  [self clearCallSelection];
   libraryRequest++;
   callsStatus = @"Loading calls…";
   [self updateTab];
   [self loadCalls];
+  [self loadProjects];
 }
 - (void)loadCalls {
   if (buildingCalls || stopping) return;
@@ -250,7 +674,7 @@ static BOOL app_loopback_url(NSURL *url) {
 
 - (void)showPrep {
   [self show];
-  tabs.selectedSegment = 1;
+  tabs.selectedSegment = 2;
   [self updateTab];
   if (prepTask) return;  // includes the startup interval: repeated clicks cannot spawn another server
   prepStatus = @"Opening Prep…";
@@ -333,35 +757,49 @@ static BOOL app_loopback_url(NSURL *url) {
   if (!url) return;
   if (app_local_file(url, bar.audioDir)) {
     if ([url.lastPathComponent isEqual:@"index.html"] && [url.fragment isEqual:@"prep"]) { [self showPrep]; return; }
+    [self clearCallSelection];
     [self show]; tabs.selectedSegment = 0; [self updateTab];
     [callsView loadFileURL:url allowingReadAccessToURL:[NSURL fileURLWithPath:bar.audioDir isDirectory:YES]];
-  } else if (app_loopback_url(url)) {
-    [self show]; tabs.selectedSegment = 1; [self updateTab];
+    [self loadProjects];
+  } else if (app_same_prep_origin(url, prepURL)) {
+    [self show]; tabs.selectedSegment = 2; [self updateTab];
     [prepView loadRequest:[NSURLRequest requestWithURL:url]];
   } else [NSWorkspace.sharedWorkspace openURL:url];
+}
+- (BOOL)trustedFrame:(WKFrameInfo *)frame inView:(WKWebView *)view {
+  if (!frame.isMainFrame) return NO;
+  if (view == callsView) return app_library_file(frame.request.URL, bar.audioDir) && app_library_file(view.URL, bar.audioDir);
+  return view == prepView && app_same_prep_origin(frame.request.URL, prepURL) && app_same_prep_origin(view.URL, prepURL);
 }
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
   NSURL *url = action.request.URL;
   if ([url.scheme isEqual:@"callrec-app"]) {
     decide(WKNavigationActionPolicyCancel);
+    if (![self trustedFrame:action.sourceFrame inView:view]) return;
     if ([url.host isEqual:@"prep"]) [self showPrep];
     else if ([url.host isEqual:@"calls"]) [self openCall:nil];
     return;
   }
-  BOOL local = app_local_file(url, bar.audioDir) || app_loopback_url(url) || [url.absoluteString isEqual:@"about:blank"];
+  BOOL local = (view == callsView && app_local_file(url, bar.audioDir)) ||
+      (view == prepView && app_same_prep_origin(url, prepURL)) || [url.absoluteString isEqual:@"about:blank"];
   if (!local) {
     decide(WKNavigationActionPolicyCancel);
-    // OAuth and external websites always use the system browser, never an embedded sign-in page.
-    if (url) [NSWorkspace.sharedWorkspace openURL:url];
+    // External links use the browser only after an explicit click from the trusted main document.
+    if (action.navigationType == WKNavigationTypeLinkActivated && [self trustedFrame:action.sourceFrame inView:view] &&
+        app_external_web_url(url)) [NSWorkspace.sharedWorkspace openURL:url];
   } else if (!action.targetFrame) {
     decide(WKNavigationActionPolicyCancel);
-    [self openURL:url];
-  } else decide(WKNavigationActionPolicyAllow);
+    if ([self trustedFrame:action.sourceFrame inView:view]) [self openURL:url];
+  } else {
+    if (view == callsView && action.targetFrame.isMainFrame && !app_library_file(url, bar.audioDir)) [self clearCallSelection];
+    decide(WKNavigationActionPolicyAllow);
+  }
 }
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
-  [self openURL:action.request.URL];
+  if (action.navigationType == WKNavigationTypeLinkActivated && [self trustedFrame:action.sourceFrame inView:view] &&
+      app_external_web_url(action.request.URL)) [NSWorkspace.sharedWorkspace openURL:action.request.URL];
   return nil;
 }
 - (void)webView:(WKWebView *)view didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -378,7 +816,7 @@ static BOOL app_loopback_url(NSURL *url) {
   [self updateTab];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
-  if (view == callsView) callsStatus = @"Calls stopped responding. Click Refresh to reload.";
+  if (view == callsView) { [self clearCallSelection]; callsStatus = @"Calls stopped responding. Click Refresh to reload."; }
   else prepStatus = @"Prep stopped responding. Click Refresh to reload.";
   [self updateTab];
 }
