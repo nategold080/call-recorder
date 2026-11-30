@@ -33,7 +33,7 @@ take about 2.1 GB (large-v3-turbo 1.6 GB and small.en 0.5 GB); `--small-model` u
 The installer is safe to re-run and never replaces the app while a call is recording. Open a new Terminal tab after
 installation so `callrec` is on your PATH.
 
-Open **Nate's Call Recorder** from Finder or Launchpad for the **Calls**, **Prep**, and **Setup** window. The menu's
+Open **Nate's Call Recorder** from Finder or Launchpad for the **Calls**, **Meetings**, **Prep**, and **Setup** window. The menu's
 **Open Call Library**, **Recent Calls**, **View Transcript**, **Prep Cards & Terms…** and **Setup Checklist…** use this same
 app window, and `callrec open [call]` shows the call there too (`--browser` opens it in a web browser instead).
 Closing it hides the Dock icon and leaves the recorder running in the menu bar; reopening the app brings it back.
@@ -55,8 +55,8 @@ keeps macOS permissions across updates. If denied, the build uses ad-hoc signing
 3. Start recording from the menu bar prompt or menu, or use `callrec start`; stop from the menu or with
    `callrec stop`. When processing finishes, browse the library from the app or with `callrec open` / `callrec library`.
    Calls stay in your personal library unless you file them to an integration.
-4. Optionally [connect Google](#google-calendar-and-gmail-optional) for calendar and email context, set up
-   [Live Assist](#live-assist-optional), or add a [project integration](#integrations). For push-to-ask, run
+4. Optionally [connect Google Calendar](#google-calendar-optional) to link recordings to meetings, set up
+   [Live Assist](#live-assist-optional), or add a [notes project](#projects). For push-to-ask, run
    `callrec install-mic` (a macOS password dialog; sound blips for a second), then choose **Call Recorder Mic** in
    Meet or Zoom. To check Live Assist, add a prep card, start a test call with a second device, enable Live Assist,
    ask the card question and check that the card appears; then check the transcript in the library.
@@ -73,22 +73,45 @@ System Settings > Privacy & Security:
 
 `callrec selftest` checks the microphone, system audio and Accessibility, and says what to fix.
 
-## Google Calendar and Gmail (optional)
+## Google Calendar (optional)
 
-With Google connected, the calendar event happening at the start of a call gives the title, the attendees and the
-Meet link. Attendee emails are used to match the call to an integration, and recent email threads with the attendees
-(subjects and snippets only, capped) are given to the summary as background. Without Google you can still record
-and browse calls, and choose a registered integration manually when filing them.
+Google is Calendar-only. The **Meetings** tab lists recent and upcoming meetings from your primary calendar:
+title, time, attendees, video link and whether a call has been recorded. Choose **Record** to attach the recording
+to that meeting. Normal recording also links the most likely event already in progress, starting within 15 minutes,
+or ended within 10 minutes. The meeting title appears in the call library even when the call stays personal.
+All-day, cancelled and declined events are skipped. Calendar data refreshes when you open or refresh Meetings.
 
-Run `callrec google connect` and approve in the browser. No Google Cloud setup is needed. callrec ships a
-published Desktop-app OAuth client (`callrec/google_client.json`, project "Example Desktop client"; a desktop client's
-secret is not confidential by Google's design). To use your own client instead, run
-`callrec google connect --credentials ~/path/to/client_secret.json`. The Calendar API and the Gmail API must be
-enabled on whichever project the client belongs to.
+```bash
+callrec google connect --credentials ~/path/to/client.json
+callrec meetings                 # past and next 7 days
+callrec meetings --days 14 --json # same data for scripts
+callrec start --event EVENT_ID    # choose a meeting explicitly
+```
 
-Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is stored in
-`~/.config/call-recorder/google_token.json` (mode 600). `callrec google status` shows the connection;
-`callrec google disconnect` deletes the token (also revoke it at myaccount.google.com if you like).
+The only requested scope is `https://www.googleapis.com/auth/calendar.readonly`. The recorder never reads Gmail,
+drafts email or sends email. Meeting titles and attendees help identify calls and match projects; project agents
+use the saved notes and transcript for follow-ups. Recording and project notes also work without Google.
+
+### Personal Google Cloud client for the pilot
+
+1. Create a Google Cloud project and enable **Google Calendar API**.
+2. Configure Google Auth Platform branding and audience. For personal accounts, choose **External**, keep the pilot
+   in testing and add yourself and any pilot users as test users. In Data Access, add only
+   `https://www.googleapis.com/auth/calendar.readonly`.
+3. Under Clients, create an OAuth client with application type **Desktop app** and download its JSON file.
+4. Run `callrec google connect --credentials ~/path/to/client.json` and approve Calendar read access in your browser.
+   The saved `google_credentials` path is used for future connections, independently of the bundled client.
+
+See Google's [Calendar setup guide](https://developers.google.com/workspace/calendar/api/quickstart/python) and
+[OAuth consent guide](https://developers.google.com/workspace/guides/configure-oauth-consent). These Cloud Console
+steps must be done by the project owner. The existing `callrec/google_client.json` remains as a fallback; pilot users
+should supply their own client until the owner replaces it with the pilot project's client.
+
+The refresh token stays in `~/.config/call-recorder/google_token.json` (mode 600). `callrec google status` shows the
+connection and granted scopes; `callrec google disconnect` removes the local token. Old tokens with extra scopes
+continue working, but a code update does not remove an old Google grant: revoke the recorder's old access in your
+[Google account connections](https://myaccount.google.com/connections), disconnect, then reconnect with the Calendar-only
+client to drop the former Gmail grant.
 
 ## How a call goes
 
@@ -110,7 +133,7 @@ Scopes are read-only: `calendar.readonly` and `gmail.readonly`. The token is sto
 
 The **Calls** tab lets you search transcript text with highlighted matches, filter by company or project, and move
 between calls with `j`/`k`. **Copy summary** copies the selected call's summary; a filed call can also open its project
-record. Calls, Prep and Setup stay in the app window.
+record. Calls, Meetings, Prep and Setup stay in the app window.
 
 Summaries use short labelled bullets for the gist, participants, needs, responses, concerns, decisions, figures and
 agreed next steps. Long recordings are processed in consecutive sections before the final summary. If a section
@@ -118,53 +141,62 @@ fails, or a numeric claim remains unsupported after correction, the summary is s
 available. Recording timestamps, speaker labels and background context do not count as evidence for quantities.
 Project agents can use the existing `file` hook's summary, shareable transcript and metadata for their own follow-ups.
 
+## Projects
+
+Give a project's agents access to calls with a manifest and a notes folder; no hook script is needed:
+
+```bash
+callrec projects init ~/path/to/my-project --name my-project --notes-dir calls --domain example.com --no-input
+callrec file latest my-project
+```
+
+`projects init [path]` also works interactively. Optional repeatable flags are `--domain`, `--email` and
+`--title-keyword`; omit them to assign calls manually. It creates and registers `.callrecorder.json`:
+
+```json
+{
+  "name": "my-project",
+  "notes_dir": "calls",
+  "match": {"domains": ["example.com"], "title_keywords": ["Roadmap"], "emails": ["friend@gmail.com"]}
+}
+```
+
+Each filed call gets `calls/YYYY-MM-DD-meeting-title.md` with front matter (date, duration, meeting title, attendees,
+call ID), its summary and the full shareable transcript. Muted asides, push-to-ask, Live Assist output and the typed
+notes section stay in the personal library. `calls/INDEX.md` lists calls newest first, each with a link and a one-line
+gist. Resuming updates the same file and index entry; separate calls with the same title get distinct filenames.
+`notes_dir` must stay inside the project. Choose a folder whose collaborators may read the calls.
+
+In the app's **Calls** tab, select a saved call and use **Assign Project** to assign or reassign it. The CLI equivalent
+is `callrec file <id|latest> <project>`. Reassigning writes a copy in the new project and directs future updates there;
+the previous project's copy is retained. `callrec file latest personal` stops future project filing without deleting
+an existing project copy.
+
+Initialization prints this ready-to-paste snippet for the project's `CLAUDE.md` or `AGENTS.md`:
+
+> Call notes live in calls/; read calls/INDEX.md for recent calls before follow-ups. Use each call's summary and
+> transcript as context. The recorder never drafts or sends email; follow-ups are this project's agents' job.
+
+One clear attendee email/domain match can file automatically. Title keywords and participant names are suggestions
+for manual selection. If several projects match, choose one. Use `callrec projects list [--json]` to list registered
+projects or `callrec projects remove <name|path>` to unregister one without deleting its notes.
+
 ## Integrations
 
 A project opts in by putting a `.callrecorder.json` at its root; register it with `callrec projects add <path>`
 (`projects list`, `projects remove <path>`). Integrations are optional: without one, calls remain in your personal
 library.
 
-### Example integration: my-project
-
-For a minimal project that files calls from `example.com` into its own `calls/` directory, create
-`my-project/.callrecorder.json` (replace the example domain with one you want to match):
-
-```json
-{
-  "name": "my-project",
-  "match": {"domains": ["example.com"]},
-  "file": ["python3", ".callrecorder/hook.py", "file"]
-}
-```
-
-Create `my-project/.callrecorder/hook.py`:
-
-```python
-import json
-import re
-import shutil
-import sys
-from pathlib import Path
-
-payload = json.load(sys.stdin)
-call_id = re.sub(r"[^A-Za-z0-9_-]+", "-", str(payload.get("id") or "call")).strip("-") or "call"
-destination = Path("calls") / f"{call_id}.md"
-destination.parent.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(sys.argv[2], destination)  # shareable transcript copy, supplied by callrec
-print(json.dumps({"ref": str(destination)}))
-```
-
-Run `callrec projects add ~/path/to/my-project`. With Google connected, a single matching non-free-mail attendee
-domain can file automatically; or file manually with `callrec file latest my-project:example.com`. The stable call
-ID makes a resumed call update the same file. The hook copies the shareable transcript, so consider who can access
-or sync your project's `calls/` directory.
+Existing command-hook integrations continue working. Use the built-in [notes project](#projects) for a folder of
+Markdown; use hooks when a project needs its own storage or workflow. A manifest's `file` command takes precedence
+over `notes_dir`.
 
 ### Integration reference
 
-Matching uses any of: attendee email `domains`, `title_keywords` in the calendar event title, or a `lookup` command.
+Matching uses any of: attendee email `domains`, exact `emails`, `title_keywords` in the calendar event title, or a `lookup` command.
 A call is filed without asking only on an exact attendee email or a non-free-mail attendee domain (gmail.com and the
-like match only by exact address). A match on a name (an attendee's display name, a name seen in the call window, or
-an address guessed for it from Gmail) is only offered first in the company picker.
+like match only by exact address). A match on a name (an attendee's display name or a name seen in the call window)
+is only offered in the company picker.
 Every command runs in the project folder with JSON on stdin:
 
 | command | stdin | stdout |
@@ -203,7 +235,8 @@ callrec add <target> <file|latest>      import audio (wav/m4a/mp3...) or a trans
 callrec open [call] | library           open / rebuild the call library
 callrec suggest [--json] [--call ID]    picker candidates
 callrec event [--json]                  the calendar event and matches right now (debug)
-callrec projects add|remove|list [path]
+callrec projects init|add|remove|list [path]
+callrec meetings [--days N] [--json]    recent and upcoming meetings with recorded status
 callrec google connect [--credentials P] | status | disconnect
 callrec prep add-card|add-term|import|list|rm|define|pull|ui   live-assist cue cards and vocab
 callrec assist on|off|status            live assist for the recording call
@@ -290,7 +323,7 @@ Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_
 | `language` | `en` | Transcription language |
 | `name` | (first name) | Your speaker label in transcripts |
 | `my_emails` | none | Your addresses, so you are not listed as a guest |
-| `projects` | `[]` | Project names calls can be filed under |
+| `projects` | `[]` | Registered project directory paths |
 | `google_credentials` | none | Path to your Google OAuth client file |
 | `detect` | `true` | Offer to record when a call starts |
 | `auto_record` | `false` | Start recording without asking |
@@ -354,7 +387,8 @@ See [PRIVACY.md](PRIVACY.md) for the full explanation, storage/deletion paths, G
   hooks may sync or upload it. That copy excludes muted/push-to-ask lines, assist items, and the separate typed-notes
   section; the summary can still reflect typed notes and background. The recorder does not pass audio to the hook.
 - Call folders are 0700 and files 0600. These are account-level file permissions, not separate encryption.
-- Google Calendar access is read-only. Accessibility reads participant names and mute state locally; names may be
+- Google Calendar access is read-only; the recorder never reads, drafts or sends email.
+  Accessibility reads participant names and mute state locally; names may be
   included in summary/integration context.
 - Obtain everyone's consent before recording; the app does not announce recording for you. Several US states,
   including California, require all-party consent for covered communications. See
