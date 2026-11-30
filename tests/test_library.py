@@ -95,7 +95,8 @@ def test_cli_open_no_browser_stdout_and_default_browser(tmp_path):
             mock.patch.object(cli.subprocess, "run", side_effect=AssertionError("application opened")):
         for args, selected in ((["open", cid, "--no-browser"], cid),
                                (["open", "--no-browser", cid], cid),
-                               (["open", "--no-browser"], latest)):
+                               (["open", "--no-browser"], latest),
+                               (["open", "missing-call", "--no-browser"], "")):
             output = Output()
             with contextlib.redirect_stdout(output), mock.patch.object(cl, "open_url") as browser:
                 cli.main(args)
@@ -146,7 +147,7 @@ def test_cli_app_and_browser_routes(tmp_path):
     config.write_text(json.dumps({"audio_dir": str(audio), "projects": []}))
     app = tmp_path / "Recorder.app"
     app.mkdir()
-    env = {"CALLREC_CONFIG": str(config), "CALLREC_DIR": "", "CALLREC_APP": str(app), "CALLREC_NO_APP": ""}
+    env = {"CALLREC_CONFIG": "", "CALLREC_DIR": "", "CALLREC_APP": str(app), "CALLREC_NO_APP": ""}
     # Every possible opener is mocked, including the enabled app path.
     cases = [
         (["open", c1], "", 0, c1, "app"),
@@ -163,6 +164,7 @@ def test_cli_app_and_browser_routes(tmp_path):
     for args, no_app, code, cid, route in cases:
         output = io.StringIO()
         with mock.patch.dict(os.environ, dict(env, CALLREC_NO_APP=no_app)), \
+                mock.patch.object(cli.core, "audio_dir", return_value=str(audio)), \
                 mock.patch.object(cli.subprocess, "run", return_value=mock.Mock(returncode=code)) as opener, \
                 mock.patch.object(cl, "open_url") as browser, contextlib.redirect_stdout(output):
             cli.main(args)
@@ -180,6 +182,26 @@ def test_cli_app_and_browser_routes(tmp_path):
             browser.assert_not_called()
         assert f'let START="{cid}";' in (audio / "index.html").read_text()
 
+    for variable, value in (("CALLREC_NO_APP", "1"), ("CALLREC_DIR", str(audio)), ("CALLREC_CONFIG", str(config))):
+        with mock.patch.dict(os.environ, dict(env, **{variable: value})), \
+                mock.patch.object(cli.core, "audio_dir", return_value=str(audio)), \
+                mock.patch.object(cli.subprocess, "run", side_effect=AssertionError("application opened")) as opener, \
+                mock.patch.object(cl, "open_url") as browser:
+            assert cli.open_library(c1) == cl.url_for(str(audio / "index.html"), c1)
+            opener.assert_not_called()
+            browser.assert_called_once()
+
+    with mock.patch.dict(os.environ, dict(env, CALLREC_NO_APP="1")), \
+            mock.patch.object(cli.core, "audio_dir", return_value=str(audio)), \
+            mock.patch.object(cli.subprocess, "run", side_effect=AssertionError("application opened")), \
+            mock.patch.object(cl, "open_url", side_effect=AssertionError("browser opened")):
+        try:
+            cli.open_library("missing-call")
+        except SystemExit as exc:
+            assert "no call matching" in str(exc)
+        else:
+            raise AssertionError("interactive unknown-call error was lost")
+
 
 def test_open_empty_library_in_app(tmp_path):
     from callrec import cli
@@ -187,8 +209,9 @@ def test_open_empty_library_in_app(tmp_path):
     config.write_text(json.dumps({"audio_dir": str(tmp_path / "calls"), "projects": []}))
     app = tmp_path / "Recorder.app"
     app.mkdir()
-    with mock.patch.dict(os.environ, {"CALLREC_CONFIG": str(config), "CALLREC_DIR": "", "CALLREC_APP": str(app),
+    with mock.patch.dict(os.environ, {"CALLREC_CONFIG": "", "CALLREC_DIR": "", "CALLREC_APP": str(app),
                                       "CALLREC_NO_APP": ""}), \
+            mock.patch.object(cli.core, "audio_dir", return_value=str(tmp_path / "calls")), \
             mock.patch.object(cli.subprocess, "run", return_value=mock.Mock(returncode=0)) as opener, \
             mock.patch.object(cl, "open_url") as browser:
         assert cli.open_library() == "callrec://open/"

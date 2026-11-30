@@ -194,6 +194,7 @@ def test_hanging_vad_does_not_delay_utterance(tmp_path):
     model.write_bytes(b"x")
     s = stt.LiveSTT(str(tmp_path), on_event=lambda e: None, port=8199, models_dir=str(tmp_path))
     s.vad_exe, s.vad_model = str(fake), str(model)
+    s.server.alive = lambda: True
     s.server.ready.set()
     s.server.post = lambda wav, prompt=None: "hello there world"
     events = []
@@ -301,6 +302,7 @@ def test_never_reuses_a_foreign_whisper_port(tmp_path):
 def _tail_run(tmp_path, audio, post):
     s = stt.LiveSTT(str(tmp_path), on_event=lambda e: None, port=8199, models_dir=str(tmp_path), tracks=("sys",))
     s.vad_exe = None
+    s.server.alive = lambda: True
     s.server.ready.set()
     s.server.post = post
     events = []
