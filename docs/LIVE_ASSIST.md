@@ -2,9 +2,12 @@
 
 Live assist shows one cue card at a time in a small floating panel during a call. Vocab terms and prepared cards
 appear automatically and need no LLM to show. Generated answers are off until you ask (↓) or turn on AUTO (↑).
-Live Assist can be enabled for a personal call without a project integration. By default it starts automatically
-only for calls matched to a registered integration; turn it on manually for personal or unmatched calls. This file
-is the contract between the modules. Change it before you change an interface.
+Live Assist is off by default. Turn it on or off for an individual recording using the menu, `callrec assist on`, or
+`callrec assist off`.
+Enabling **Live Assist by Default** starts it for every recording, including personal and unmatched calls. It is opt-in
+because, while enabled, speech-derived text and context may be sent to Claude and to the configured decision service
+(such as OpenAI, OpenRouter or TypeSafe); audio is transcribed locally. This file is the contract between the modules.
+Change it before you change an interface.
 
 ## Modules (one owner each; no other module edits these files)
 
@@ -30,7 +33,7 @@ exits non-zero on failure. All imports are lazy so `callrec` without assist stil
 
 | key | default | meaning |
 |---|---|---|
-| `assist_default` | `true` | Live assist on for every new recording matched to a project integration ("Live Assist by default"; `core.DEFAULTS`). Personal and unmatched calls start with it off: Live Assist sends nothing to OpenAI or Claude unless you turn it on |
+| `assist_default` | `false` | Start Live Assist for every recording, including personal and unmatched calls ("Live Assist by Default"; `core.DEFAULTS`). It can also be turned on or off for an individual recording |
 | `assist_decider` | `"auto"` | `"auto"` (OpenAI Decisions if `OPENAI_API_KEY`, else Jev via OpenRouter/TypeSafe, else haiku), `"openai_decisions"`, `"jev"`, `"haiku"` |
 | `assist_decision_timeout` | `2.0` | Seconds before an HTTP decision gives up (labels then use the local rule; routing is NONE) |
 | `assist_bind_wait` | `6.0` | Seconds ↓ pressed while Them is speaking waits for that utterance's final text |
@@ -38,6 +41,8 @@ exits non-zero on failure. All imports are lazy so `callrec` without assist stil
 | `assist_format` | `"sentences"` | `"sentences"` or `"bullets"` for generated answers |
 | `assist_filler` | `true` | Filler phrase in MANUAL (↓) mode only |
 | `assist_filler_delay` | `1.7` | Seconds after ↓ before the filler shows if the answer has not started |
+| `assist_fallback_price` | `"I don't have a confirmed number for that yet."` | Fallback for a pricing answer when the figure guard removes all of its text |
+| `assist_fallback_figure` | `"I don't have a confirmed figure for that; worth checking before stating one."` | Fallback for another answer when the figure guard removes all of its text |
 | `assist_stt_model` | `"small.en"` | `"small.en"` or `"large-v3-turbo"` (file `ggml-<name>.bin` in `~/.cache/call-recorder/models`) |
 | `assist_vad_silence` | `0.6` | Seconds of silence that end an utterance |
 | `assist_whisper_port` | `8178` | Local whisper-server port |
@@ -190,9 +195,8 @@ sessions, the router and the socket server.
 - Figure guard (`guard_figures`): a generated answer may state a price, amount, percentage or duration only when the
   same number is in the call so far, the context (without prep-card answers), the terms, or a prep card relevant to
   this question (the card shown for this utterance, word overlap with its question, or the same topic family:
-  pricing, timeline). Any other sentence with a figure is cut while streaming and at the end; nothing left -> "We
-  quote per customer once we know what you need." for pricing, else a "we'd scope it with you first" line. Logged as
-  `figures_cut`.
+  pricing, timeline). Any other sentence with a figure is cut while streaming and at the end. If nothing remains,
+  `assist_fallback_price` is used for pricing, otherwise `assist_fallback_figure` is used. Logged as `figures_cut`.
 - AUTO answers ONLY a `business_question_to_us`. A final Them utterance that passes `is_question` (and is not small
   talk) starts the answer hidden and, in parallel, the decision step (`Engine.label`). Any other label drops it
   without a trace: no ack, no card, nothing in history (logged as `auto_label`). The ack appears only after the
@@ -254,8 +258,9 @@ sessions, the router and the socket server.
 Process: `callrec assist run <sid>` runs in the foreground. `callrec assist on [sid]` starts it in the background for
 the recording call, and `off` stops it. While it runs, `state.json` has
 `"assist": {"sid","pid","sock","mode","format"}`, removed on exit. `cli.start`/`cli.resume` spawn
-`callrec assist auto <sid>` when `assist_default` is true: it waits (at most 20 s) for the call to be identified and
-runs the engine only when the call is matched to a project integration (`engine.matched`). One engine at a time:
+`callrec assist auto <sid>` when `assist_default` is true, for every recording including personal and unmatched calls.
+It waits up to 20 s for call identification so calendar context and matching prep can load, then checks that the
+setting is still on and the same call is still recording. A project match is not required. One engine at a time:
 `run`/`auto` hold an exclusive flock on `~/.cache/call-recorder/assist.lock`; a second one exits. Each answer has an
 8 s budget in `ClaudeSession.ask` (lock, warm-up and turn included); a stalled process is replaced in the
 background so the next answer works. It stops when the recording stops.
@@ -325,8 +330,8 @@ becomes a question to the assistant.
 - synthetic example
   synthetic example
   hotkey shows "Turn on Live Assist (menu) to use this"; the push-to-ask key shows "Turn on Live Assist to use
-  push-to-ask"). The "Live Assist by Default" menu item reads `assist_default` with `default:YES`, matching
-  `core.DEFAULTS` (the setting is on in new installs; automatic startup still requires a matched integration).
+  push-to-ask"). The "Live Assist by Default" menu item reads `assist_default` with `default:NO`, matching
+  `core.DEFAULTS` (the setting is off in new installs).
 - **Flow.** Push-to-ask works only when `vmic_status() == 2` (a call app is reading Call Recorder Mic). On press,
   the panel calls `vmic_set_zero(true)` and sends `ptt_down`. On release, it calls `vmic_set_zero(false)` and sends
   `ptt_up`. Otherwise the press does nothing: no capture, no zeroing. It only shows a transient hud message, "Push-to-ask

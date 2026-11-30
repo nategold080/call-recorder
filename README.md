@@ -206,9 +206,12 @@ mode and cleans up its Prep server on quit. To compile without installing or acc
 ## Live assist (optional)
 
 A small floating panel shows one cue card at a time during a call. It never steals focus from the call app, it is
-excluded from screen sharing, and you can drag it anywhere (it remembers where). Turn it on per call from the menu
-(**Live Assist** while recording). Settings > **Live Assist by Default** is on initially and starts it automatically
-for calls matched to a project integration; turn it on manually for personal or unmatched calls.
+excluded from screen sharing, and you can drag it anywhere (it remembers where). Live Assist is off by default.
+Turn it on or off for a recording from the menu (**Live Assist** while recording), or with `callrec assist on` and
+`callrec assist off`.
+Enable Settings > **Live Assist by Default** to start it automatically for every recording, including personal and
+unmatched calls. It is opt-in because, while enabled, speech-derived text and context may be sent to Claude and to the
+configured decision service (such as OpenAI, OpenRouter or TypeSafe). Audio is transcribed locally.
 
 - **Before the call:** add cue cards (a trigger question plus your answer) and vocab terms (a term plus an optional
   definition; missing definitions are generated before the call).
@@ -222,7 +225,7 @@ for calls matched to a project integration; turn it on manually for personal or 
   - Integrations can supply cards through a `prep` command in `.callrecorder.json`.
   - Every term is added to Whisper's prompt for the call. The prompt holds about 224 tokens: the call's own terms
     come first, and any overflow is noted in the call's assist log.
-- **During the call, automatic and free:**
+- **During the call, with Live Assist on:**
   - When the other side says a vocab term, its definition card appears.
   - When they ask one of your card questions in any phrasing, that card appears.
   - Only the other side's audio triggers cards.
@@ -282,13 +285,15 @@ Many on/off settings are also in the menu's Settings. Example: `{"assist_filler_
 | `summary` | `true` | Write a summary after transcription |
 | `mic_echo_cancel` | `true` | Cancel the speakers' echo of the other side from your recorded mic track (menu: Cancel Speaker Echo in My Track; see [docs/LIVE_ASSIST.md](docs/LIVE_ASSIST.md#echo-cancellation)) |
 | `summary_model` | `sonnet` | Claude model for the summary |
-| `assist_default` | `true` | Turn Live Assist on automatically for calls matched to a project integration |
+| `assist_default` | `false` | Turn Live Assist on automatically for every recording, including personal and unmatched calls |
 | `assist_format` | `sentences` | Answer format: `sentences` or `bullets` (menu: Bullet-Point Answers) |
 | `ptt_sounds` | `true` | Soft Tink on push-to-ask press and Pop on release (local output only, never in the call) |
 | `ptt_show_level` | `true` | Live mic level meter on the red "Listening to you" card while you hold the key |
 | `assist_filler` | `true` | Show a short filler line while the answer is coming |
 | `assist_filler_delay` | `1.7` | Seconds before the filler appears |
 | `assist_filler_hold` | `0.6` | Seconds the filler stays before the real answer replaces it |
+| `assist_fallback_price` | `"I don't have a confirmed number for that yet."` | Fallback when the figure guard removes all of a pricing answer |
+| `assist_fallback_figure` | `"I don't have a confirmed figure for that; worth checking before stating one."` | Fallback when the figure guard removes all of another answer |
 | `assist_answer_model` | `haiku` | Claude model for answers |
 | `assist_answer_timeout` | `8.0` | Seconds before a stalled answer gives up |
 | `assist_stt_model` | `small.en` | Live speech model (`large-v3-turbo` is slower, more accurate) |
