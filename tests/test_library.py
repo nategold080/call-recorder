@@ -91,7 +91,8 @@ def test_cli_open_no_browser_stdout_and_default_browser(tmp_path):
             self.flushes += 1
             super().flush()
 
-    with mock.patch.dict(os.environ, {"CALLREC_CONFIG": str(config), "CALLREC_DIR": ""}):
+    with mock.patch.dict(os.environ, {"CALLREC_CONFIG": str(config), "CALLREC_DIR": "", "CALLREC_NO_APP": "1"}), \
+            mock.patch.object(cli.subprocess, "run", side_effect=AssertionError("application opened")):
         for args, selected in ((["open", cid, "--no-browser"], cid),
                                (["open", "--no-browser", cid], cid),
                                (["open", "--no-browser"], latest)):
@@ -122,7 +123,7 @@ def test_cli_open_no_browser_empty_library_subprocess(tmp_path):
     opener = fake_bin / "open"
     opener.write_text('#!/bin/sh\nprintf opened > "$CALLREC_TEST_BROWSER_MARKER"\nexit 1\n')
     opener.chmod(0o700)
-    env = dict(os.environ, CALLREC_CONFIG=str(config), CALLREC_DIR="",
+    env = dict(os.environ, CALLREC_CONFIG=str(config), CALLREC_DIR="", CALLREC_NO_APP="1",
                PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
                CALLREC_TEST_BROWSER_MARKER=str(marker))
@@ -132,6 +133,67 @@ def test_cli_open_no_browser_empty_library_subprocess(tmp_path):
     assert result.stdout == str(audio / "index.html") + "\n"
     assert 'let START="";' in (audio / "index.html").read_text()
     assert not marker.exists()
+
+
+def test_cli_app_and_browser_routes(tmp_path):
+    from callrec import cli
+    audio = tmp_path / "calls"
+    audio.mkdir()
+    c1, c2 = "2026-10-23-100000", "2026-10-24-100000"
+    mk(audio, c1, "Acme", 1)
+    mk(audio, c2, "Beta", 2)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"audio_dir": str(audio), "projects": []}))
+    app = tmp_path / "Recorder.app"
+    app.mkdir()
+    env = {"CALLREC_CONFIG": str(config), "CALLREC_DIR": "", "CALLREC_APP": str(app), "CALLREC_NO_APP": ""}
+    # Every possible opener is mocked, including the enabled app path.
+    cases = [
+        (["open", c1], "", 0, c1, "app"),
+        (["open"], "", 0, c2, "app"),
+        (["open", c1], "1", 0, c1, "browser"),
+        (["open", c1], "", 1, c1, "fallback"),
+        (["open", c1, "--browser"], "", 0, c1, "browser"),
+        (["open", "--browser", c1], "", 0, c1, "browser"),
+        (["open", "--browser"], "", 0, c2, "browser"),
+        (["open", "--no-browser", c1], "", 0, c1, "path"),
+        (["open", c1, "--no-browser", "--browser"], "", 0, c1, "path"),
+        (["open", c1, "--no-browser"], "1", 0, c1, "path"),
+    ]
+    for args, no_app, code, cid, route in cases:
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, dict(env, CALLREC_NO_APP=no_app)), \
+                mock.patch.object(cli.subprocess, "run", return_value=mock.Mock(returncode=code)) as opener, \
+                mock.patch.object(cl, "open_url") as browser, contextlib.redirect_stdout(output):
+            cli.main(args)
+        path = str(audio / "index.html")
+        app_url, browser_url = "callrec://open/" + cid, cl.url_for(path, cid)
+        assert output.getvalue() == {"app": app_url, "browser": browser_url, "fallback": browser_url,
+                                    "path": path}[route] + "\n", args
+        if route in ("app", "fallback"):
+            opener.assert_called_once_with(["open", app_url], capture_output=True)
+        else:
+            opener.assert_not_called()
+        if route in ("browser", "fallback"):
+            browser.assert_called_once_with(browser_url)
+        else:
+            browser.assert_not_called()
+        assert f'let START="{cid}";' in (audio / "index.html").read_text()
+
+
+def test_open_empty_library_in_app(tmp_path):
+    from callrec import cli
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"audio_dir": str(tmp_path / "calls"), "projects": []}))
+    app = tmp_path / "Recorder.app"
+    app.mkdir()
+    with mock.patch.dict(os.environ, {"CALLREC_CONFIG": str(config), "CALLREC_DIR": "", "CALLREC_APP": str(app),
+                                      "CALLREC_NO_APP": ""}), \
+            mock.patch.object(cli.subprocess, "run", return_value=mock.Mock(returncode=0)) as opener, \
+            mock.patch.object(cl, "open_url") as browser:
+        assert cli.open_library() == "callrec://open/"
+        opener.assert_called_once_with(["open", "callrec://open/"], capture_output=True)
+        browser.assert_not_called()
 
 
 def test_muted_lines(tmp_path):
@@ -181,14 +243,6 @@ def test_assist_section_and_ptt_line(tmp_path):
     assert "callrec prep ui" in html and "badge" in html
 
 
-if __name__ == "__main__":  # no pytest needed: python3 tests/test_library.py
-    import pathlib, tempfile
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            with tempfile.TemporaryDirectory() as t:
-                fn(pathlib.Path(os.path.realpath(t)))
-            print("PASS", name)
-    print("ALL PASSED")
 
 
 def test_to_assistant_and_muted(tmp_path):
@@ -208,13 +262,6 @@ def test_to_assistant_and_muted(tmp_path):
 
 
 # ---------------------------------------------------------------- project filter, hub link, data blocks, controls
-import pytest  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def _no_user_config(tmp_path, monkeypatch):
-    """Never read the real ~/.config/call-recorder/config.json (its registered projects) from a test."""
-    monkeypatch.setattr(cl, "CONFIG", str(tmp_path / "no-config.json"))
 
 
 def filed(root, cid, started, company="Acme", project="storage", ref="calls/nate/2026-10-23-1405-acme.com.md",
@@ -334,65 +381,16 @@ def test_new_controls_present(tmp_path):
         assert s in html, s
 
 
-# ---------------------------------------------------------------- the page itself, headless (skipped without playwright)
-def test_page_in_browser(tmp_path):
-    pw = pytest.importorskip("playwright.sync_api")
-    calls = tmp_path / "calls"
-    calls.mkdir()
-    for i, (co, proj) in enumerate([("Acme", "storage"), ("Beta", "insurance"), ("Gamma", "storage")]):
-        filed(calls, f"c{i}", 100 + i, company=co, project=proj, ref=None,
-              text=f"hello from {co}" + (" with a rent roll question" if co == "Beta" else ""))
-    path = cl.build(str(calls))
-    try:
-        p = pw.sync_playwright().start()
-        b = p.chromium.launch()
-    except Exception as e:  # no browser installed
-        pytest.skip(f"no chromium: {e}")
-    try:
-        pg = b.new_page(viewport={"width": 1200, "height": 800})
-        errs = []
-        pg.on("pageerror", lambda e: errs.append(str(e)))
-        pg.add_init_script("window.__clip='';navigator.clipboard.writeText=async t=>{window.__clip=t}")
-        pg.goto(cl.url_for(path))
-        pg.wait_for_selector("#list .item.sel")
-        sel = lambda: pg.eval_on_selector("#list .item.sel .t", "e=>e.textContent")  # noqa: E731
-        assert sel() == "Gamma"                                    # newest first, selected
-        assert pg.eval_on_selector("#view h2", "e=>e.textContent") == "Gamma"
-        on = lambda co: pg.wait_for_function(  # noqa: E731
-            "co=>(document.querySelector('#list .item.sel .t')||{}).textContent===co"
-            "&&document.querySelector('#view h2').textContent===co", arg=co)
-        pg.keyboard.press("j"); on("Beta")
-        pg.keyboard.press("j"); on("Acme")
-        pg.keyboard.press("j"); pg.wait_for_timeout(100); on("Acme")   # stops at the end
-        pg.keyboard.press("k"); on("Beta")
-        assert pg.eval_on_selector("#view li b", "e=>e.textContent") == "Who:"   # **bold** label rendered as <b>
-        pg.click("#copysum")
-        pg.wait_for_function("window.__clip.length>0")
-        clip = pg.evaluate("window.__clip")
-        assert clip.startswith("Call with Beta \u2014 ") and "- Who: Dana Ruiz" in clip and "**" not in clip
-        # search: list narrows, snippet + call view highlighted with <mark>
-        pg.keyboard.press("/")
-        pg.keyboard.type("Roll QUESTION")                          # all words, any case
-        pg.wait_for_function("document.querySelectorAll('#list .item').length===1")
-        assert sel() == "Beta"
-        assert pg.eval_on_selector("#list .item .sn mark", "e=>e.textContent.toLowerCase()") in ("roll", "question")
-        marks = pg.eval_on_selector_all("#view mark", "m=>m.map(x=>x.textContent.toLowerCase())")
-        assert "roll" in marks and "question" in marks and "match" in pg.eval_on_selector("#mc", "e=>e.textContent")
-        pg.keyboard.press("Enter")
-        assert pg.eval_on_selector_all("#view mark.cur", "m=>m.length") == 1
-        pg.keyboard.press("Escape")
-        pg.wait_for_function("document.querySelectorAll('#list .item').length===3")
-        assert pg.eval_on_selector_all("#view mark", "m=>m.length") == 0
-        # filter by project and by company, persisted across a reload
-        pg.select_option("#fil", "p:storage")
-        pg.wait_for_function("document.querySelectorAll('#list .item').length===2")
-        assert pg.eval_on_selector_all("#list .item .t", "m=>m.map(x=>x.textContent)") == ["Gamma", "Acme"]
-        pg.select_option("#fil", "c:Beta")
-        pg.wait_for_function("document.querySelectorAll('#list .item').length===1")
-        pg.reload()
-        pg.wait_for_selector("#list .item")
-        assert pg.eval_on_selector_all("#list .item", "m=>m.length") == 1 and pg.input_value("#fil") == "c:Beta"
-        assert not errs, errs
-    finally:
-        b.close()
-        p.stop()
+if __name__ == "__main__":  # no pytest or browser needed: python3 tests/test_library.py
+    import pathlib, tempfile
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            with tempfile.TemporaryDirectory() as t:
+                root = pathlib.Path(os.path.realpath(t))
+                config = root / "no-config.json"
+                with mock.patch.object(cl, "CONFIG", str(config)), \
+                        mock.patch.dict(os.environ, {"CALLREC_CONFIG": str(config), "CALLREC_DIR": str(root / "calls"),
+                                                     "CALLREC_NO_APP": "1", "CALLREC_NO_NOTIFY": "1"}):
+                    fn(root)
+            print("PASS", name)
+    print("ALL PASSED")

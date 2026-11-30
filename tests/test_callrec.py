@@ -17,7 +17,7 @@ CALLS = os.path.join(TMP, "calls")
 CFG = os.path.join(TMP, "config.json")
 PROJ = os.path.join(TMP, "proj")
 os.environ.update(CALLREC_DIR=CALLS, CALLREC_CONFIG=CFG, CALLREC_NO_NOTIFY="1", CALLREC_KEEP_WAV="1",
-                  CALLREC_NO_SUMMARY="1", CALLREC_APP=os.path.join(TMP, "none.app"))
+                  CALLREC_NO_SUMMARY="1", CALLREC_NO_APP="1", CALLREC_APP=os.path.join(TMP, "none.app"))
 json.dump({"audio_dir": CALLS, "assist_default": False}, open(CFG, "w"))
 sys.path.insert(0, REPO)
 from callrec import cli, core, google, integrations, participants  # noqa: E402

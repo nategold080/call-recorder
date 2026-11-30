@@ -1153,7 +1153,7 @@ def main(argv=None):
     if cmd == "assist":    # live assist engine: run | on | off | status
         from .assist import engine
         return engine.main(a)
-    flags = {x for x in a if x in ("--detach", "--quiet", "--json", "--off", "--no-browser")}
+    flags = {x for x in a if x in ("--detach", "--quiet", "--json", "--off", "--no-browser", "--browser")}
     a = [x for x in a if x not in flags]
     target, app = opt(a, "--company") or opt(a, "--target"), opt(a, "--app")
     if cmd == "start":
