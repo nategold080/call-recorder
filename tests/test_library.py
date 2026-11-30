@@ -361,9 +361,27 @@ def test_new_controls_present(tmp_path):
     calls.mkdir()
     filed(calls, "c1", 1)
     html = open(cl.build(str(calls))).read()
-    for s in ('id="fil"', "Copy summary", "Open in hub", '"mark"', "callrec.filter", '"j"', '"k"',
+    for s in ('id="bcalls"', 'id="side"', 'id="fil"', "Copy summary", "Open in hub", '"mark"', "callrec.filter", '"j"', '"k"',
               "Enter next match", "scrollIntoView", "JSON.parse"):
         assert s in html, s
+
+
+def test_library_javascript_without_browser(tmp_path):
+    import shutil
+    node = shutil.which("node")
+    if not node:
+        print("SKIP JavaScript runtime checks: node unavailable")
+        return
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    for i, (company, project) in enumerate((("Acme", "storage"), ("Beta", "insurance"), ("Gamma", "storage"))):
+        filed(calls, f"c{i}", i + 1, company=company, project=project, ref=None,
+              text="literal rent.* [30] <tag>" if company == "Beta" else "Hello.")
+    path = cl.build(str(calls))
+    result = subprocess.run([node, os.path.join(os.path.dirname(__file__), "library_js_checks.js"), path],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS library JavaScript" in result.stdout
 
 
 if __name__ == "__main__":  # no pytest or browser needed: python3 tests/test_library.py

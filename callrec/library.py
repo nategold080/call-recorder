@@ -407,7 +407,14 @@ function step(dx){if(!VIS.length)return;const p=VIS.indexOf(IDX.get(cur)),n=p<0?
 function jump(k){if(!MARKS.length)return;if(MARKS[MI])MARKS[MI].classList.remove("cur");MI=(k%MARKS.length+MARKS.length)%MARKS.length;
   const m=MARKS[MI];m.classList.add("cur");m.scrollIntoView({block:"center"});const mc=$("#mc");if(mc)mc.textContent=MARKS.length===1?"1 match":(MI+1)+" of "+MARKS.length+" matches"}
 function isMe(c,name){const n=name.toLowerCase();return n==="me"||n==="you"||c.me.toLowerCase().split(/\s+/).includes(n)||n.split(/\s+/)[0]===c.me.toLowerCase()}
-async function copy(btn,text,label){try{await navigator.clipboard.writeText(text)}catch(e){const t=el("textarea");t.value=text;document.body.append(t);t.select();document.execCommand("copy");t.remove()}btn.textContent="Copied";setTimeout(()=>btn.textContent=label,1500)}
+async function copy(btn,text,label){
+  let copied=false;
+  try{await navigator.clipboard.writeText(text);copied=true}catch(e){
+    const focus=document.activeElement,t=el("textarea");t.value=text;t.readOnly=true;t.style.position="fixed";t.style.opacity="0";
+    document.body.append(t);
+    try{t.select();copied=document.execCommand("copy")}catch(e){}
+    finally{t.remove();if(focus&&focus.focus)focus.focus({preventScroll:true})}}
+  btn.textContent=copied?"Copied":"Copy failed";setTimeout(()=>btn.textContent=label,1500)}
 function summaryText(c){
   const head=(c.company==="Personal"?"Personal call":"Call with "+c.company)+" — "+when(c);
   return [head,""].concat(c.summary.map(s=>unb(s.replace(/^## /,"")))).join("\n").trim()}
@@ -513,7 +520,7 @@ $("#tog").onclick=()=>setCol(true,true);$("#exp").onclick=()=>setCol(false,true)
 let qt=0;
 function onQ(){setQ();renderList();
   if(location.hash==="#prep")return;
-  if(Q.length&&VIS.length&&!VIS.includes(IDX.get(cur))&&innerWidth>700){history.replaceState(null,"","#"+encodeURIComponent(CALLS[VIS[0]].id));cur=CALLS[VIS[0]].id}
+  if(!VIS.includes(IDX.get(cur))){cur=VIS.length&&innerWidth>700?CALLS[VIS[0]].id:"";history.replaceState(null,"","#"+encodeURIComponent(cur))}
   markSel();renderCall()}
 $("#q").addEventListener("input",()=>{clearTimeout(qt);qt=setTimeout(()=>{if(loading())document.addEventListener("DOMContentLoaded",onQ,{once:true});else onQ()},CALLS.length>300?150:0)});
 $("#fil").onchange=()=>{FIL=$("#fil").value;try{localStorage.setItem("callrec.filter",FIL)}catch(e){}onQ()};
