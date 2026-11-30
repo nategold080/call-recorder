@@ -3,7 +3,7 @@
 For anyone using or maintaining Call Recorder. Deep detail on keeping it healthy is in
 [MAINTENANCE.md](MAINTENANCE.md).
 
-The private repository is managed by its owner; request access through the project's usual process.
+The public repository is https://github.com/nategold080/call-recorder.
 
 ## What this is
 "Nate's Call Recorder" (CLI `callrec`) is a standalone, botless personal call recorder for macOS. It records your mic
@@ -39,7 +39,7 @@ fractional-ops `./setup.sh` installs the recorder and registers that project.
 
 Standalone use does not require a project integration or shared credentials. For repository or service access, contact
 the relevant project owner or maintainer and follow that project's setup process. For Calendar-only connection and
-project notes, see [PILOT.md](PILOT.md). The bundled Google client is in Testing mode; Nate adds pilot test users.
+project notes, see [PILOT.md](PILOT.md). The bundled Google client is published, so any Google account can connect (Google shows an unverified-app screen once).
 
 ## Daily and weekly use
 - Daily: start recording from the card or menu, or enable automatic recording. If using Live Assist, prepare cards

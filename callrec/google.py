@@ -4,7 +4,7 @@
   callrec google status | disconnect
 
 The OAuth client is built in: callrec/google_client.json, Nate's Desktop-app client for project call-recorder-516321.
-It is in Testing mode; the Google Cloud owner must add pilot users to its test-user list before they connect.
+It is published (unverified), so any Google account can connect after clicking through Google's unverified-app screen.
 A desktop client's secret is not confidential by Google's design. Override it with --credentials <client_secret.json>
 from your own Google Cloud project; that path is then saved in the config as "google_credentials". Only the read-only
 calendar.readonly scope is requested. Existing tokens with additional scopes remain usable.

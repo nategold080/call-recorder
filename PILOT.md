@@ -1,6 +1,6 @@
 # Call Recorder pilot
 
-This is a private pilot for Nate's botless macOS call recorder. Read [PRIVACY.md](PRIVACY.md) before your first call:
+This is an early pilot of Nate's botless macOS call recorder. Read [PRIVACY.md](PRIVACY.md) before your first call:
 audio and transcription stay on your Mac, while optional AI features and project integrations can send text elsewhere.
 
 ## What you are installing
@@ -15,11 +15,9 @@ Summaries use your own Claude Code CLI/account. Live Assist uses local transcrip
 to Claude and a decision provider such as OpenAI. The optional **Call Recorder Mic** driver supports push-to-ask;
 it is installed separately.
 
-## Get access and install
+## Install
 
-1. Give Nate your GitHub username, ask for the private pilot repository URL, and accept its invitation. Sign in with
-   the invited GitHub account. A “repository not found” error usually means the invitation has not been accepted or
-   Git is using a different account; use GitHub's supported HTTPS credential flow or an SSH key.
+1. The repository is public: https://github.com/nategold080/call-recorder. No GitHub account or invitation is needed.
 2. Use a Mac running **macOS 14.2+**, with [Homebrew](https://brew.sh) installed and available as `brew` in Terminal.
    Install Apple's Xcode Command Line Tools if needed:
 
@@ -32,11 +30,11 @@ it is installed separately.
 3. Allow roughly **2 GB for the default models** (about 2.1 GB total: large-v3-turbo ~1.6 GB, small.en ~0.5 GB,
    plus a small Silero VAD model), with additional space for Homebrew dependencies and recordings. The first install
    needs internet access to download dependencies and models.
-4. Clone into a permanent folder and run the installer. Replace the example URL with the private pilot URL Nate gives you:
+4. Clone into a permanent folder and run the installer:
 
    ```sh
    mkdir -p ~/git-mirrors
-   git clone https://github.com/OWNER/PRIVATE-PILOT-REPO.git ~/git-mirrors/call-recorder
+   git clone https://github.com/nategold080/call-recorder.git ~/git-mirrors/call-recorder
    cd ~/git-mirrors/call-recorder
    ./install.sh
    ```
@@ -98,8 +96,10 @@ account's usage limits and billing apply. To keep recording/transcription local 
 ## Google Calendar
 
 The bundled Desktop OAuth client uses Nate's Google Cloud project `call-recorder-516321`. It requests only
-`https://www.googleapis.com/auth/calendar.readonly`. The project is in **Testing** mode; Nate's two accounts are
-already test users, and Nate must add each friend's Google account before that friend connects.
+`https://www.googleapis.com/auth/calendar.readonly`. The app is published, so any Google
+account can connect without being added first.
+
+Google shows a **"Google hasn't verified this app"** screen the first time. That is expected for this pilot: choose **Advanced**, then **Go to Nate's Call Recorder**, and approve Calendar read access.
 
 ```sh
 callrec google connect
@@ -113,7 +113,7 @@ links nearby events automatically. The recorder never reads Gmail, drafts email 
 handle follow-ups using the saved notes and transcript. Recording works without Google.
 
 To bring your own client, create a Google Cloud project, enable **Google Calendar API**, configure an External OAuth
-audience and test users, add only `calendar.readonly` in Data Access, and create a **Desktop app** client. Download its
+audience (add yourself as a test user), add only `calendar.readonly` in Data Access, and create a **Desktop app** client. Download its
 JSON and run `callrec google connect --credentials ~/path/to/client.json`. That saved path overrides the bundled
 client on future connections. See the [detailed setup steps](README.md#personal-google-cloud-client-for-the-pilot).
 
@@ -263,7 +263,7 @@ Control-C; a detached one can be quit in Activity Monitor after checking its com
 
 ## Feedback
 
-Send Nate a short report through the pilot channel or an issue in the private repository: what you tried, expected
+Send Nate a short report through the pilot channel or a [GitHub issue](https://github.com/nategold080/call-recorder/issues): what you tried, expected
 and actual behavior, macOS version, call app, and the output of `git rev-parse --short HEAD` from your checkout.
 Include the relevant redacted `callrec doctor` result or error message. Note whether you used headphones/speakers,
 changed audio devices, enabled summaries/Live Assist, or connected an integration when that matters.

@@ -20,7 +20,7 @@ Read [PRIVACY.md](PRIVACY.md) for data flows, deletion, and recording consent. F
 Install from this repository on your own Mac. You need **macOS 14.2+** (for system audio),
 [Homebrew](https://brew.sh), and the Xcode command line tools (`xcode-select --install` if they are missing).
 Python 3.12+ is installed with Homebrew if needed (the macOS-bundled python3 is too old). Claude Code, installed and
-logged in, is used for optional summaries and Live Assist. The repository is private, so cloning requires access.
+logged in, is used for optional summaries and Live Assist.
 
 ```sh
 git clone https://github.com/nategold080/call-recorder ~/git-mirrors/call-recorder
@@ -84,7 +84,7 @@ or ended within 10 minutes. The meeting title appears in the call library even w
 All-day, cancelled and declined events are skipped. Calendar data refreshes when you open or refresh Meetings.
 
 ```bash
-callrec google connect           # bundled pilot client; your account must be a test user
+callrec google connect           # bundled client; any Google account can connect
 callrec google connect --credentials ~/path/to/client.json # optional: use your own Desktop client
 callrec meetings                 # past and next 7 days
 callrec meetings --days 14 --json # same data for scripts
@@ -95,15 +95,14 @@ The only requested scope is `https://www.googleapis.com/auth/calendar.readonly`.
 drafts email or sends email. Meeting titles and attendees help identify calls and match projects; project agents
 use the saved notes and transcript for follow-ups. Recording and project notes also work without Google.
 
-The bundled Desktop OAuth client belongs to Nate's project `call-recorder-516321`. It is in **Testing** mode, with
-Nate's two accounts already added. Nate must add each pilot user's Google account as a test user before that person
-can connect, or the user can supply a personal client below. Real browser login is still required on each Mac.
+The bundled Desktop OAuth client belongs to Nate's project `call-recorder-516321`. It is published (unverified, up
+to 100 users), so any Google account can connect, or you can supply a personal client below. Real browser login is still required on each Mac. Google shows a **"Google hasn't verified this app"** screen the first time. That is expected for this pilot: choose **Advanced**, then **Go to Nate's Call Recorder**, and approve Calendar read access.
 
 ### Personal Google Cloud client for the pilot
 
 1. Create a Google Cloud project and enable **Google Calendar API**.
-2. Configure Google Auth Platform branding and audience. For personal accounts, choose **External**, keep the pilot
-   in testing and add yourself and any pilot users as test users. In Data Access, add only
+2. Configure Google Auth Platform branding and audience. For personal accounts, choose **External**, keep it in
+   testing and add yourself (and anyone else using your client) as test users. In Data Access, add only
    `https://www.googleapis.com/auth/calendar.readonly`.
 3. Under Clients, create an OAuth client with application type **Desktop app** and download its JSON file.
 4. Run `callrec google connect --credentials ~/path/to/client.json` and approve Calendar read access in your browser.
