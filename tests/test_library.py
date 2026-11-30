@@ -301,23 +301,8 @@ def test_project_and_integration_fields(tmp_path):
     assert by["c1"]["project"] == "storage" and by["c1"]["integration"] == "fractional-ops"
     assert by["c1"]["filed"].startswith("calls/nate/")
     assert by["c2"]["project"] == "" and by["c2"]["integration"] == "" and by["c2"]["filed"] == ""
-    assert by["c1"]["followup"] is None
 
 
-def test_followup_draft_field(tmp_path):
-    calls = tmp_path / "calls"
-    calls.mkdir()
-    d = filed(calls, "c1", 1)
-    m = json.loads((d / "meta.json").read_text())
-    m["followup"] = {"draft": "/x/outbox/replies/C1-20261023-1405.txt", "subject": "Next steps", "to": "a@b.c", "at": 5}
-    (d / "meta.json").write_text(json.dumps(m))
-    filed(calls, "c2", 2, company="Beta")
-    (calls / "c2" / "meta.json").write_text(json.dumps({"id": "c2", "started": 2, "followup": {"draft": 7}}))
-    by = {c["id"]: c for c in cl.load_calls(str(calls))}
-    assert by["c1"]["followup"] == {"draft": "/x/outbox/replies/C1-20261023-1405.txt", "subject": "Next steps"}
-    assert by["c2"]["followup"] is None
-    html = open(cl.build(str(calls))).read()
-    assert "Follow-up draft (not sent)" in html and '"a@b.c"' not in html
 
 
 def test_hub_link_template(tmp_path):

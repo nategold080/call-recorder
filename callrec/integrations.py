@@ -24,7 +24,7 @@ class Integration:
 
     def run(self, which, payload, args=(), timeout=15):
         """Run one of the manifest's commands in the project dir; JSON payload on stdin. -> (code, stdout, stderr)."""
-        cmd = self.m.get(which) if which in ("file", "context", "suggest", "prep", "followup") else self.match.get(which)
+        cmd = self.m.get(which) if which in ("file", "context", "suggest", "prep") else self.match.get(which)
         if not cmd:
             return None, "", ""
         cmd = [cmd] if isinstance(cmd, str) else list(cmd)
@@ -74,23 +74,6 @@ class Integration:
             raise RuntimeError(f"{self.name} file hook returned no ref: {out.strip()[:200]}")
         return res
 
-
-    def followup(self, hub_md, meta_path, payload):
-        """Ask the project to draft a follow-up email from the call's summary. The hook writes a draft where the project
-        keeps its drafts and never sends anything. -> {"draft", ...} or None when the project has no followup command;
-        raises RuntimeError with the hook's message if it fails."""
-        if not self.m.get("followup"):
-            return None
-        code, out, err = self.run("followup", payload, args=(hub_md, meta_path), timeout=300)
-        if code:
-            raise RuntimeError((err or out).strip()[-400:] or f"{self.name} followup hook exit {code}")
-        try:
-            res = json.loads(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            res = {"draft": out.strip()}
-        if not isinstance(res, dict) or not res.get("draft"):
-            raise RuntimeError(f"{self.name} followup hook returned no draft: {out.strip()[:200]}")
-        return res
 
 # ---------------------------------------------------------------- registry
 def load(path):

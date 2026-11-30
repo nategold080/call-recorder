@@ -192,13 +192,6 @@ elif cmd == "file":
                             "names": [a["name"] for a in p.get("attendees") or [] if not a.get("email")], "me": p["me"],
                             "keys": sorted(p), "transcript": transcript, "meta_keys": sorted(json.load(open(meta_path)))}) + "\n")
     print(json.dumps({"ref": ref, "label": KNOWN.get(p["key"]), "project": "audit" if p["key"] == "acme.com" else None}))
-elif cmd == "followup":
-    os.makedirs("drafts", exist_ok=True)
-    path = os.path.abspath(f"drafts/{p['key']}-{p['id']}.txt")
-    open(path, "w").write(p["summary"])
-    with open("followup.log", "a") as f:
-        f.write(json.dumps({"keys": sorted(p), "argv": sys.argv[2:], "summary": p["summary"]}) + "\n")
-    print(json.dumps({"draft": path, "to": "jo@acme.com"}))
 ''')
 json.dump({"name": "demo", "match": {"domains": ["globex.com"], "title_keywords": ["demo sync"],
                                      "lookup": ["python3", "hook.py", "lookup"]},
@@ -606,8 +599,6 @@ echo '{{"type":"result","is_error":false,"result":"Sure.\\\\n### Summary\\\\n- T
 """)
 os.chmod(os.path.join(fake, "claude"), 0o755)
 senv = {"PATH": fake + os.pathsep + os.environ["PATH"], "CALLREC_NO_SUMMARY": ""}
-man = json.load(open(os.path.join(PROJ, ".callrecorder.json")))
-json.dump(dict(man, followup=["python3", "hook.py", "followup"]), open(os.path.join(PROJ, ".callrecorder.json"), "w"))
 d4 = fake_call("2026-10-23-090000", [(1, 3, "Testing the summary.")], [], integration="demo", key="acme.com",
                label="Acme Storage", event=ev("jo@acme.com", title="Acme audit kickoff"))
 run("process", "2026-10-23-090000", extra_env=senv)
@@ -618,20 +609,13 @@ check("summary: pinned model, JSON output, no tools, no settings", all(x in " ".
       and "--tools" in args and args[args.index("--tools") + 1] == "")
 check("summary: .result parsed into the transcript, usage logged", "They tested the recorder." in open(os.path.join(d4, "transcript.md")).read()
       and use.get("input_tokens") == 900 and use.get("total_cost_usd") == 0.0123 and use.get("model") == "claude-sonnet-x")
+summary_meta = core.meta("2026-10-23-090000")
+filed_summary = open(os.path.join(PROJ, summary_meta["filed"])).read()
+check("file hook keeps the summary and transcript with whitelisted metadata",
+      "They tested the recorder." in filed_summary and "Testing the summary." in filed_summary
+      and set(json.load(open(os.path.join(d4, "hub_meta.json")))) <= set(cli.HUB_KEYS))
 check("summary context: calendar event and the project's context command", "Calendar event: Acme audit kickoff" in stdin
       and "Acme Storage: stage CALL_BOOKED" in stdin and "Background" in stdin)
-fl = [json.loads(l) for l in open(os.path.join(PROJ, "followup.log"))] if os.path.exists(os.path.join(PROJ, "followup.log")) else []
-m4 = json.load(open(os.path.join(d4, "meta.json")))
-check("followup: after filing, the project drafts from the summary (whitelisted payload + summary), recorded in meta",
-      len(fl) == 1 and "They tested the recorder." in fl[0]["summary"] and "Action items" not in fl[0]["summary"]
-      and set(fl[0]["keys"]) <= set(cli.HUB_KEYS) | {"summary", "transcript"} and fl[0]["argv"][0].endswith("hub.md")
-      and (m4.get("followup") or {}).get("draft", "").endswith(".txt") and (m4.get("followup") or {}).get("to") == "jo@acme.com")
-run("process", "2026-10-23-090000", extra_env=senv)
-check("followup: re-processing does not draft a second time",
-      len(open(os.path.join(PROJ, "followup.log")).read().splitlines()) == 1)
-r = run("followup", "2026-10-23-090000")
-check("callrec followup: drafts again on request and says it is not sent", r.returncode == 0 and "(not sent)" in r.stdout
-      and len(open(os.path.join(PROJ, "followup.log")).read().splitlines()) == 2)
 fake_google(ev("jo@acme.com"))
 bg = cli.background("x", {"event": ev("jo@acme.com", title="T"), "integration": "demo", "key": "acme.com", "label": "Acme Storage"})
 check("summary context: Gmail threads with the attendees when Google is connected", "Audit quote: numbers attached" in bg)

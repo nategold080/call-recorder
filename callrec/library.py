@@ -121,16 +121,8 @@ def parse_call(d):
         "started": meta.get("started") or 0, "duration": head.get("duration", ""),
         "participants": head.get("participants", ""), "me": head.get("recorded by", "") or "Me",
         "project": project if isinstance(project, str) else "", "integration": meta.get("integration") or "",
-        "filed": meta.get("filed") or "", "followup": _followup(meta.get("followup")), "summary": summary, "lines": lines, "path": d,
+        "filed": meta.get("filed") or "", "summary": summary, "lines": lines, "path": d,
     }
-
-
-def _followup(f):
-    """meta.json "followup" ({"draft": path, "subject"?, "to"?, "at"}) -> {"draft", "subject"} for the page, or None.
-    The draft is never sent by the recorder; the page only shows where it is."""
-    if not isinstance(f, dict) or not isinstance(f.get("draft"), str) or not f["draft"]:
-        return None
-    return {"draft": f["draft"], "subject": f.get("subject") if isinstance(f.get("subject"), str) else ""}
 
 
 def _manifests():
@@ -440,14 +432,8 @@ function renderCall(){
   cp.onclick=()=>copy(cp,(lines(i)||[]).map(l=>l[1]==="@assist"?"["+l[0]+"] Assist · "+l[3]+": "+l[2]:"["+l[0]+"] "+l[1]+": "+l[2]).join("\n"),"Copy transcript");
   b.append(rv,cs,cp);
   if(c.hub){const a=el("a","btn","Open in hub");a.href=c.hub;a.target="_blank";a.rel="noopener";a.title=c.filed;a.id="hublink";b.append(a)}
-  let fp=null;
-  if(c.followup){const fb=el("button",0,"Follow-up draft (not sent)");fb.id="fubtn";fp=el("div","meta");fp.hidden=true;fp.id="fupath";
-    if(c.followup.subject)fp.append(el("div",0,"Subject: "+c.followup.subject));
-    const a=el("a",0,c.followup.draft);a.href="file://"+c.followup.draft.split("/").map(encodeURIComponent).join("/");a.target="_blank";a.rel="noopener";
-    const cd=el("code");cd.append(a);fp.append(cd);fb.title="Drafted from the summary; nothing was sent";
-    fb.onclick=()=>{fp.hidden=!fp.hidden};b.append(fb)}
   const mc=el("span","mc");mc.id="mc";b.append(mc);
-  V.append(b,pa);if(fp)V.append(fp);
+  V.append(b,pa);
   V.append(el("h3",0,"Transcript"));
   const T=el("div");V.append(T);
   const fill=()=>{const L=lines(i);
