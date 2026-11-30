@@ -95,13 +95,30 @@ account's usage limits and billing apply. To keep recording/transcription local 
 **Settings > Summarize Calls with Claude** (or set `"summary": false` in config) before recording. See
 [summary privacy](PRIVACY.md#optional-summaries-use-your-claude-account).
 
-## Google Calendar: instructions coming
+## Google Calendar
 
-Google connection instructions for the pilot are coming: the Google OAuth client is being replaced. Leave Google
-disconnected for now, even if older setup text offers a connection. Recording and transcription work without it,
-and you can choose a project manually when filing.
+The bundled Desktop OAuth client uses Nate's Google Cloud project `call-recorder-516321`. It requests only
+`https://www.googleapis.com/auth/calendar.readonly`. The project is in **Testing** mode; Nate's two accounts are
+already test users, and Nate must add each friend's Google account before that friend connects.
 
-When configured, calendar context supplies meeting titles and attendees to help identify calls. Access is read-only. See
+```sh
+callrec google connect
+callrec google status
+callrec meetings
+```
+
+Approve Calendar read access in your own browser. The **Meetings** tab shows recent/upcoming meetings, attendees,
+video links and recorded status. Choose **Record** to attach a recording to that meeting; ordinary recording also
+links nearby events automatically. The recorder never reads Gmail, drafts email or sends email. Project agents
+handle follow-ups using the saved notes and transcript. Recording works without Google.
+
+To bring your own client, create a Google Cloud project, enable **Google Calendar API**, configure an External OAuth
+audience and test users, add only `calendar.readonly` in Data Access, and create a **Desktop app** client. Download its
+JSON and run `callrec google connect --credentials ~/path/to/client.json`. That saved path overrides the bundled
+client on future connections. See the [detailed setup steps](README.md#personal-google-cloud-client-for-the-pilot).
+
+If you previously granted Gmail access, revoke the old app in your Google account, run `callrec google disconnect`,
+and reconnect. Updating the code alone does not remove old grants; old tokens continue working meanwhile. Read
 [Google access and revocation](PRIVACY.md#google-access-is-optional-and-read-only) before connecting.
 
 ## Live Assist
@@ -124,52 +141,36 @@ depending on it. Detailed controls and settings are in [docs/LIVE_ASSIST.md](doc
 
 ## Optional project folders
 
-Projects are integrations you register; the recorder does not automatically scan arbitrary folders or need a
-particular business project. A `.callrecorder.json` manifest defines matching and commands. Here is a minimal
-example for a project folder named `my-project`:
+Projects are folders you register; the recorder does not automatically scan arbitrary folders. Initialize one
+without a hook script:
+
+```sh
+callrec projects init ~/path/to/my-project --name my-project --domain example.com --no-input
+callrec file latest my-project
+```
+
+This creates and registers a minimal `.callrecorder.json`:
 
 ```json
 {
   "name": "my-project",
-  "match": {"domains": ["example.com"]},
-  "file": ["python3", ".callrecorder/hook.py", "file"]
+  "notes_dir": "calls",
+  "match": {"domains": ["example.com"], "title_keywords": [], "emails": []}
 }
 ```
 
-Save that as `my-project/.callrecorder.json`, replace `example.com` with the domain you want to match, and create
-`my-project/.callrecorder/hook.py` with:
+Each call becomes `calls/YYYY-MM-DD-meeting-title.md` with date, duration, title, attendees and call ID in front
+matter, followed by its summary and shareable transcript. `calls/INDEX.md` lists recent calls with a link and gist;
+resuming updates the same file. Initialization prints a snippet for `CLAUDE.md`/`AGENTS.md` directing project agents
+to read the index before follow-ups. Muted asides, push-to-ask and Live Assist output remain in the personal library.
 
-```python
-import json
-import re
-import shutil
-import sys
-from pathlib import Path
+One unambiguous attendee domain or exact email match can file automatically; title keywords are suggestions.
+Use **Assign Project** in the app's Calls tab to assign or reassign a saved call. A reassignment writes into the new
+project; previous copies are retained. A project's sync/Git behavior may share its notes, so choose the folder's
+audience deliberately and keep private calls out of commits.
 
-payload = json.load(sys.stdin)
-call_id = re.sub(r"[^A-Za-z0-9_-]+", "-", str(payload.get("id") or "call")).strip("-") or "call"
-destination = Path("calls") / f"{call_id}.md"
-destination.parent.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(sys.argv[2], destination)
-print(json.dumps({"ref": str(destination)}))
-```
-
-The recorder runs this command in the project folder, sends selected metadata on stdin, and appends the shareable
-transcript and metadata file paths after `file` in argv. The hook copies the supplied transcript to `calls/<id>.md`
-and returns its path; re-filing a resumed call updates the same file. A manifest alone does not create that hook.
-Register it, then file a completed call manually:
-
-```sh
-callrec projects add ~/path/to/my-project
-callrec file latest my-project:example.com
-```
-
-With Google connected, one unambiguous match on a non-free-mail attendee domain can file automatically. Without
-Google, use the manual target above. An optional `context` command can supply project background to summaries and
-Live Assist; arbitrary files are not automatically read as context. Only register trusted projects: hooks execute
-as you, and a project's sync/Git behavior can share the resulting call copy. Keep private call files out of commits.
-Use `callrec projects remove ~/path/to/my-project` to stop future filing; this does not delete existing copies.
-The [integration reference](README.md#integration-reference) documents the other supported commands.
+Existing command-hook integrations still work; see the [integration reference](README.md#integration-reference).
+Use `callrec projects remove ~/path/to/my-project` to stop future automatic filing without deleting existing notes.
 
 ## Update
 

@@ -53,13 +53,14 @@ even outside a live call; `--no-define` on prep add/import skips that generation
 
 ## Google access is optional and read-only
 
-Pilot Google connection **instructions are coming** while the Google OAuth client is replaced. You can record,
-transcribe, and file calls manually without connecting Google.
+Google connection is optional; see the [pilot Calendar setup](PILOT.md#google-calendar). You can record,
+transcribe, and file calls manually without connecting Google. The bundled Desktop client belongs to Nate's
+`call-recorder-516321` project; its Testing audience must include your Google account before login.
 
-The Calendar-only integration requests `calendar.readonly`. It reads nearby events on your primary calendar to
-identify calls, including title, times, attendees, Meet link, and a shortened description. It does not create or edit
-calendar events. This OAuth scope permits broader read access than the limited reads the recorder performs. Until the
-Calendar-only update has landed, leave Google disconnected: older code may request additional scopes.
+The Calendar-only integration requests `calendar.readonly`. It reads recent/upcoming events on your primary calendar
+to identify calls and show meetings, including title, times, attendees, video link and a shortened description. It
+does not create or edit events, read Gmail, draft email or send email. This OAuth scope permits broader read access
+than the limited reads the recorder performs.
 
 The Google token is stored at `~/.config/call-recorder/google_token.json` with owner-only permissions (0600).
 `callrec google status` reports the connection and scopes; do not post its unredacted output if it includes your
@@ -71,11 +72,15 @@ select the app you authorized, review its Google Account access,
 and choose **Remove access**. [Google's removal instructions](https://support.google.com/accounts/answer/13533235?hl=en)
 explain the account controls. Disconnecting or revoking access does not erase metadata already saved in call folders
 or content already sent to an AI service. Updating the code does not revoke an older, broader grant; remove that
-grant in Google and reconnect once the new Calendar setup instructions are available.
+grant in Google and reconnect using the Calendar-only client.
 
 ## Project integrations can share a copy
 
-Registering a project with `callrec projects add <path>` lets its `.callrecorder.json` commands supply context and
+Initializing a notes project with `callrec projects init <path>` writes shareable call notes and an index into its
+configured `notes_dir`. Project collaborators and sync tools can then read those files; reassignment retains any
+previous project's copy. Project agents use that context for follow-ups. The recorder never drafts or sends email.
+
+Registering a command-hook project with `callrec projects add <path>` lets its `.callrecorder.json` commands supply context and
 file matching calls. Calls with one clear match can be filed automatically; you can also file a call manually.
 An integration receives a shareable transcript/summary and selected metadata, including attendee names/emails.
 The recorder does not pass audio to the filing hook. The shareable copy excludes muted lines, push-to-ask lines,

@@ -12,8 +12,8 @@ projects as **integrations** to file matching calls into them automatically.
 ## Install
 
 New pilot users: start with [PILOT.md](PILOT.md) for repository access, setup, updates, and complete uninstall steps.
-Read [PRIVACY.md](PRIVACY.md) for data flows, deletion, and recording consent. Pilot Google connection instructions
-are coming while its OAuth client is replaced; follow the [pilot's Google note](PILOT.md#google-calendar-instructions-coming).
+Read [PRIVACY.md](PRIVACY.md) for data flows, deletion, and recording consent. Follow the
+[pilot's Calendar setup](PILOT.md#google-calendar) to connect the bundled client or bring your own.
 
 Install from this repository on your own Mac. You need **macOS 14.2+** (for system audio),
 [Homebrew](https://brew.sh), and the Xcode command line tools (`xcode-select --install` if they are missing).
@@ -82,7 +82,8 @@ or ended within 10 minutes. The meeting title appears in the call library even w
 All-day, cancelled and declined events are skipped. Calendar data refreshes when you open or refresh Meetings.
 
 ```bash
-callrec google connect --credentials ~/path/to/client.json
+callrec google connect           # bundled pilot client; your account must be a test user
+callrec google connect --credentials ~/path/to/client.json # optional: use your own Desktop client
 callrec meetings                 # past and next 7 days
 callrec meetings --days 14 --json # same data for scripts
 callrec start --event EVENT_ID    # choose a meeting explicitly
@@ -91,6 +92,10 @@ callrec start --event EVENT_ID    # choose a meeting explicitly
 The only requested scope is `https://www.googleapis.com/auth/calendar.readonly`. The recorder never reads Gmail,
 drafts email or sends email. Meeting titles and attendees help identify calls and match projects; project agents
 use the saved notes and transcript for follow-ups. Recording and project notes also work without Google.
+
+The bundled Desktop OAuth client belongs to Nate's project `call-recorder-516321`. It is in **Testing** mode, with
+Nate's two accounts already added. Nate must add each pilot user's Google account as a test user before that person
+can connect, or the user can supply a personal client below. Real browser login is still required on each Mac.
 
 ### Personal Google Cloud client for the pilot
 
@@ -104,8 +109,8 @@ use the saved notes and transcript for follow-ups. Recording and project notes a
 
 See Google's [Calendar setup guide](https://developers.google.com/workspace/calendar/api/quickstart/python) and
 [OAuth consent guide](https://developers.google.com/workspace/guides/configure-oauth-consent). These Cloud Console
-steps must be done by the project owner. The existing `callrec/google_client.json` remains as a fallback; pilot users
-should supply their own client until the owner replaces it with the pilot project's client.
+steps must be done by the project owner when bringing a personal client. `callrec/google_client.json` supplies
+the pilot client when `google_credentials` is unset; an explicit `--credentials` path always takes priority.
 
 The refresh token stays in `~/.config/call-recorder/google_token.json` (mode 600). `callrec google status` shows the
 connection and granted scopes; `callrec google disconnect` removes the local token. Old tokens with extra scopes
