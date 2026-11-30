@@ -447,7 +447,7 @@ def refresh_library():
         print(f"callrec: library not rebuilt ({e})", file=sys.stderr)
 
 
-def open_library(ref=None, open_browser=True):
+def open_library(ref=None, open_browser=True, force_browser=False):
     """Build the selected call, returning a browser URL or (--no-browser) an absolute HTML path."""
     sid = core.find(ref) if core.sessions() else ""
     try:
@@ -456,6 +456,11 @@ def open_library(ref=None, open_browser=True):
         sys.exit(f"callrec: could not build the call library ({e})")
     if not open_browser:
         return path
+    if not force_browser and os.path.isdir(core.app_path()):
+        # Show it in the app window (callrec:// is handled by Nate's Call Recorder.app); --browser keeps the old way.
+        url = "callrec://open/" + (sid or "")
+        if subprocess.run(["open", url], capture_output=True).returncode == 0:
+            return url
     url = library.url_for(path, sid)
     library.open_url(url)
     return url
@@ -1063,7 +1068,7 @@ def main(argv=None):
         out = {"google": google.connected(), "event": ev, "candidates": cands, "auto": pick}
         print(json.dumps(out, indent=1))
     elif cmd == "open":
-        print(open_library(a[0] if a else None, open_browser="--no-browser" not in flags), flush=True)
+        print(open_library(a[0] if a else None, open_browser="--no-browser" not in flags, force_browser="--browser" in flags), flush=True)
     elif cmd == "library":
         print(refresh_library())
     elif cmd == "selftest":
