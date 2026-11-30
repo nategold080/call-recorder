@@ -34,10 +34,10 @@ def test_openai_request_and_parse():
     d = D.HTTPDecider("openai", "sk-test", transport=tr)
     logged = []
     d.log = lambda **kw: logged.append(kw)
-    r = d.decide("synthetic test line", "Them: hi", D.LABELS, D.LABEL_Q, purpose="label")
+    r = d.decide("What would the initial setup cost?", "Them: hi", D.LABELS, D.LABEL_Q, purpose="label")
     url, h, body = tr.reqs[0]
     assert url == "https://api.openai.com/v1/decisions" and h["Authorization"] == "Bearer sk-test"
-    assert body["model"] == "gpt-6-luna" and "synthetic test line" in body["input"]
+    assert body["model"] == "gpt-6-luna" and "What would the initial setup cost?" in body["input"]
     q = body["questions"][0]
     assert q["type"] == "choice" and q["name"] == "pick" and q["instructions"] == D.LABEL_Q
     assert [c["value"] for c in q["choices"]] == list(D.LABELS) and all(c["description"] for c in q["choices"])
@@ -68,16 +68,16 @@ def test_refusal_unknown_and_errors():
     def boom(*a):
         raise D.DecisionError("http 403: preview")
     c = D.Classifier(D.HTTPDecider("openai", "k", transport=boom))
-    assert c.label("synthetic test line") == "instruction_or_meta"     # local rule fallback
+    assert c.label("Could you execute the sample command?") == "instruction_or_meta"  # local rule fallback
     low = D.Classifier(D.HTTPDecider("openai", "k", transport=Transport("luna", "business_question_to_us", 0.34)))
-    assert low.label("synthetic test line") == "unclear"          # unsure: AUTO stays silent
+    assert low.label("Were those the last two topics we covered?") == "unclear"       # unsure: AUTO stays silent
     def at(conf):
         return D.Classifier(D.HTTPDecider("openai", "k", transport=Transport("luna", "business_question_to_us", conf)))
-    # run5: a clear business question at 0.41 shows (the local rule agrees); a personal one at 0.2 or 0.41 does not
-    assert at(0.41).label("What tools do most companies use to automate their accounts payable?") == "business_question_to_us"
-    assert at(0.2).label("What got you into this?") == "unclear"
-    assert at(0.41).label("What got you into this?") == "unclear"
-    assert at(0.2).label("What tools do most companies use to automate their accounts payable?") == "unclear"
+    # A business question at 0.41 shows when the local rule agrees; a personal one at 0.2 or 0.41 does not.
+    assert at(0.41).label("Which systems do regional retailers use to coordinate their invoice approvals?") == "business_question_to_us"
+    assert at(0.2).label("What drew you to this?") == "unclear"
+    assert at(0.41).label("What drew you to this?") == "unclear"
+    assert at(0.2).label("Which systems do regional retailers use to coordinate their invoice approvals?") == "unclear"
     print("PASS test_refusal_unknown_and_errors")
 
 
@@ -127,8 +127,8 @@ def test_haiku_decider_parses_reply():
             return self.reply
     s = S("personal_question")
     d = D.HaikuDecider(session=s)
-    assert d.decide("synthetic test line", "", D.LABELS, D.LABEL_Q).choice == "personal_question"
-    assert "Latest utterance: synthetic test line" in s.prompts[0]
+    assert d.decide("How is your student project going?", "", D.LABELS, D.LABEL_Q).choice == "personal_question"
+    assert "Latest utterance: How is your student project going?" in s.prompts[0]
     assert D.HaikuDecider(session=S("I think maybe")).decide("x", "", D.LABELS).choice is None
     print("PASS test_haiku_decider_parses_reply")
 
@@ -140,8 +140,8 @@ def test_live_provider():
     d = D.make({})
     assert d is not None, "no decision key configured"
     c = D.Classifier(d)
-    for u, want in (("synthetic test line", "business_question_to_us"), ("What? Oh my God.", "statement_or_reaction"),
-                    ("synthetic test line", "instruction_or_meta"), ("synthetic test line", "personal_question")):
+    for u, want in (("What would the initial setup cost?", "business_question_to_us"), ("Wait? That surprised me.", "statement_or_reaction"),
+                    ("Could you execute the sample command?", "instruction_or_meta"), ("How is your student project going?", "personal_question")):
         got = c.label(u)
         assert got == want, (u, got)
     print("PASS test_live_provider", d.name)
